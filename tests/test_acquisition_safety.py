@@ -12,7 +12,7 @@ import pytest
 
 from archive import (
     ArchiveError,
-    ArchiveExistsError,
+    ArchiveIntegrityError,
     ArchiveMetadata,
     FilesystemSECArchive,
     S3SECArchive,
@@ -216,44 +216,37 @@ def test_frozen_retention_reference_called_once(tmp_path, monkeypatch):
     assert all(r == "2026-Q2" for r in captured_refs)
 
 
-def test_invalid_orphan_zip_deleted_and_downloaded(tmp_path, monkeypatch):
-    """Test B: Verify corrupt orphan ZIP is deleted and official dataset is downloaded."""
-    db_file = tmp_path / "corrupt_orphan_test.db"
-    db_url = f"sqlite:///{db_file}"
-    archive_dir = tmp_path / "archive"
+def test_invalid_orphan_zip_preserved_without_deletion(tmp_path, monkeypatch):
+    """An invalid orphan ZIP is preserved, no deletion call is made, and recovery stops."""
+    db_url, archive = _env(tmp_path, monkeypatch, "corrupt_orphan_preserved")
+    period = "2024-Q1"
 
-    monkeypatch.setenv("DATABASE_URL", db_url)
-    monkeypatch.setenv("SEC_USER_AGENT", "TestBot/1.0 test@example.com")
-    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
-    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
-
-    period = "2006-Q1"
-    archive = FilesystemSECArchive(base_path=str(archive_dir))
-
-    # Create corrupt orphan ZIP (not a valid ZIP)
     zip_path = archive._zip_path(period)
+    corrupt_bytes = b"CORRUPT NON ZIP CONTENT"
     with open(zip_path, "wb") as f:
-        f.write(b"CORRUPT NON ZIP CONTENT")
+        f.write(corrupt_bytes)
 
     assert archive.is_incomplete(period) is True
 
-    download_calls = []
+    delete_calls = []
+    monkeypatch.setattr(
+        FilesystemSECArchive,
+        "delete_incomplete_archive",
+        lambda self, p: delete_calls.append(p),
+    )
 
-    def mock_download(year, qtr, user_agent, target_path):
-        download_calls.append((year, qtr))
-        # Create valid zip at target_path upon download
-        with zipfile.ZipFile(target_path, "w") as zf:
-            zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000001-06-000001\n")
-
-    monkeypatch.setattr("data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download)
+    downloads = []
+    _install_download(monkeypatch, downloads)
     monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
 
-    res_code = run_historical_acquisition("2006-Q1", "2006-Q1", reference_period="2006-Q1")
-    assert res_code == 0
+    with pytest.raises(ArchiveError, match="invalid or unreadable ZIP"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
 
-    # Corrupt orphan ZIP deleted, SEC download performed, archive completed
-    assert len(download_calls) == 1
-    assert archive.exists(period) is True
+    assert os.path.exists(zip_path)
+    with open(zip_path, "rb") as f:
+        assert f.read() == corrupt_bytes
+    assert delete_calls == []
+    assert downloads == []
 
 
 def test_storage_error_not_treated_as_incomplete_no_deletion_no_download(tmp_path, monkeypatch):
@@ -829,12 +822,22 @@ def test_completed_neon_period_with_zip_but_missing_manifest_recovers(tmp_path, 
 
 
 def test_completed_neon_period_with_manifest_but_missing_zip_not_marked_archived(tmp_path, monkeypatch):
-    """Manifest exists but ZIP is missing: reacquire fails immutably and the manifest is preserved."""
+    """A valid manifest with a mismatched SHA blocks ZIP restoration and is preserved."""
     db_url, archive = _env(tmp_path, monkeypatch, "manifest_only")
     period = "2024-Q1"
 
+    manifest = {
+        "period": period,
+        "source": "SEC",
+        "source_url": "",
+        "sha256": "0" * 64,
+        "retrieved_at": "2024-01-01T00:00:00+00:00",
+        "archive_path": f"{period}.zip",
+        "validation_status": "validated",
+        "file_size_bytes": 123,
+    }
     with open(archive._manifest_path(period), "w", encoding="utf-8") as f:
-        json.dump({"period": period, "sha256": "abc", "source": "SEC"}, f)
+        json.dump(manifest, f)
 
     assert archive.is_incomplete(period) is True
 
@@ -844,12 +847,12 @@ def test_completed_neon_period_with_manifest_but_missing_zip_not_marked_archived
     downloads = []
     _install_download(monkeypatch, downloads)
 
-    with pytest.raises(ArchiveExistsError, match="Conflicting manifest cannot be overwritten"):
+    with pytest.raises(ArchiveError, match="does not match the incoming ZIP"):
         run_historical_acquisition(period, period, reference_period="2026-Q2")
 
     assert archive.exists(period) is False
     with open(archive._manifest_path(period), "r", encoding="utf-8") as f:
-        assert json.load(f)["sha256"] == "abc"
+        assert json.load(f) == manifest
     assert state_mgr.get_period_status(period) == "COMPLETED"
     assert count_records(db_url, "insider_transactions") == 0
 
@@ -1080,4 +1083,173 @@ def test_completed_neon_period_not_skipped_when_archive_verification_fails(tmp_p
     assert len(downloads) == 0
     assert state_mgr.get_period_status(period) == "COMPLETED"
     assert count_records(db_url, "insider_transactions") == 0
+
+
+def _read_manifest_bytes(archive, period: str) -> bytes:
+    with open(archive._manifest_path(period), "rb") as f:
+        return f.read()
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda m: m.pop("source"),
+        lambda m: m.__setitem__("source", "OTHER"),
+        lambda m: m.pop("validation_status"),
+        lambda m: m.__setitem__("validation_status", "unvalidated"),
+        lambda m: m.pop("retrieved_at"),
+        lambda m: m.__setitem__("retrieved_at", "not-a-timestamp"),
+        lambda m: m.pop("archive_path"),
+        lambda m: m.pop("file_size_bytes"),
+        lambda m: m.__setitem__("file_size_bytes", 1),
+        lambda m: m.__setitem__("file_size_bytes", "123"),
+        lambda m: m.pop("sha256"),
+        lambda m: m.__setitem__("sha256", "not-a-sha256"),
+        lambda m: m.__setitem__("period", "2024-Q2"),
+    ],
+)
+def test_manifest_only_recovery_rejects_invalid_manifest_before_upload(tmp_path, mutate):
+    """A manifest with missing or invalid metadata blocks ZIP restoration and is unchanged."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file))
+
+    zip_path = archive._zip_path(period)
+    os.remove(zip_path)
+
+    _rewrite_manifest(archive, period, mutate)
+    rejected_manifest = _read_manifest_bytes(archive, period)
+
+    with pytest.raises(ArchiveIntegrityError):
+        archive.put(period, str(zip_file))
+
+    assert os.path.exists(zip_path) is False
+    assert _read_manifest_bytes(archive, period) == rejected_manifest
+
+
+@pytest.mark.parametrize("payload", [b"{not valid json", b"[]", b""])
+def test_manifest_only_recovery_rejects_unreadable_manifest(tmp_path, payload):
+    """A manifest that is not a valid JSON object blocks ZIP restoration and is unchanged."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file))
+
+    zip_path = archive._zip_path(period)
+    os.remove(zip_path)
+
+    with open(archive._manifest_path(period), "wb") as f:
+        f.write(payload)
+
+    with pytest.raises(ArchiveIntegrityError):
+        archive.put(period, str(zip_file))
+
+    assert os.path.exists(zip_path) is False
+    assert _read_manifest_bytes(archive, period) == payload
+
+
+def test_manifest_only_recovery_restores_zip_with_valid_manifest(tmp_path):
+    """A fully valid matching manifest permits safe restoration of only the missing ZIP."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file))
+
+    zip_path = archive._zip_path(period)
+    manifest_before = _read_manifest_bytes(archive, period)
+    os.remove(zip_path)
+
+    restored = archive.put(period, str(zip_file))
+
+    assert os.path.exists(zip_path) is True
+    assert restored.period == period
+    assert _read_manifest_bytes(archive, period) == manifest_before
+    assert archive.checksum(period) == hashlib.sha256(zip_file.read_bytes()).hexdigest()
+
+
+class _MockBody:
+    def __init__(self, content: bytes):
+        self._content = content
+
+    def read(self) -> bytes:
+        return self._content
+
+
+class _MockS3Client:
+    def __init__(self, store):
+        self.store = store
+
+    def head_object(self, Bucket: str, Key: str):
+        if Key not in self.store:
+            raise Exception("NotFound 404")
+        return {}
+
+    def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+        if kwargs.get("IfNoneMatch") == "*" and Key in self.store:
+            raise Exception("PreconditionFailed 412")
+        self.store[Key] = Body
+        return {}
+
+    def get_object(self, Bucket: str, Key: str):
+        if Key not in self.store:
+            raise Exception("NotFound 404")
+        return {"Body": _MockBody(self.store[Key])}
+
+
+def _s3_backend_with_store(store):
+    return S3SECArchive(
+        bucket="test-bucket",
+        prefix="sec-archives",
+        s3_client=_MockS3Client(store),
+    )
+
+
+def test_s3_manifest_only_recovery_rejects_invalid_manifest(tmp_path):
+    """S3 manifest-only recovery fails closed on invalid metadata and never uploads."""
+    store = {}
+    backend = _s3_backend_with_store(store)
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    backend.put(period, str(zip_file))
+
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+    del store[zip_key]
+
+    manifest = json.loads(store[manifest_key])
+    manifest.pop("validation_status")
+    rejected = json.dumps(manifest).encode("utf-8")
+    store[manifest_key] = rejected
+
+    with pytest.raises(ArchiveIntegrityError):
+        backend.put(period, str(zip_file))
+
+    assert zip_key not in store
+    assert store[manifest_key] == rejected
+
+
+def test_s3_manifest_only_recovery_restores_zip_with_valid_manifest(tmp_path):
+    """S3 manifest-only recovery restores the ZIP and never rewrites the manifest."""
+    store = {}
+    backend = _s3_backend_with_store(store)
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    backend.put(period, str(zip_file))
+
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+    manifest_before = store[manifest_key]
+    del store[zip_key]
+
+    restored = backend.put(period, str(zip_file))
+
+    assert zip_key in store
+    assert restored.period == period
+    assert store[manifest_key] == manifest_before
 

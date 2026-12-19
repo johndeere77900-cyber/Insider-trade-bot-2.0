@@ -23,18 +23,36 @@ A manifest without a ZIP is an incomplete archive. On the next historical
 acquisition run, the code downloads the official SEC ZIP for the period and
 calls the archive backend `put()`.
 
-- If the downloaded ZIP SHA-256 matches the existing manifest SHA-256, `put()`
-  recreates the missing ZIP and leaves the manifest unchanged.
-- If the SHA-256 differs, `put()` raises `ArchiveExistsError` and preserves the
-  manifest. The run stops without changing Neon state or overwriting anything.
+Before `put()` writes any missing ZIP, it validates the existing manifest with
+the same contract as `_verify_archive_integrity()`: period identity,
+`source == SEC`, `validation_status == validated`, a 64-character hex `sha256`
+that equals the incoming ZIP SHA-256, a valid ISO-8601 `retrieved_at`, a
+non-empty `archive_path`, and a positive `file_size_bytes` that equals the
+incoming ZIP size. It also rejects a manifest that is not valid JSON or has
+wrong field types.
 
-Do not call `delete_incomplete_archive()`, delete the manifest, or bypass the
-immutability check to work around a SHA-256 mismatch.
+- If the existing manifest is fully valid and its SHA-256 and size match the
+  incoming ZIP, `put()` restores only the missing ZIP. The manifest is not
+  rewritten and stays byte-for-byte unchanged.
+- If any field is missing, malformed, inconsistent, or does not match the
+  incoming ZIP, `put()` raises `ArchiveIntegrityError`. It does not upload the
+  ZIP, does not rewrite or delete the manifest, and stops the run. The period
+  stays retryable and no Neon state changes.
+
+An orphan ZIP (a ZIP with no manifest) that is not a usable ZIP is also
+preserved. Acquisition stops with a clear `ArchiveError` and does not call
+`delete_incomplete_archive()`, does not delete the object, and does not fall
+back to a SEC download that could hide the object.
+
+Do not call `delete_incomplete_archive()`, delete the manifest, delete the
+orphan ZIP, or bypass the immutability check to work around a failed
+validation.
 
 ## Safe operator procedure
 
-Use this procedure only when automatic recovery cannot safely complete, for
-example when the SEC source ZIP no longer matches the manifest SHA-256.
+Use this procedure only when automatic recovery has stopped, for example when
+the SEC source ZIP no longer matches the manifest SHA-256, the manifest is
+malformed, or an orphan ZIP is invalid.
 
 1. Stop automated historical acquisition for the affected period.
 2. Identify the manifest key for the period, for example
@@ -43,17 +61,19 @@ example when the SEC source ZIP no longer matches the manifest SHA-256.
    - `period` matches the target period;
    - `sha256` is a 64-character lowercase hex value;
    - `source` is `SEC` and `validation_status` is `validated`;
-   - `retrieved_at`, `archive_path`, and `file_size_bytes` are present.
+   - `retrieved_at` is a valid ISO-8601 timestamp;
+   - `archive_path` is present and nonzero;
+   - `file_size_bytes` is a positive integer.
    If any field is missing or malformed, stop and escalate to the archive
    owner. Do not edit the manifest.
 4. Obtain the original SEC quarterly ZIP for that period from a trusted copy
    or the SEC source. Record where it came from.
 5. Compute the SHA-256 of the candidate ZIP locally and compare it byte for
    byte with the manifest `sha256` and `file_size_bytes`.
-6. If the SHA-256 and size match, upload only the missing ZIP object to the
-   exact key under the bucket prefix, using a conditional create so an
-   existing object can never be overwritten. With the AWS CLI against the R2
-   S3 endpoint:
+6. If the SHA-256 and size match and the manifest is valid, upload only the
+   missing ZIP object to the exact key under the bucket prefix, using a
+   conditional create so an existing object can never be overwritten. With the
+   AWS CLI against the R2 S3 endpoint:
 
    ```bash
    sha256sum <LOCAL_PERIOD>.zip
@@ -80,3 +100,7 @@ example when the SEC source ZIP no longer matches the manifest SHA-256.
    archive owner for a controlled repair decision with an explicit change
    record and a backup or restore plan. Leave Neon ingestion state unchanged
    and keep the period retryable.
+
+An orphan ZIP that fails ZIP structure validation must stay in place until the
+archive owner reviews it. Do not delete it to make acquisition pass. Escalate
+with the object key, its size and SHA-256, and the acquisition error message.

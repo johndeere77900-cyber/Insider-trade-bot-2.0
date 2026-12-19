@@ -343,9 +343,16 @@ def run_historical_acquisition(
                         # Never delete the orphan archive and never fall back to SEC.
                         raise
 
-                    except (zipfile.BadZipFile, ValueError):
-                        # Only an actually invalid ZIP may be treated as unrecoverable.
-                        archive_backend.delete_incomplete_archive(period_str)
+                    except (zipfile.BadZipFile, ValueError) as exc:
+                        # An orphan ZIP that is not a usable archive is preserved for
+                        # operator investigation. Never delete it automatically and
+                        # never fall back to a SEC re-download that could hide it.
+                        raise ArchiveError(
+                            f"Incomplete archive for period {period_str} has an invalid "
+                            f"or unreadable ZIP: {exc}. The orphan ZIP object is left "
+                            "unchanged. Operator action is required before this period "
+                            "can be recovered."
+                        ) from exc
 
                 # Download from SEC if temp ZIP is not available or not valid
                 if not os.path.exists(temp_zip_path) or os.path.getsize(temp_zip_path) == 0 or not zipfile.is_zipfile(temp_zip_path):

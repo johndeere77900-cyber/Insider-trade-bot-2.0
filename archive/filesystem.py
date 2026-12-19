@@ -16,6 +16,8 @@ from archive.interface import (
     ArchiveMetadata,
     ArchiveNotFoundError,
     SECArchiveInterface,
+    manifest_from_bytes,
+    validate_manifest_for_recovery,
 )
 
 
@@ -119,6 +121,7 @@ class FilesystemSECArchive(SECArchiveInterface):
         manifest_exists = os.path.exists(manifest_file)
 
         calc_sha256, calc_size = self._compute_sha256(content)
+        recovered_meta: Optional[ArchiveMetadata] = None
 
         if zip_exists and manifest_exists:
             existing_meta = self.metadata(norm_period)
@@ -140,17 +143,17 @@ class FilesystemSECArchive(SECArchiveInterface):
                     f"({existing_sha} vs incoming {calc_sha256}). Conflicting incomplete archives cannot be overwritten."
                 )
         elif manifest_exists and not zip_exists:
-            with open(manifest_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            existing_sha = str(data.get("sha256", ""))
-            if existing_sha == calc_sha256:
-                # Incoming content matches manifest SHA -> safely recreate missing ZIP
-                pass
-            else:
-                raise ArchiveExistsError(
-                    f"Incomplete archive manifest for period '{norm_period}' exists with different SHA-256 "
-                    f"({existing_sha} vs incoming {calc_sha256}). Conflicting manifest cannot be overwritten."
-                )
+            with open(manifest_file, "rb") as f:
+                manifest_bytes = f.read()
+            # The existing manifest must pass the full integrity contract before
+            # any missing ZIP is written. Fail closed and preserve the manifest.
+            recovered_meta = manifest_from_bytes(manifest_bytes, norm_period)
+            validate_manifest_for_recovery(
+                recovered_meta,
+                norm_period,
+                calc_sha256,
+                calc_size,
+            )
 
         # Write ZIP content
         if isinstance(content, str):
@@ -158,6 +161,11 @@ class FilesystemSECArchive(SECArchiveInterface):
         else:
             with open(zip_file, "wb") as f:
                 f.write(content)
+
+        if recovered_meta is not None:
+            # Manifest-only recovery: the validated manifest is immutable and is
+            # never rewritten. Return it as the authoritative metadata.
+            return recovered_meta
 
         retrieved_at = datetime.now(timezone.utc).isoformat()
 

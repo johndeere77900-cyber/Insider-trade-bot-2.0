@@ -8,10 +8,14 @@ and expandable to cloud object storage backends such as S3, R2, GCS).
 
 from __future__ import annotations
 
+import json
+import re
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
+
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
 class ArchiveError(Exception):
@@ -20,6 +24,14 @@ class ArchiveError(Exception):
 
 class ArchiveExistsError(ArchiveError):
     """Raised when an attempt is made to overwrite an existing archive record with different content."""
+
+
+class ArchiveIntegrityError(ArchiveError):
+    """
+    Raised when an existing immutable archive component fails integrity validation.
+
+    The failing component is preserved. Nothing is uploaded, rewritten, or deleted.
+    """
 
 
 class ArchiveNotFoundError(ArchiveError):
@@ -47,6 +59,21 @@ class ArchiveMetadata:
     def from_dict(cls, data: Dict[str, Any]) -> ArchiveMetadata:
         if not isinstance(data, dict):
             raise ValueError("Archive manifest must be a JSON object.")
+        for field in (
+            "period",
+            "source",
+            "source_url",
+            "sha256",
+            "retrieved_at",
+            "archive_path",
+            "validation_status",
+        ):
+            if field in data and not isinstance(data[field], str):
+                raise ValueError(f"Archive manifest field '{field}' must be a string.")
+        if "file_size_bytes" in data:
+            size_value = data["file_size_bytes"]
+            if isinstance(size_value, bool) or not isinstance(size_value, int):
+                raise ValueError("Archive manifest field 'file_size_bytes' must be an integer.")
         return cls(
             period=str(data.get("period", "")),
             source=str(data.get("source", "")),
@@ -56,6 +83,109 @@ class ArchiveMetadata:
             archive_path=str(data.get("archive_path", "")),
             validation_status=str(data.get("validation_status", "")),
             file_size_bytes=int(data.get("file_size_bytes", 0)),
+        )
+
+
+def _is_iso_timestamp(value: str) -> bool:
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return True
+    except ValueError:
+        return False
+
+
+def manifest_from_bytes(raw: bytes, period: str) -> ArchiveMetadata:
+    """Parse an existing manifest without ever mutating it."""
+    norm_period = str(period).strip().upper()
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ArchiveIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': the existing "
+            "manifest is not valid UTF-8 JSON. The manifest is preserved and no ZIP "
+            "was uploaded. Operator investigation is required."
+        ) from exc
+
+    try:
+        return ArchiveMetadata.from_dict(data)
+    except (TypeError, ValueError) as exc:
+        raise ArchiveIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': the existing "
+            f"manifest structure or field types are invalid ({exc}). The manifest is "
+            "preserved and no ZIP was uploaded. Operator investigation is required."
+        ) from exc
+
+
+def validate_manifest_for_recovery(
+    meta: ArchiveMetadata,
+    period: str,
+    expected_sha256: str,
+    expected_size_bytes: int,
+) -> None:
+    """
+    Validate an existing manifest before a missing ZIP object is restored.
+
+    Applies the same complete contract as main._verify_archive_integrity(): period
+    identity, source, validation status, checksum format and equality, retrieved_at,
+    archive_path, and positive file_size_bytes. Any failure raises
+    ArchiveIntegrityError and the caller must stop without uploading or deleting.
+    """
+    norm_period = str(period).strip().upper()
+
+    def _fail(detail: str) -> None:
+        raise ArchiveIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': {detail}. "
+            "The existing manifest is preserved, no ZIP was uploaded, and no object "
+            "was deleted. Operator investigation is required."
+        )
+
+    if not isinstance(meta, ArchiveMetadata):
+        _fail("the existing manifest structure is invalid")
+
+    manifest_period = str(getattr(meta, "period", "") or "").strip().upper()
+    if manifest_period != norm_period:
+        _fail(
+            f"manifest period '{getattr(meta, 'period', '')}' does not match the "
+            f"requested period '{norm_period}'"
+        )
+
+    source = str(getattr(meta, "source", "") or "").strip()
+    if source.upper() != "SEC":
+        _fail(f"the source field is missing or invalid ({source!r})")
+
+    validation_status = str(getattr(meta, "validation_status", "") or "").strip().lower()
+    if validation_status != "validated":
+        _fail(
+            "the validation_status field is missing or invalid "
+            f"({getattr(meta, 'validation_status', '')!r})"
+        )
+
+    manifest_sha256 = str(getattr(meta, "sha256", "") or "").strip().lower()
+    if not _SHA256_PATTERN.fullmatch(manifest_sha256):
+        _fail(f"the sha256 field is missing or malformed ({getattr(meta, 'sha256', '')!r})")
+
+    expected_sha = str(expected_sha256).strip().lower()
+    if manifest_sha256 != expected_sha:
+        _fail(
+            f"the manifest sha256 {manifest_sha256} does not match the incoming ZIP "
+            f"sha256 {expected_sha}"
+        )
+
+    retrieved_at = str(getattr(meta, "retrieved_at", "") or "").strip()
+    if not retrieved_at or not _is_iso_timestamp(retrieved_at):
+        _fail(f"the retrieved_at field is missing or invalid ({retrieved_at!r})")
+
+    archive_path = str(getattr(meta, "archive_path", "") or "").strip()
+    if not archive_path:
+        _fail("the archive_path field is missing")
+
+    file_size = getattr(meta, "file_size_bytes", None)
+    if isinstance(file_size, bool) or not isinstance(file_size, int) or file_size <= 0:
+        _fail(f"the file_size_bytes field is missing or invalid ({file_size!r})")
+    if file_size != int(expected_size_bytes):
+        _fail(
+            f"the manifest file_size_bytes {file_size} does not match the incoming ZIP "
+            f"size {expected_size_bytes}"
         )
 
 

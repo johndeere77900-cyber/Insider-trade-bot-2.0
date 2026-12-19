@@ -16,6 +16,8 @@ from archive.interface import (
     ArchiveMetadata,
     ArchiveNotFoundError,
     SECArchiveInterface,
+    manifest_from_bytes,
+    validate_manifest_for_recovery,
 )
 
 
@@ -219,6 +221,7 @@ class S3SECArchive(SECArchiveInterface):
         manifest_exists = self._object_exists(manifest_key)
 
         calc_sha256, calc_size = self._compute_sha256(content)
+        recovered_meta: Optional[ArchiveMetadata] = None
 
         if zip_exists and manifest_exists:
             existing_meta = self.metadata(norm_period)
@@ -250,22 +253,28 @@ class S3SECArchive(SECArchiveInterface):
                 )
         elif manifest_exists and not zip_exists:
             client = self._get_client()
+            manifest_bytes: Optional[bytes] = None
             try:
                 m_obj = client.get_object(Bucket=self.bucket, Key=manifest_key)
-                m_data = json.loads(m_obj["Body"].read().decode("utf-8"))
-                existing_sha = str(m_data.get("sha256", ""))
+                manifest_bytes = m_obj["Body"].read()
             except Exception as exc:
                 if _is_not_found_exception(exc):
-                    existing_sha = None
+                    # The manifest disappeared between the existence check and the
+                    # read. Fall through to the normal create path.
+                    manifest_exists = False
                 else:
                     raise ArchiveError(f"Failed to inspect incomplete manifest object '{manifest_key}' in bucket '{self.bucket}': {exc}") from exc
 
-            if existing_sha == calc_sha256:
-                pass
-            else:
-                raise ArchiveExistsError(
-                    f"Incomplete S3 archive manifest for period '{norm_period}' exists with different SHA-256 "
-                    f"({existing_sha} vs incoming {calc_sha256}). Conflicting manifest cannot be overwritten."
+            if manifest_exists:
+                # The existing manifest must pass the full integrity contract
+                # before any missing ZIP object is uploaded. Fail closed and
+                # preserve the manifest on any mismatch.
+                recovered_meta = manifest_from_bytes(manifest_bytes, norm_period)
+                validate_manifest_for_recovery(
+                    recovered_meta,
+                    norm_period,
+                    calc_sha256,
+                    calc_size,
                 )
 
         # Upload ZIP bytes with conditional write protection against concurrent worker races
@@ -308,6 +317,11 @@ class S3SECArchive(SECArchiveInterface):
 
                 else:
                     raise ArchiveError(f"Failed to upload ZIP archive key '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
+
+        if recovered_meta is not None:
+            # Manifest-only recovery: the validated manifest is immutable and is
+            # never rewritten. Return it as the authoritative metadata.
+            return recovered_meta
 
         retrieved_at = datetime.now(timezone.utc).isoformat()
 

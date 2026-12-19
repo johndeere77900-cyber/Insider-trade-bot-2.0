@@ -4,6 +4,7 @@ Unit tests for provider-agnostic immutable SEC quarterly dataset archive.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import zipfile
@@ -12,6 +13,7 @@ import pytest
 from archive import (
     ArchiveError,
     ArchiveExistsError,
+    ArchiveIntegrityError,
     ArchiveMetadata,
     ArchiveNotFoundError,
     FilesystemSECArchive,
@@ -24,6 +26,21 @@ def create_dummy_zip(zip_path: str, content_map: dict[str, str]) -> None:
     with zipfile.ZipFile(zip_path, "w") as zf:
         for fname, data in content_map.items():
             zf.writestr(fname, data)
+
+
+def build_manifest(period: str, sha256: str, size: int, **overrides) -> str:
+    data = {
+        "period": period,
+        "source": "SEC",
+        "source_url": "",
+        "sha256": sha256,
+        "retrieved_at": "2024-01-01T00:00:00+00:00",
+        "archive_path": f"{period}.zip",
+        "validation_status": "validated",
+        "file_size_bytes": size,
+    }
+    data.update(overrides)
+    return json.dumps(data)
 
 
 def test_archive_put_and_get(tmp_path) -> None:
@@ -92,29 +109,40 @@ def test_archive_idempotency_and_immutability(tmp_path) -> None:
     with pytest.raises(ArchiveExistsError, match="Conflicting incomplete archives cannot be overwritten"):
         archive.put(incomplete_diff_period, str(zip_file2))
 
-    # 4. Manifest exists but ZIP missing -> Differing SHA rejects with ArchiveExistsError and preserves manifest
+    # 4. Manifest exists but ZIP missing -> valid manifest with a differing SHA
+    # rejects with ArchiveIntegrityError and preserves the manifest byte for byte.
     manifest_only_period = "2006-Q3"
     m_file = archive_dir / f"{manifest_only_period}.json"
-    m_file.write_text('{"period": "2006-Q3", "sha256": "abc"}')
+    differing_manifest = build_manifest(
+        manifest_only_period,
+        hashlib.sha256(zip_file2.read_bytes()).hexdigest(),
+        zip_file2.stat().st_size,
+    )
+    m_file.write_text(differing_manifest)
     assert archive.is_incomplete(manifest_only_period) is True
 
-    with pytest.raises(ArchiveExistsError, match="Conflicting manifest cannot be overwritten"):
+    with pytest.raises(ArchiveIntegrityError, match="does not match the incoming ZIP"):
         archive.put(manifest_only_period, str(zip_file1))
 
-    # Assert manifest still exists and SHA remains intact
     assert m_file.exists() is True
-    data = json.loads(m_file.read_text())
-    assert data["sha256"] == "abc"
+    assert m_file.read_text() == differing_manifest
+    assert not (archive_dir / f"{manifest_only_period}.zip").exists()
 
-    # 4b. Manifest exists but ZIP missing -> Matching SHA safely completes archive
+    # 4b. Manifest exists but ZIP missing -> valid manifest with matching SHA and
+    # size safely restores only the ZIP; the manifest is never rewritten.
     m_matching_period = "2006-Q4"
     m_file_match = archive_dir / f"{m_matching_period}.json"
-    calc_sha = saved_meta1.sha256
-    m_file_match.write_text(f'{{"period": "{m_matching_period}", "sha256": "{calc_sha}"}}')
+    matching_manifest = build_manifest(
+        m_matching_period,
+        saved_meta1.sha256,
+        zip_file1.stat().st_size,
+    )
+    m_file_match.write_text(matching_manifest)
 
     m_recreated = archive.put(m_matching_period, str(zip_file1))
     assert m_recreated.period == m_matching_period
     assert archive.exists(m_matching_period) is True
+    assert m_file_match.read_text() == matching_manifest
 
 
 def test_archive_metadata_and_list(tmp_path) -> None:
@@ -270,21 +298,35 @@ def test_s3_archive_cases_a_through_f(tmp_path) -> None:
     with pytest.raises(ArchiveNotFoundError):
         s3_backend.get_incomplete_zip("2099-Q4")
 
-    # CASE E: Metadata exists but ZIP does not -> differing SHA rejects with ArchiveExistsError
+    # CASE E: Metadata exists but ZIP does not -> a valid manifest with a differing
+    # SHA rejects with ArchiveIntegrityError, uploads no ZIP, and preserves the manifest.
     period_e = "2006-Q3"
-    store[f"sec-archives/{period_e}.json"] = b'{"sha256": "abc"}'
+    differing_manifest = build_manifest(
+        period_e,
+        hashlib.sha256(z2.read_bytes()).hexdigest(),
+        z2.stat().st_size,
+    ).encode("utf-8")
+    store[f"sec-archives/{period_e}.json"] = differing_manifest
     assert s3_backend.is_incomplete(period_e) is True
-    with pytest.raises(ArchiveExistsError, match="Conflicting manifest cannot be overwritten"):
+    with pytest.raises(ArchiveIntegrityError, match="does not match the incoming ZIP"):
         s3_backend.put(period_e, str(z1))
+    assert f"sec-archives/{period_e}.zip" not in store
+    assert store[f"sec-archives/{period_e}.json"] == differing_manifest
 
-    # CASE E2: Metadata exists but ZIP does not -> matching SHA safely completes archive
+    # CASE E2: Metadata exists but ZIP does not -> valid matching manifest restores
+    # only the ZIP and is never rewritten.
     period_e2 = "2006-Q4"
-    matching_meta_json = json.dumps({"sha256": meta_a.sha256}).encode("utf-8")
+    matching_meta_json = build_manifest(
+        period_e2,
+        meta_a.sha256,
+        z1.stat().st_size,
+    ).encode("utf-8")
     store[f"sec-archives/{period_e2}.json"] = matching_meta_json
     assert s3_backend.is_incomplete(period_e2) is True
     meta_e = s3_backend.put(period_e2, str(z1))
     assert meta_e.period == period_e2
     assert s3_backend.exists(period_e2) is True
+    assert store[f"sec-archives/{period_e2}.json"] == matching_meta_json
 
     # CASE F: ZIP upload succeeds but metadata upload fails -> next retry completes manifest safely
     period_f = "2007-Q1"

@@ -10,6 +10,7 @@ from archive.filesystem import FilesystemSECArchive
 from archive.interface import (
     ArchiveError,
     ArchiveExistsError,
+    ArchiveIntegrityError,
     ArchiveMetadata,
     ArchiveNotFoundError,
     SECArchiveInterface,
@@ -51,6 +52,7 @@ __all__ = [
     "ArchiveMetadata",
     "ArchiveError",
     "ArchiveExistsError",
+    "ArchiveIntegrityError",
     "ArchiveNotFoundError",
     "SECArchiveInterface",
     "FilesystemSECArchive",
