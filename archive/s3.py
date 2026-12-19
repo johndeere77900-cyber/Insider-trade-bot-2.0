@@ -18,6 +18,7 @@ from archive.interface import (
     SECArchiveInterface,
     manifest_from_bytes,
     validate_manifest_for_recovery,
+    validate_zip_bytes_for_recovery,
 )
 
 
@@ -243,6 +244,12 @@ class S3SECArchive(SECArchiveInterface):
                     existing_sha = None
                 else:
                     raise ArchiveError(f"Failed to inspect incomplete ZIP object '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
+
+            if existing_sha is not None:
+                # A matching SHA-256 alone does not prove the orphan ZIP is
+                # usable. Validate its structure and every entry CRC before a
+                # manifest can be created. Fail closed and preserve the object.
+                validate_zip_bytes_for_recovery(existing_bytes, norm_period)
 
             if existing_sha == calc_sha256:
                 pass

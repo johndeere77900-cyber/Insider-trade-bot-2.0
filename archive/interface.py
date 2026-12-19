@@ -8,8 +8,11 @@ and expandable to cloud object storage backends such as S3, R2, GCS).
 
 from __future__ import annotations
 
+import io
 import json
 import re
+import zipfile
+import zlib
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -187,6 +190,49 @@ def validate_manifest_for_recovery(
             f"the manifest file_size_bytes {file_size} does not match the incoming ZIP "
             f"size {expected_size_bytes}"
         )
+
+
+def validate_zip_bytes_for_recovery(raw: bytes, period: str) -> None:
+    """
+    Validate an orphan ZIP's structure and every entry CRC before recovery.
+
+    A matching SHA-256 alone does not prove that the bytes are a usable ZIP. The
+    ZIP must open, contain at least one entry, and pass ZipFile.testzip() for every
+    entry. Any failure raises ArchiveIntegrityError. The caller must stop without
+    creating a manifest, deleting the ZIP, or downloading a replacement.
+    """
+    norm_period = str(period).strip().upper()
+
+    def _fail(detail: str, exc: Optional[BaseException] = None) -> None:
+        error = ArchiveIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': the orphan "
+            f"ZIP is an invalid or unreadable ZIP ({detail}). The ZIP object is "
+            "preserved, no manifest was created, and no SEC download was started. "
+            "Operator action is required."
+        )
+        if exc is not None:
+            raise error from exc
+        raise error
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(bytes(raw))) as zf:
+            if not zf.namelist():
+                _fail("the archive contains no entries")
+            bad_entry = zf.testzip()
+            if bad_entry is not None:
+                _fail(f"CRC check failed for entry {bad_entry!r}")
+    except ArchiveIntegrityError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        _fail(str(exc), exc)
 
 
 class SECArchiveInterface(ABC):

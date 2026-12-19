@@ -192,6 +192,7 @@ def run_historical_acquisition(
         ArchiveMetadata,
         ArchiveNotFoundError,
         get_archive_backend,
+        validate_zip_bytes_for_recovery,
     )
     from config.environment import load_environment
     from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period
@@ -303,10 +304,11 @@ def run_historical_acquisition(
                         with open(temp_zip_path, "wb") as f:
                             f.write(zip_bytes)
 
-                        if not zipfile.is_zipfile(temp_zip_path):
-                            raise ValueError(
-                                f"Incomplete archive ZIP for period {period_str} is invalid."
-                            )
+                        # A matching SHA-256 alone does not prove that the orphan
+                        # ZIP is usable. Validate the structure and every entry CRC
+                        # before a manifest can be created. Never delete the object
+                        # and never start a replacement SEC download on failure.
+                        validate_zip_bytes_for_recovery(zip_bytes, period_str)
 
                         hasher = hashlib.sha256()
                         file_size = os.path.getsize(temp_zip_path)

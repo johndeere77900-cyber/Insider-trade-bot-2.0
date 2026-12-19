@@ -39,10 +39,18 @@ wrong field types.
   ZIP, does not rewrite or delete the manifest, and stops the run. The period
   stays retryable and no Neon state changes.
 
-An orphan ZIP (a ZIP with no manifest) that is not a usable ZIP is also
-preserved. Acquisition stops with a clear `ArchiveError` and does not call
-`delete_incomplete_archive()`, does not delete the object, and does not fall
-back to a SEC download that could hide the object.
+An orphan ZIP (a ZIP with no manifest) is also validated before any manifest is
+created. A matching SHA-256 alone is not enough. Acquisition opens the ZIP,
+rejects an empty archive, and runs `ZipFile.testzip()` so every entry must pass
+CRC validation. A malformed ZIP, a decompression error, or a CRC failure raises
+`ArchiveIntegrityError` (an `ArchiveError`). Both archive backends apply the same
+check in `put()`, so a corrupt orphan ZIP can never become a permanent archive
+from a checksum match alone.
+
+The invalid orphan ZIP is preserved. Acquisition stops with a clear
+operator-actionable error and does not call `delete_incomplete_archive()`, does
+not delete the object, and does not fall back to a SEC download that could hide
+the object.
 
 Do not call `delete_incomplete_archive()`, delete the manifest, delete the
 orphan ZIP, or bypass the immutability check to work around a failed

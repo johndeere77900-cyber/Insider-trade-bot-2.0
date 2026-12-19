@@ -14,6 +14,7 @@ from archive.interface import (
     ArchiveMetadata,
     ArchiveNotFoundError,
     SECArchiveInterface,
+    validate_zip_bytes_for_recovery,
 )
 from archive.s3 import S3SECArchive
 
@@ -58,4 +59,5 @@ __all__ = [
     "FilesystemSECArchive",
     "S3SECArchive",
     "get_archive_backend",
+    "validate_zip_bytes_for_recovery",
 ]

@@ -5,6 +5,7 @@ Unit tests for provider-agnostic immutable SEC quarterly dataset archive.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import zipfile
@@ -492,3 +493,88 @@ def test_s3_archive_configuration_environment_wiring(monkeypatch) -> None:
     assert archive._region_name == "auto"
     assert archive._aws_access_key_id == "key123"
     assert archive._aws_secret_access_key == "secret456"
+
+
+def make_corrupt_crc_zip_bytes() -> bytes:
+    """Return a ZIP with a valid central directory but corrupted entry data."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    data = bytearray(buf.getvalue())
+    payload = b"ACCESSION_NUMBER"
+    offset = data.find(payload)
+    assert offset > 0
+    data[offset] ^= 0xFF
+    payload = bytes(data)
+    # The ZIP structure is still recognizable, so is_zipfile() alone accepts it.
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        assert zf.testzip() == "SUBMISSION.tsv"
+    return payload
+
+
+def test_filesystem_orphan_zip_with_bad_crc_creates_no_manifest(tmp_path) -> None:
+    """Filesystem ZIP-only recovery rejects a CRC-corrupt orphan and preserves it."""
+    archive_dir = tmp_path / "archive"
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    period = "2006-Q1"
+
+    corrupt = make_corrupt_crc_zip_bytes()
+    orphan = archive_dir / f"{period}.zip"
+    orphan.write_bytes(corrupt)
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+
+    with pytest.raises(ArchiveIntegrityError, match="CRC check failed"):
+        archive.put(period, str(valid))
+
+    assert orphan.read_bytes() == corrupt
+    assert (archive_dir / f"{period}.json").exists() is False
+    assert archive.exists(period) is False
+
+
+def test_s3_orphan_zip_with_bad_crc_creates_no_manifest(tmp_path) -> None:
+    """S3 ZIP-only recovery rejects a CRC-corrupt orphan and preserves it."""
+    period = "2006-Q1"
+    corrupt = make_corrupt_crc_zip_bytes()
+    store = {f"sec-archives/{period}.zip": corrupt}
+    deletes = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class MockS3Client:
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            store[Key] = Body
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=MockS3Client())
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+
+    with pytest.raises(ArchiveIntegrityError, match="CRC check failed"):
+        backend.put(period, str(valid))
+
+    assert store[f"sec-archives/{period}.zip"] == corrupt
+    assert f"sec-archives/{period}.json" not in store
+    assert deletes == []
+    assert backend.exists(period) is False

@@ -18,6 +18,7 @@ from archive.interface import (
     SECArchiveInterface,
     manifest_from_bytes,
     validate_manifest_for_recovery,
+    validate_zip_bytes_for_recovery,
 )
 
 
@@ -134,6 +135,12 @@ class FilesystemSECArchive(SECArchiveInterface):
                 )
         elif zip_exists and not manifest_exists:
             existing_sha, _ = self._compute_sha256(zip_file)
+            with open(zip_file, "rb") as f:
+                existing_bytes = f.read()
+            # A matching SHA-256 alone does not prove the orphan ZIP is usable.
+            # Validate its structure and every entry CRC before a manifest can be
+            # created. Fail closed and preserve the file.
+            validate_zip_bytes_for_recovery(existing_bytes, norm_period)
             if existing_sha == calc_sha256:
                 # Content matches: complete manifest safely
                 pass
