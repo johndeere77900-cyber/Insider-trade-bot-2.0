@@ -40,6 +40,10 @@ class DatasetCoverage:
     first_date: Optional[str]
     last_date: Optional[str]
     complete: bool
+    # Informational ingestion metadata only. These counts are never used as
+    # independent expected coverage evidence.
+    records_parsed: Optional[int] = None
+    records_inserted: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -72,11 +76,13 @@ def verify_dataset_coverage(
     Verify actual rows and metadata in storage for the requested dataset and period.
 
     Non-Circular Completeness Contract:
-    - records_inserted/parsed from ingestion_state are recorded as metadata only.
-    - They do NOT independently prove dataset completeness.
+    - A caller-supplied `expected_records` value is independent, externally sourced
+      coverage evidence. It is preserved and never replaced by ingestion_state.
+    - records_inserted/records_parsed from ingestion_state are informational ingestion
+      metadata only. They do NOT prove dataset completeness.
     - Dataset is complete ONLY when status == 'COMPLETED', actual rows exist within
-      the requested quarter boundaries, AND an independent expected coverage contract exists
-      and is satisfied by actual records.
+      the requested quarter boundaries, an independent coverage contract exists with
+      an explicit expected count, and actual records satisfy that expected count.
     - If no independent coverage contract exists, complete = False.
 
     Raises DatasetIntegrityError if dataset storage contract is violated.
@@ -94,12 +100,16 @@ def verify_dataset_coverage(
         state_row = cursor.fetchone()
 
         status = state_row["status"] if state_row else None
-        expected_records = None
+        records_parsed: Optional[int] = None
+        records_inserted: Optional[int] = None
         if state_row:
             if state_row["records_inserted"] is not None:
-                expected_records = int(state_row["records_inserted"])
-            elif state_row["records_parsed"] is not None:
-                expected_records = int(state_row["records_parsed"])
+                records_inserted = int(state_row["records_inserted"])
+            if state_row["records_parsed"] is not None:
+                records_parsed = int(state_row["records_parsed"])
+
+        # NOTE: `expected_records` is intentionally left exactly as supplied by the
+        # caller. Ingestion counts must never overwrite independent coverage evidence.
 
         if norm_type in {"sec", "insider_transactions", "sec_historical"}:
             f_start, f_end = _quarter_date_range(norm_period)
@@ -147,7 +157,8 @@ def verify_dataset_coverage(
         and actual_records > 0
         and has_valid_dates
         and has_independent_coverage_contract
-        and (expected_records is None or actual_records >= expected_records)
+        and expected_records is not None
+        and actual_records >= expected_records
     )
 
     return DatasetCoverage(
@@ -158,6 +169,8 @@ def verify_dataset_coverage(
         first_date=first_date,
         last_date=last_date,
         complete=is_complete,
+        records_parsed=records_parsed,
+        records_inserted=records_inserted,
     )
 
 

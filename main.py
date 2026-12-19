@@ -15,6 +15,37 @@ from config.environment_validator import (
 from core.logging_config import configure_logging
 
 
+def _verify_archive_integrity(archive_backend, period: str):
+    """
+    Verify that an immutable archive is present and internally consistent.
+
+    Returns archive metadata only when the ZIP and manifest both exist and the
+    manifest SHA-256 matches the actual ZIP bytes. Returns None when the archive
+    (or either of its two components) is missing. Raises ArchiveError when the
+    archive exists but its bytes disagree with the manifest checksum, because an
+    immutable archive must never be silently overwritten.
+    """
+    import hashlib
+
+    from archive import ArchiveError
+
+    if not archive_backend.exists(period):
+        return None
+
+    meta = archive_backend.metadata(period)
+    zip_bytes = archive_backend.get(period)
+    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+
+    if actual_sha256 != meta.sha256:
+        raise ArchiveError(
+            f"Archive checksum mismatch for period '{period}': manifest records "
+            f"{meta.sha256} but archive bytes hash to {actual_sha256}. "
+            "The immutable archive needs operator repair."
+        )
+
+    return meta
+
+
 def run_historical_acquisition(
     start_period: str,
     end_period: str,
@@ -47,7 +78,12 @@ def run_historical_acquisition(
     import os
     import tempfile
     import zipfile
-    from archive import ArchiveError, ArchiveMetadata, get_archive_backend
+    from archive import (
+        ArchiveError,
+        ArchiveMetadata,
+        ArchiveNotFoundError,
+        get_archive_backend,
+    )
     from config.environment import load_environment
     from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period
     from data.sec_dataset_pipeline import (
@@ -97,16 +133,32 @@ def run_historical_acquisition(
     total_duplicates = 0
     total_invalid = 0
     total_failures = 0
+    total_archives_reacquired = 0
 
     print(f"Starting historical acquisition from {start_period} to {end_period} (batch_size={batch_size})...")
 
     for year, qtr, period_str in period_range:
         periods_processed += 1
 
-        # Check resume state: skip completed periods unless force=True; retry failed/partial/unknown
+        # Neon ingestion state is NOT proof that the immutable archive exists.
+        # Keep the two states distinct: a period is skipped only when its R2
+        # archive is verified (ZIP + manifest + matching checksum) as well.
+        archive_reacquire_only = False
         if not force and state_mgr.should_skip_period(period_str):
-            print(f"Period {period_str}: Already completed. Skipping.")
-            continue
+            verified_meta = _verify_archive_integrity(archive_backend, period_str)
+            if verified_meta is not None:
+                print(
+                    f"Period {period_str}: Neon ingestion COMPLETED and R2 archive verified. "
+                    "Skipping."
+                )
+                continue
+
+            print(
+                f"Period {period_str}: Neon ingestion COMPLETED but the R2 archive is missing "
+                "or incomplete. Reacquiring the SEC source archive only; existing Neon "
+                "transactions will not be reinserted."
+            )
+            archive_reacquire_only = True
 
         print(f"Processing period {period_str}...")
 
@@ -171,6 +223,12 @@ def run_historical_acquisition(
                             metadata=archive_meta,
                         )
 
+                    except ArchiveNotFoundError:
+                        # A manifest exists but its ZIP is missing. Reacquire the
+                        # official SEC source; put() enforces immutability against
+                        # the existing manifest (a differing SHA is rejected).
+                        pass
+
                     except ArchiveError:
                         # Storage/auth/network failures are fatal.
                         # Never delete the orphan archive and never fall back to SEC.
@@ -212,6 +270,16 @@ def run_historical_acquisition(
                     metadata=archive_meta,
                 )
 
+            # Durability gate: never treat a period as archived until the persisted
+            # ZIP and manifest are verified together against the manifest checksum.
+            verified_meta = _verify_archive_integrity(archive_backend, period_str)
+            if verified_meta is None:
+                raise ArchiveError(
+                    f"Archive persistence verification failed for period {period_str}: "
+                    "the archive ZIP or manifest is missing after upload."
+                )
+            saved_meta = verified_meta
+
             # Dataset Provenance tracking
             store_provenance(
                 db_url,
@@ -222,6 +290,16 @@ def run_historical_acquisition(
                 checksum=saved_meta.sha256,
                 validation_status="validated",
             )
+
+            if archive_reacquire_only:
+                # Neon ingestion already completed for this period. The archive was
+                # the only missing artifact, so leave ingestion state untouched.
+                total_archives_reacquired += 1
+                print(
+                    f"Period {period_str}: R2 archive reacquired and verified. "
+                    "Neon ingestion state left unchanged and no transactions reinserted."
+                )
+                continue
 
             within_retention = AcquisitionStateManager.is_within_operational_retention(
                 period_str,
@@ -293,17 +371,26 @@ def run_historical_acquisition(
             )
 
         except (SECDatasetDownloadError, SECDatasetError, zipfile.BadZipFile, ValueError) as exc:
-            print(f"Period {period_str}: Recoverable dataset ingestion error ({exc}). Marking FAILED.")
             total_failures += 1
-            state_mgr.record_period_completion(
-                period=period_str,
-                records_parsed=0,
-                records_inserted=0,
-                duplicates_count=0,
-                invalid_count=0,
-                failures_count=1,
-                status="FAILED",
-            )
+            if archive_reacquire_only:
+                # Never downgrade a completed Neon ingestion state because archive
+                # reacquisition failed. The archive stays incomplete and retryable.
+                print(
+                    f"Period {period_str}: Archive reacquisition error ({exc}). "
+                    "Neon ingestion state kept as COMPLETED; archive remains incomplete "
+                    "and will be retried on the next run."
+                )
+            else:
+                print(f"Period {period_str}: Recoverable dataset ingestion error ({exc}). Marking FAILED.")
+                state_mgr.record_period_completion(
+                    period=period_str,
+                    records_parsed=0,
+                    records_inserted=0,
+                    duplicates_count=0,
+                    invalid_count=0,
+                    failures_count=1,
+                    status="FAILED",
+                )
 
         finally:
             # Always clean up temporary ZIP file from disk
@@ -333,6 +420,7 @@ def run_historical_acquisition(
     print("\n================ HISTORICAL ACQUISITION SUMMARY ================")
     print(f"Periods processed: {periods_processed}")
     print(f"Periods downloaded: {periods_downloaded}")
+    print(f"Missing archives reacquired: {total_archives_reacquired}")
     print(f"Records parsed: {total_parsed}")
     print(f"Records inserted: {total_inserted}")
     print(f"Duplicates: {total_duplicates}")

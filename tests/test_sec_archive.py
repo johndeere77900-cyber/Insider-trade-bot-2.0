@@ -306,85 +306,120 @@ def test_s3_archive_cases_a_through_f(tmp_path) -> None:
 
 def test_s3_manifest_concurrency_and_immutability_races(tmp_path) -> None:
     """
-    Explicit regression tests for S3/R2 manifest conditional creation and concurrent writer races.
-    Covers:
-    A. First manifest writer succeeds
-    B. Same-content concurrent loser (412 on manifest write) -> returns existing metadata
-    C. Different-content concurrent loser (412 on manifest write) -> raises ArchiveExistsError
-    D. Non-412 error on manifest write -> raises ArchiveError
-    E. Existing complete archive cannot be overwritten
+    Genuinely exercise the conditional manifest write put_object(..., IfNoneMatch="*").
+
+    A competing writer creates the manifest AFTER the initial existence check but
+    BEFORE our conditional manifest write, so the conditional write itself returns
+    HTTP 412 (PreconditionFailed). Covered:
+    A. Same SHA-256 race -> returns existing metadata, original manifest unchanged
+    B. Different SHA-256 race -> ArchiveExistsError, original manifest unchanged
+    C. Non-412 storage failure on the manifest write -> ArchiveError
+    D. Existing complete archive with different bytes cannot be overwritten
     """
+    import hashlib
+
     store = {}
-    simulate_manifest_412 = False
-    simulate_manifest_non_412 = False
 
     class MockBody:
         def __init__(self, content: bytes):
             self._content = content
+
         def read(self) -> bytes:
             return self._content
 
-    class RaceMockS3Client:
+    class RacingS3Client:
+        def __init__(self) -> None:
+            self.manifest_conditional_writes = 0
+            self.inject_manifest_before_write = None
+            self.fail_manifest_write = False
+
         def head_object(self, Bucket: str, Key: str):
             if Key not in store:
                 raise Exception("NotFound 404")
             return {}
 
         def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
-            nonlocal simulate_manifest_412, simulate_manifest_non_412
-            if Key.endswith(".json"):
-                if simulate_manifest_non_412:
+            if Key.endswith(".json") and kwargs.get("IfNoneMatch") == "*":
+                self.manifest_conditional_writes += 1
+                if self.fail_manifest_write:
                     raise Exception("500 Internal Server Error")
-                if simulate_manifest_412:
+                # Competing writer wins the race between our initial existence
+                # check and this conditional manifest write.
+                if self.inject_manifest_before_write is not None:
+                    store[Key] = self.inject_manifest_before_write
+                    self.inject_manifest_before_write = None
+                if Key in store:
                     raise Exception("PreconditionFailed 412")
+                store[Key] = Body
+                return {}
 
             if kwargs.get("IfNoneMatch") == "*" and Key in store:
                 raise Exception("PreconditionFailed 412")
             store[Key] = Body
+            return {}
 
         def get_object(self, Bucket: str, Key: str):
             if Key not in store:
                 raise Exception("NotFound 404")
             return {"Body": MockBody(store[Key])}
 
-    mock_client = RaceMockS3Client()
-    s3_backend = S3SECArchive(bucket="insider-trade-sec-archive", prefix="sec-archives", s3_client=mock_client)
+    racing_client = RacingS3Client()
+    s3_backend = S3SECArchive(bucket="insider-trade-sec-archive", prefix="sec-archives", s3_client=racing_client)
 
-    z_file1 = tmp_path / "race1.zip"
-    create_dummy_zip(str(z_file1), {"data.tsv": "RACE1"})
+    z_file1 = tmp_path / "race_same.zip"
+    create_dummy_zip(str(z_file1), {"data.tsv": "RACE_SAME_SHA"})
+    z1_sha = hashlib.sha256(z_file1.read_bytes()).hexdigest()
 
-    z_file2 = tmp_path / "race2.zip"
-    create_dummy_zip(str(z_file2), {"data.tsv": "RACE2_DIFFERENT"})
+    z_file2 = tmp_path / "race_diff.zip"
+    create_dummy_zip(str(z_file2), {"data.tsv": "RACE_DIFFERENT_SHA"})
 
-    period = "2024-Q1"
+    # CASE A: same SHA-256 race -> idempotent success, original manifest preserved
+    same_period = "2024-Q1"
+    competing_same = json.dumps(
+        {"period": same_period, "source": "SEC", "sha256": z1_sha, "validation_status": "validated"}
+    ).encode("utf-8")
+    racing_client.inject_manifest_before_write = competing_same
 
-    # CASE A: First writer succeeds
-    meta_a = s3_backend.put(period, str(z_file1))
-    assert meta_a.period == period
-    assert s3_backend.exists(period) is True
-    original_manifest_bytes = store[f"sec-archives/{period}.json"]
+    meta_same = s3_backend.put(same_period, str(z_file1))
 
-    # CASE B: Same-content concurrent loser (ZIP succeeded or existed, manifest upload triggers 412 race)
-    # Clear ZIP to simulate concurrent worker race
-    store.pop(f"sec-archives/{period}.zip", None)
-    simulate_manifest_412 = True
-    meta_b = s3_backend.put(period, str(z_file1))
-    assert meta_b.sha256 == meta_a.sha256
-    assert store[f"sec-archives/{period}.json"] == original_manifest_bytes  # Unchanged!
+    # The conditional manifest write was genuinely attempted and hit the 412 race.
+    assert racing_client.manifest_conditional_writes == 1
+    assert meta_same.sha256 == z1_sha
+    # The competing manifest is preserved byte-for-byte; it is not overwritten.
+    assert store[f"sec-archives/{same_period}.json"] == competing_same
+    # ZIP/manifest pair stays consistent after the race.
+    stored_zip_sha = hashlib.sha256(store[f"sec-archives/{same_period}.zip"]).hexdigest()
+    stored_manifest_sha = json.loads(store[f"sec-archives/{same_period}.json"])["sha256"]
+    assert stored_zip_sha == stored_manifest_sha == z1_sha
+    assert s3_backend.exists(same_period) is True
 
-    # CASE C: Different-content concurrent loser (triggers 412 with different SHA in existing manifest)
-    store.pop(f"sec-archives/{period}.zip", None)
-    simulate_manifest_412 = True
-    with pytest.raises(ArchiveExistsError, match="Conflicting manifest cannot be overwritten|Concurrent manifest upload conflict"):
-        s3_backend.put(period, str(z_file2))
-    assert store[f"sec-archives/{period}.json"] == original_manifest_bytes  # Unchanged!
+    # CASE B: different SHA-256 race -> ArchiveExistsError, manifest untouched
+    diff_period = "2024-Q2"
+    competing_diff = json.dumps(
+        {"period": diff_period, "source": "SEC", "sha256": "0" * 64, "validation_status": "validated"}
+    ).encode("utf-8")
+    racing_client.inject_manifest_before_write = competing_diff
 
-    # CASE D: Non-412 error on manifest upload -> raises ArchiveError
-    simulate_manifest_412 = False
-    simulate_manifest_non_412 = True
-    period_err = "2024-Q2"
+    with pytest.raises(ArchiveExistsError, match="Concurrent manifest upload conflict"):
+        s3_backend.put(diff_period, str(z_file2))
+
+    assert store[f"sec-archives/{diff_period}.json"] == competing_diff
+    assert json.loads(store[f"sec-archives/{diff_period}.json"])["sha256"] == "0" * 64
+
+    # CASE C: non-412 storage failure on the manifest write -> ArchiveError
+    err_period = "2024-Q3"
+    racing_client.fail_manifest_write = True
     with pytest.raises(ArchiveError, match="500 Internal Server Error"):
-        s3_backend.put(period_err, str(z_file1))
+        s3_backend.put(err_period, str(z_file1))
+    racing_client.fail_manifest_write = False
+    # ZIP exists, manifest does not: the pair is left recoverable, never half-overwritten.
+    assert s3_backend.is_incomplete(err_period) is True
+
+    # CASE D: existing complete archive cannot be overwritten with different bytes
+    with pytest.raises(ArchiveExistsError, match="already exists with different SHA-256"):
+        s3_backend.put(same_period, str(z_file2))
+    assert store[f"sec-archives/{same_period}.json"] == competing_same
+    assert s3_backend.metadata(same_period).sha256 == z1_sha
 
 
 def test_s3_strict_error_classification(tmp_path) -> None:

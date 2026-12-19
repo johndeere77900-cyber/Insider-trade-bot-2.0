@@ -4,11 +4,19 @@ Focused regression tests for historical SEC acquisition safety, retry semantics,
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import zipfile
 import pytest
 
-from archive import ArchiveError, FilesystemSECArchive, S3SECArchive, get_archive_backend
+from archive import (
+    ArchiveError,
+    ArchiveExistsError,
+    FilesystemSECArchive,
+    S3SECArchive,
+    get_archive_backend,
+)
 from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period, get_current_sec_period
 from main import run_historical_acquisition
 from storage.repository import count_records, store_bulk_insider_transactions
@@ -682,3 +690,254 @@ def test_operational_retention_calculation_and_selective_neon_insertion(tmp_path
         tx_count = cursor.fetchone()[0]
         # 2006-Q1 skipped insertion, 2026-Q2 inserted 1 row
         assert tx_count == 1
+
+
+def _dummy_transaction(record_hash: str = "hash_archive_regression") -> NormalizedBulkTransaction:
+    return NormalizedBulkTransaction(
+        accession_number="0000000009-24-000001",
+        issuer_cik="0000320193",
+        issuer_name="Apple Inc.",
+        ticker="AAPL",
+        reporting_owner_name="Cook Tim",
+        reporting_owner_cik="0001214156",
+        transaction_date="2024-02-15",
+        filing_date="2024-02-16",
+        transaction_code="S",
+        security_title="Common Stock",
+        shares=100.0,
+        price_per_share=150.0,
+        transaction_type="non_derivative",
+        acquired_disposed="D",
+        ownership_type="D",
+        ownership_nature=None,
+        source_url="https://sec.gov",
+        is_amendment=False,
+        date_of_orig_submission=None,
+        raw_payload={"test": "payload"},
+        source="SEC",
+        record_hash=record_hash,
+        form_type="4",
+    )
+
+
+def _env(tmp_path, monkeypatch, name: str):
+    db_url = f"sqlite:///{tmp_path / name}.db"
+    archive_dir = tmp_path / f"{name}_archive"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("SEC_USER_AGENT", "TestBot/1.0 test@example.com")
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
+    monkeypatch.setenv("SEC_STORE_RAW_PAYLOAD", "false")
+    return db_url, FilesystemSECArchive(base_path=str(archive_dir))
+
+
+def _install_download(monkeypatch, calls):
+    def mock_download(year, qtr, user_agent, target_path):
+        calls.append((year, qtr))
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+        return target_path
+
+    monkeypatch.setattr("data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download)
+
+
+def test_completed_neon_period_with_missing_r2_archive_reacquires_without_reinsert(tmp_path, monkeypatch):
+    """Neon says COMPLETED but R2 has no archive: reacquire+verify the archive, insert nothing."""
+    db_url, archive = _env(tmp_path, monkeypatch, "missing_r2")
+    period = "2024-Q1"
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+
+    def fail_parse(*args, **kwargs):
+        raise AssertionError("parse must not run when only the archive is missing")
+
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", fail_parse)
+
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+
+    assert len(downloads) == 1
+    assert archive.exists(period) is True
+    assert archive.checksum(period) == hashlib.sha256(archive.get(period)).hexdigest()
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_completed_neon_period_with_valid_r2_archive_skips(tmp_path, monkeypatch):
+    """Neon is COMPLETED and a valid archive exists: skip with no download and no insert."""
+    db_url, archive = _env(tmp_path, monkeypatch, "valid_r2")
+    period = "2024-Q1"
+
+    zip_file = tmp_path / "valid_r2.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+    archive.put(period, str(zip_file))
+    meta = archive.metadata(period)
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run on skip")),
+    )
+
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+
+    assert len(downloads) == 0
+    assert archive.checksum(period) == meta.sha256
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_completed_neon_period_with_zip_but_missing_manifest_recovers(tmp_path, monkeypatch):
+    """ZIP exists but manifest is missing: recover the manifest from the ZIP, insert nothing."""
+    db_url, archive = _env(tmp_path, monkeypatch, "zip_only")
+    period = "2024-Q1"
+
+    with open(archive._zip_path(period), "wb") as f:
+        f.write(b"")  # placeholder, replaced below
+    with zipfile.ZipFile(archive._zip_path(period), "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+
+    assert archive.is_incomplete(period) is True
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run on archive-only recovery")),
+    )
+
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+
+    assert len(downloads) == 0
+    assert archive.is_incomplete(period) is False
+    assert archive.exists(period) is True
+    assert archive.checksum(period) == hashlib.sha256(archive.get(period)).hexdigest()
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_completed_neon_period_with_manifest_but_missing_zip_not_marked_archived(tmp_path, monkeypatch):
+    """Manifest exists but ZIP is missing: reacquire fails immutably and the manifest is preserved."""
+    db_url, archive = _env(tmp_path, monkeypatch, "manifest_only")
+    period = "2024-Q1"
+
+    with open(archive._manifest_path(period), "w", encoding="utf-8") as f:
+        json.dump({"period": period, "sha256": "abc", "source": "SEC"}, f)
+
+    assert archive.is_incomplete(period) is True
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+
+    with pytest.raises(ArchiveExistsError, match="Conflicting manifest cannot be overwritten"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert archive.exists(period) is False
+    with open(archive._manifest_path(period), "r", encoding="utf-8") as f:
+        assert json.load(f)["sha256"] == "abc"
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_archive_checksum_mismatch_raises_without_deleting(tmp_path, monkeypatch):
+    """A manifest checksum that does not match the ZIP bytes is a fatal, non-destructive error."""
+    db_url, archive = _env(tmp_path, monkeypatch, "checksum_mismatch")
+    period = "2024-Q1"
+
+    zip_file = tmp_path / "checksum.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+    archive.put(period, str(zip_file))
+
+    with open(archive._manifest_path(period), "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    manifest["sha256"] = "0" * 64
+    with open(archive._manifest_path(period), "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+
+    with pytest.raises(ArchiveError, match="checksum mismatch"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert os.path.exists(archive._zip_path(period)) is True
+    assert os.path.exists(archive._manifest_path(period)) is True
+    with open(archive._manifest_path(period), "r", encoding="utf-8") as f:
+        assert json.load(f)["sha256"] == "0" * 64
+
+
+def test_r2_authentication_failure_during_archive_verification_propagates(tmp_path, monkeypatch):
+    """An R2 storage/auth failure during archive verification propagates and does not insert."""
+    db_url = f"sqlite:///{tmp_path / 'auth_failure'}.db"
+    period = "2024-Q1"
+
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("SEC_USER_AGENT", "TestBot/1.0 test@example.com")
+
+    class AuthFailureArchive(FilesystemSECArchive):
+        def exists(self, period: str) -> bool:
+            raise ArchiveError("403 AccessDenied: R2 credentials rejected")
+
+    backend = AuthFailureArchive(base_path=str(tmp_path / "auth_archive"))
+    monkeypatch.setattr("archive.get_archive_backend", lambda *a, **k: backend)
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+
+    with pytest.raises(ArchiveError, match="403 AccessDenied"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_repeated_execution_does_not_duplicate_records(tmp_path, monkeypatch):
+    """Two runs: the first ingests and marks COMPLETED, the second skips without duplicates."""
+    db_url, archive = _env(tmp_path, monkeypatch, "repeat")
+    period = "2024-Q1"
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+
+    dummy_tx = _dummy_transaction()
+
+    class MockVal:
+        is_valid = True
+
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [{"raw": "data"}])
+    monkeypatch.setattr("data.sec_dataset_pipeline.normalize_bulk_record", lambda r: dummy_tx)
+    monkeypatch.setattr("data.sec_dataset_pipeline.validate_bulk_record", lambda r: MockVal())
+
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+    state_mgr = AcquisitionStateManager(db_url)
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 1
+
+    # Second run must skip: archive is verified, no download, no duplicate insert.
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+    assert len(downloads) == 1
+    assert count_records(db_url, "insider_transactions") == 1
+    assert archive.checksum(period) == hashlib.sha256(archive.get(period)).hexdigest()
