@@ -1,0 +1,82 @@
+# Manifest-Only Archive Recovery Runbook
+
+This runbook covers one archive state: a manifest JSON exists for a SEC period,
+but the matching ZIP object is missing.
+
+The archive in the `insider-trade-sec-archive` R2 bucket is the permanent SEC
+archive and system of record. Manifests and archive objects are immutable.
+Never delete, overwrite, or rewrite a manifest or an existing ZIP object to
+make a recovery pass.
+
+## Current automatic behavior
+
+`main.py::_verify_archive_integrity()` checks the archive before a COMPLETED
+Neon period is skipped. It verifies that:
+
+- the period in the manifest matches the requested period;
+- required metadata is present and valid (`source`, `sha256`,
+  `validation_status`, `retrieved_at`, `archive_path`, `file_size_bytes`);
+- the ZIP size and SHA-256 match the manifest;
+- the ZIP is structurally valid and all entries pass CRC validation.
+
+A manifest without a ZIP is an incomplete archive. On the next historical
+acquisition run, the code downloads the official SEC ZIP for the period and
+calls the archive backend `put()`.
+
+- If the downloaded ZIP SHA-256 matches the existing manifest SHA-256, `put()`
+  recreates the missing ZIP and leaves the manifest unchanged.
+- If the SHA-256 differs, `put()` raises `ArchiveExistsError` and preserves the
+  manifest. The run stops without changing Neon state or overwriting anything.
+
+Do not call `delete_incomplete_archive()`, delete the manifest, or bypass the
+immutability check to work around a SHA-256 mismatch.
+
+## Safe operator procedure
+
+Use this procedure only when automatic recovery cannot safely complete, for
+example when the SEC source ZIP no longer matches the manifest SHA-256.
+
+1. Stop automated historical acquisition for the affected period.
+2. Identify the manifest key for the period, for example
+   `sec-archives/<PERIOD>.json` in `insider-trade-sec-archive`.
+3. Read the manifest and confirm:
+   - `period` matches the target period;
+   - `sha256` is a 64-character lowercase hex value;
+   - `source` is `SEC` and `validation_status` is `validated`;
+   - `retrieved_at`, `archive_path`, and `file_size_bytes` are present.
+   If any field is missing or malformed, stop and escalate to the archive
+   owner. Do not edit the manifest.
+4. Obtain the original SEC quarterly ZIP for that period from a trusted copy
+   or the SEC source. Record where it came from.
+5. Compute the SHA-256 of the candidate ZIP locally and compare it byte for
+   byte with the manifest `sha256` and `file_size_bytes`.
+6. If the SHA-256 and size match, upload only the missing ZIP object to the
+   exact key under the bucket prefix, using a conditional create so an
+   existing object can never be overwritten. With the AWS CLI against the R2
+   S3 endpoint:
+
+   ```bash
+   sha256sum <LOCAL_PERIOD>.zip
+   aws s3api put-object \
+     --endpoint-url "$SEC_ARCHIVE_ENDPOINT_URL" \
+     --bucket "$SEC_ARCHIVE_BUCKET" \
+     --key "sec-archives/<PERIOD>.zip" \
+     --body "<LOCAL_PERIOD>.zip" \
+     --if-none-match "*"
+   ```
+
+   Do not upload or rewrite `<PERIOD>.json`. Do not use a command that
+   replaces an existing object.
+7. Verify the restored archive with the normal read path and integrity check.
+   The ZIP must exist with the original manifest and pass SHA-256, size, and
+   ZIP structure verification. Keep the operator record of the source, local
+   SHA-256, upload result, and verification result.
+8. Re-run historical acquisition for the period. A Neon COMPLETED period is
+   skipped only after archive verification passes. If verification still
+   fails, stop again.
+9. If the candidate ZIP does not match the manifest SHA-256, or the manifest
+   itself is malformed, stop. Do not create a replacement ZIP, do not edit or
+   delete the manifest, and do not disable immutability. Escalate to the
+   archive owner for a controlled repair decision with an explicit change
+   record and a backup or restore plan. Leave Neon ingestion state unchanged
+   and keep the period retryable.

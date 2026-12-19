@@ -19,29 +19,138 @@ def _verify_archive_integrity(archive_backend, period: str):
     """
     Verify that an immutable archive is present and internally consistent.
 
-    Returns archive metadata only when the ZIP and manifest both exist and the
-    manifest SHA-256 matches the actual ZIP bytes. Returns None when the archive
-    (or either of its two components) is missing. Raises ArchiveError when the
-    archive exists but its bytes disagree with the manifest checksum, because an
-    immutable archive must never be silently overwritten.
+    Returns archive metadata only when the ZIP and manifest both exist, the
+    manifest identity and required metadata are valid for the requested period,
+    the manifest SHA-256 and size match the actual ZIP bytes, and the ZIP is
+    structurally valid. Returns None when the archive (or either of its two
+    components) is missing. Raises ArchiveError when the archive exists but is
+    malformed or inconsistent, because an immutable archive must never be
+    silently overwritten or trusted.
     """
     import hashlib
+    import io
+    import re
+    import zipfile
+    import zlib
 
-    from archive import ArchiveError
+    from archive import ArchiveError, ArchiveNotFoundError
 
-    if not archive_backend.exists(period):
+    norm_period = str(period).strip().upper()
+
+    if not archive_backend.exists(norm_period):
         return None
 
-    meta = archive_backend.metadata(period)
-    zip_bytes = archive_backend.get(period)
-    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
-
-    if actual_sha256 != meta.sha256:
+    try:
+        meta = archive_backend.metadata(norm_period)
+        zip_bytes = archive_backend.get(norm_period)
+    except ArchiveNotFoundError:
+        # One component disappeared between the existence check and the read.
+        # Treat the archive as incomplete so the caller can reacquire it.
+        return None
+    except ArchiveError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
         raise ArchiveError(
-            f"Archive checksum mismatch for period '{period}': manifest records "
-            f"{meta.sha256} but archive bytes hash to {actual_sha256}. "
+            f"Malformed archive manifest for period '{norm_period}': {exc}"
+        ) from exc
+
+    manifest_period = str(getattr(meta, "period", "") or "").strip().upper()
+    if manifest_period != norm_period:
+        raise ArchiveError(
+            f"Archive manifest period mismatch for period '{norm_period}': "
+            f"manifest records '{getattr(meta, 'period', '')}'. "
             "The immutable archive needs operator repair."
         )
+
+    manifest_sha256 = str(getattr(meta, "sha256", "") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or malformed "
+            f"sha256 field ({getattr(meta, 'sha256', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    source = str(getattr(meta, "source", "") or "").strip()
+    if source.upper() != "SEC":
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or invalid "
+            f"source field ({getattr(meta, 'source', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    validation_status = str(getattr(meta, "validation_status", "") or "").strip().lower()
+    if validation_status != "validated":
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or invalid "
+            f"validation_status field ({getattr(meta, 'validation_status', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    retrieved_at = str(getattr(meta, "retrieved_at", "") or "").strip()
+    if not retrieved_at:
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' is missing the required "
+            "retrieved_at field. The immutable archive needs operator repair."
+        )
+
+    archive_path = str(getattr(meta, "archive_path", "") or "").strip()
+    if not archive_path:
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' is missing the required "
+            "archive_path field. The immutable archive needs operator repair."
+        )
+
+    file_size = getattr(meta, "file_size_bytes", None)
+    if (
+        not isinstance(file_size, int)
+        or isinstance(file_size, bool)
+        or file_size <= 0
+        or file_size != len(zip_bytes)
+    ):
+        raise ArchiveError(
+            f"Archive manifest size mismatch for period '{norm_period}': manifest records "
+            f"{file_size!r} bytes but archive is {len(zip_bytes)} bytes. "
+            "The immutable archive needs operator repair."
+        )
+
+    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+    if actual_sha256 != manifest_sha256:
+        raise ArchiveError(
+            f"Archive checksum mismatch for period '{norm_period}': manifest records "
+            f"{manifest_sha256} but archive bytes hash to {actual_sha256}. "
+            "The immutable archive needs operator repair."
+        )
+
+    # The checksum can be valid for bytes that are not a usable ZIP. Validate the
+    # ZIP structure and every entry checksum so malformed archives fail closed.
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            if not zf.namelist():
+                raise ArchiveError(
+                    f"Archive ZIP for period '{norm_period}' is empty. "
+                    "The immutable archive needs operator repair."
+                )
+            bad_entry = zf.testzip()
+            if bad_entry is not None:
+                raise ArchiveError(
+                    f"Archive ZIP for period '{norm_period}' is corrupt at entry "
+                    f"'{bad_entry}'. The immutable archive needs operator repair."
+                )
+    except ArchiveError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        raise ArchiveError(
+            f"Archive ZIP for period '{norm_period}' is not a structurally valid ZIP: "
+            f"{exc}. The immutable archive needs operator repair."
+        ) from exc
 
     return meta
 

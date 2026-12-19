@@ -45,14 +45,16 @@ class ArchiveMetadata:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> ArchiveMetadata:
+        if not isinstance(data, dict):
+            raise ValueError("Archive manifest must be a JSON object.")
         return cls(
             period=str(data.get("period", "")),
-            source=str(data.get("source", "SEC")),
+            source=str(data.get("source", "")),
             source_url=str(data.get("source_url", "")),
             sha256=str(data.get("sha256", "")),
             retrieved_at=str(data.get("retrieved_at", "")),
             archive_path=str(data.get("archive_path", "")),
-            validation_status=str(data.get("validation_status", "validated")),
+            validation_status=str(data.get("validation_status", "")),
             file_size_bytes=int(data.get("file_size_bytes", 0)),
         )
 

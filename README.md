@@ -77,6 +77,7 @@ Neon database storage is kept lean using configurable operational retention:
 
 - **`SEC_ARCHIVE_BACKEND` (Default: `filesystem`):** Archive storage backend implementation.
 - **`SEC_ARCHIVE_PATH` (Default: `data/archive`):** Local filesystem directory path for storing quarterly SEC ZIP archives and sidecar manifest JSON files.
+- **Manifest-only recovery:** If a manifest exists but its ZIP is missing, follow [docs/archive-manifest-only-recovery.md](docs/archive-manifest-only-recovery.md). Never delete or overwrite immutable manifests or archive objects.
 
 ## Storage Recovery Production Sequence
 

@@ -13,12 +13,13 @@ import pytest
 from archive import (
     ArchiveError,
     ArchiveExistsError,
+    ArchiveMetadata,
     FilesystemSECArchive,
     S3SECArchive,
     get_archive_backend,
 )
 from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period, get_current_sec_period
-from main import run_historical_acquisition
+from main import _verify_archive_integrity, run_historical_acquisition
 from storage.repository import count_records, store_bulk_insider_transactions
 from data.sec_dataset_pipeline import NormalizedBulkTransaction
 
@@ -941,3 +942,142 @@ def test_repeated_execution_does_not_duplicate_records(tmp_path, monkeypatch):
     assert len(downloads) == 1
     assert count_records(db_url, "insider_transactions") == 1
     assert archive.checksum(period) == hashlib.sha256(archive.get(period)).hexdigest()
+
+
+def _make_valid_zip(path) -> None:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+
+
+def _archive_metadata(period: str, size: int) -> ArchiveMetadata:
+    return ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=f"https://www.sec.gov/files/dera/data/form-345/{period}.zip",
+        validation_status="validated",
+        file_size_bytes=size,
+    )
+
+
+def _put_archive_bytes(archive, tmp_path, period: str, payload: bytes) -> None:
+    src = tmp_path / f"{period}_payload.zip"
+    src.write_bytes(payload)
+    archive.put(period, str(src), metadata=_archive_metadata(period, len(payload)))
+
+
+def _rewrite_manifest(archive, period: str, mutate) -> None:
+    with open(archive._manifest_path(period), "r", encoding="utf-8") as f:
+        manifest = json.load(f)
+    mutate(manifest)
+    with open(archive._manifest_path(period), "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+
+
+def test_verify_archive_integrity_rejects_non_zip_with_matching_checksum(tmp_path):
+    """Non-ZIP bytes with a matching manifest SHA-256 must fail verification."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    payload = b"THIS IS NOT A ZIP ARCHIVE"
+    _put_archive_bytes(archive, tmp_path, period, payload)
+
+    assert archive.checksum(period) == hashlib.sha256(payload).hexdigest()
+
+    with pytest.raises(ArchiveError, match="not a structurally valid ZIP"):
+        _verify_archive_integrity(archive, period)
+
+
+def test_verify_archive_integrity_accepts_valid_zip_with_matching_manifest(tmp_path):
+    """A structurally valid ZIP with matching metadata passes verification."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file), metadata=_archive_metadata(period, zip_file.stat().st_size))
+
+    meta = _verify_archive_integrity(archive, period)
+    assert meta is not None
+    assert meta.period == period
+    assert meta.sha256 == hashlib.sha256(zip_file.read_bytes()).hexdigest()
+
+
+def test_verify_archive_integrity_rejects_wrong_period_identity(tmp_path):
+    """A manifest whose period does not match the requested period fails verification."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file), metadata=_archive_metadata(period, zip_file.stat().st_size))
+    _rewrite_manifest(archive, period, lambda m: m.__setitem__("period", "2024-Q2"))
+
+    with pytest.raises(ArchiveError, match="period mismatch"):
+        _verify_archive_integrity(archive, period)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda m: m.pop("period"),
+        lambda m: m.pop("sha256"),
+        lambda m: m.__setitem__("sha256", "not-a-sha256"),
+        lambda m: m.pop("source"),
+        lambda m: m.pop("validation_status"),
+        lambda m: m.__setitem__("validation_status", "unvalidated"),
+        lambda m: m.pop("retrieved_at"),
+        lambda m: m.pop("archive_path"),
+        lambda m: m.pop("file_size_bytes"),
+        lambda m: m.__setitem__("file_size_bytes", 1),
+    ],
+)
+def test_verify_archive_integrity_rejects_missing_or_invalid_metadata(tmp_path, mutate):
+    """Missing or malformed required manifest metadata fails verification."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file), metadata=_archive_metadata(period, zip_file.stat().st_size))
+    _rewrite_manifest(archive, period, mutate)
+
+    with pytest.raises(ArchiveError):
+        _verify_archive_integrity(archive, period)
+
+
+def test_verify_archive_integrity_rejects_malformed_manifest_json(tmp_path):
+    """A manifest that is not valid JSON fails closed with ArchiveError."""
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "archive"))
+    period = "2024-Q1"
+    zip_file = tmp_path / "valid.zip"
+    _make_valid_zip(zip_file)
+    archive.put(period, str(zip_file), metadata=_archive_metadata(period, zip_file.stat().st_size))
+
+    with open(archive._manifest_path(period), "w", encoding="utf-8") as f:
+        f.write("{not valid json")
+
+    with pytest.raises(ArchiveError, match="Malformed archive manifest"):
+        _verify_archive_integrity(archive, period)
+
+
+def test_completed_neon_period_not_skipped_when_archive_verification_fails(tmp_path, monkeypatch):
+    """A Neon COMPLETED period is not skipped when archive verification fails."""
+    db_url, archive = _env(tmp_path, monkeypatch, "invalid_zip")
+    period = "2024-Q1"
+
+    payload = b"NOT A ZIP BUT MANIFEST CHECKSUM MATCHES"
+    _put_archive_bytes(archive, tmp_path, period, payload)
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run when verification fails")),
+    )
+
+    with pytest.raises(ArchiveError, match="not a structurally valid ZIP"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 0
+
