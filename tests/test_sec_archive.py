@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import zipfile
 import pytest
 
@@ -513,6 +514,28 @@ def make_corrupt_crc_zip_bytes() -> bytes:
     return payload
 
 
+def make_unsupported_compression_zip_bytes() -> bytes:
+    """Return a ZIP with a valid central directory but an unsupported compression method."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    data = bytearray(buf.getvalue())
+    pos = data.find(b"PK\x03\x04")
+    assert pos >= 0
+    cd = data.find(b"PK\x01\x02")
+    assert cd >= 0
+    struct.pack_into("<H", data, pos + 8, 99)
+    struct.pack_into("<H", data, cd + 10, 99)
+    payload = bytes(data)
+    # The ZIP structure is still recognizable, so is_zipfile() alone accepts it.
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        assert zf.namelist() == ["SUBMISSION.tsv"]
+    with pytest.raises(NotImplementedError):
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            zf.testzip()
+    return payload
+
 def test_filesystem_orphan_zip_with_bad_crc_creates_no_manifest(tmp_path) -> None:
     """Filesystem ZIP-only recovery rejects a CRC-corrupt orphan and preserves it."""
     archive_dir = tmp_path / "archive"
@@ -578,3 +601,217 @@ def test_s3_orphan_zip_with_bad_crc_creates_no_manifest(tmp_path) -> None:
     assert f"sec-archives/{period}.json" not in store
     assert deletes == []
     assert backend.exists(period) is False
+
+
+def test_unsupported_compression_zip_is_structurally_recognizable() -> None:
+    payload = make_unsupported_compression_zip_bytes()
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        assert zf.namelist() == ["SUBMISSION.tsv"]
+    with pytest.raises(NotImplementedError):
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            zf.testzip()
+
+
+def test_validate_zip_bytes_for_recovery_unsupported_compression() -> None:
+    from archive import ArchiveIntegrityError, validate_zip_bytes_for_recovery
+
+    payload = make_unsupported_compression_zip_bytes()
+    with pytest.raises(ArchiveIntegrityError, match="invalid or unreadable ZIP") as exc_info:
+        validate_zip_bytes_for_recovery(payload, "2006-Q1")
+    assert isinstance(exc_info.value.__cause__, NotImplementedError)
+    msg = str(exc_info.value)
+    assert "ZIP object is preserved" in msg
+    assert "no manifest was created" in msg
+    assert "no SEC download was started" in msg
+
+
+def test_filesystem_orphan_zip_with_unsupported_compression_creates_no_manifest(tmp_path) -> None:
+    """Filesystem ZIP-only recovery rejects an unsupported-compression orphan and preserves it."""
+    archive_dir = tmp_path / "archive"
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    period = "2006-Q1"
+
+    corrupt = make_unsupported_compression_zip_bytes()
+    orphan = archive_dir / f"{period}.zip"
+    orphan.write_bytes(corrupt)
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+
+    with pytest.raises(ArchiveIntegrityError, match="invalid or unreadable ZIP"):
+        archive.put(period, str(valid))
+
+    assert orphan.read_bytes() == corrupt
+    assert (archive_dir / f"{period}.json").exists() is False
+    assert archive.exists(period) is False
+
+
+def test_s3_orphan_zip_with_unsupported_compression_creates_no_manifest(tmp_path) -> None:
+    """S3 ZIP-only recovery rejects an unsupported-compression orphan and preserves it."""
+    period = "2006-Q1"
+    corrupt = make_unsupported_compression_zip_bytes()
+    store = {f"sec-archives/{period}.zip": corrupt}
+    deletes = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class MockS3Client:
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            store[Key] = Body
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=MockS3Client())
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+
+    with pytest.raises(ArchiveIntegrityError, match="invalid or unreadable ZIP"):
+        backend.put(period, str(valid))
+
+    assert store[f"sec-archives/{period}.zip"] == corrupt
+    assert f"sec-archives/{period}.json" not in store
+    assert deletes == []
+    assert backend.exists(period) is False
+
+
+def test_s3_concurrent_zip_race_corrupt_raises_integrity_error(tmp_path) -> None:
+    """A competing worker's CRC-corrupt ZIP surfaced via the 412 race aborts with integrity error."""
+    period = "2006-Q1"
+    corrupt = make_corrupt_crc_zip_bytes()
+    store = {}
+    deletes = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class RacingClient:
+        def __init__(self) -> None:
+            self.zip_conditional_writes = 0
+
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key.endswith(".zip") and kwargs.get("IfNoneMatch") == "*":
+                self.zip_conditional_writes += 1
+                store[Key] = corrupt
+                raise Exception("PreconditionFailed 412")
+            if kwargs.get("IfNoneMatch") == "*" and Key in store:
+                raise Exception("PreconditionFailed 412")
+            store[Key] = Body
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    client = RacingClient()
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=client)
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+
+    with pytest.raises(ArchiveIntegrityError, match="invalid or unreadable ZIP"):
+        backend.put(period, str(valid))
+
+    assert client.zip_conditional_writes == 1
+    assert store[f"sec-archives/{period}.zip"] == corrupt
+    assert f"sec-archives/{period}.json" not in store
+    assert deletes == []
+    assert backend.exists(period) is False
+
+
+def test_s3_concurrent_zip_race_valid_same_content_recovers(tmp_path) -> None:
+    """A competing worker's valid same-content ZIP surfaced via the 412 race recovers successfully."""
+    period = "2006-Q1"
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    incoming_bytes = valid.read_bytes()
+    incoming_sha = hashlib.sha256(incoming_bytes).hexdigest()
+
+    store = {}
+    deletes = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class RacingClient:
+        def __init__(self) -> None:
+            self.zip_conditional_writes = 0
+            self.manifest_conditional_writes = 0
+
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key.endswith(".zip") and kwargs.get("IfNoneMatch") == "*":
+                self.zip_conditional_writes += 1
+                store[Key] = incoming_bytes
+                raise Exception("PreconditionFailed 412")
+            if Key.endswith(".json") and kwargs.get("IfNoneMatch") == "*":
+                self.manifest_conditional_writes += 1
+                if Key in store:
+                    raise Exception("PreconditionFailed 412")
+                store[Key] = Body
+                return {}
+            if kwargs.get("IfNoneMatch") == "*" and Key in store:
+                raise Exception("PreconditionFailed 412")
+            store[Key] = Body
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    client = RacingClient()
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=client)
+
+    meta = backend.put(period, str(valid))
+
+    assert client.zip_conditional_writes == 1
+    assert meta.sha256 == incoming_sha
+    assert store[f"sec-archives/{period}.zip"] == incoming_bytes
+    assert f"sec-archives/{period}.json" in store
+    assert deletes == []
+    assert backend.exists(period) is True

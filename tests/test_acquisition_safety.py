@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import os
+import struct
 import zipfile
 import pytest
 
@@ -1318,6 +1319,124 @@ def test_corrupt_crc_orphan_zip_not_promoted_s3(tmp_path, monkeypatch):
 
     period = "2006-Q1"
     payload = _corrupt_crc_zip_bytes()
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+    store = {zip_key: payload}
+    deletes = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class MockS3Client:
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            store[Key] = Body
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    s3_backend = S3SECArchive(
+        bucket="test-bucket", prefix="sec-archives", s3_client=MockS3Client()
+    )
+    monkeypatch.setattr("archive.get_archive_backend", lambda *a, **k: s3_backend)
+
+    assert s3_backend.is_incomplete(period) is True
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+
+    with pytest.raises(ArchiveError, match="invalid or unreadable ZIP"):
+        run_historical_acquisition(period, period, reference_period="2006-Q1")
+
+    assert store[zip_key] == payload
+    assert manifest_key not in store
+    assert deletes == []
+    assert downloads == []
+    assert s3_backend.exists(period) is False
+
+
+def _unsupported_compression_zip_bytes() -> bytes:
+    """Return a structurally recognizable ZIP with an unsupported compression method."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    data = bytearray(buf.getvalue())
+    pos = data.find(b"PK\x03\x04")
+    assert pos >= 0
+    cd = data.find(b"PK\x01\x02")
+    assert cd >= 0
+    struct.pack_into("<H", data, pos + 8, 99)
+    struct.pack_into("<H", data, cd + 10, 99)
+    payload = bytes(data)
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+    return payload
+
+
+def test_unsupported_compression_zip_is_structurally_recognizable_acq():
+    payload = _unsupported_compression_zip_bytes()
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+    with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+        assert zf.namelist() == ["SUBMISSION.tsv"]
+    with pytest.raises(NotImplementedError):
+        with zipfile.ZipFile(io.BytesIO(payload)) as zf:
+            zf.testzip()
+
+
+def test_unsupported_compression_orphan_zip_not_promoted_filesystem(tmp_path, monkeypatch):
+    db_url, archive = _env(tmp_path, monkeypatch, "uc_orphan_fs")
+    period = "2024-Q1"
+
+    payload = _unsupported_compression_zip_bytes()
+    zip_path = archive._zip_path(period)
+    with open(zip_path, "wb") as f:
+        f.write(payload)
+
+    assert archive.is_incomplete(period) is True
+
+    delete_calls = []
+    monkeypatch.setattr(
+        FilesystemSECArchive,
+        "delete_incomplete_archive",
+        lambda self, p: delete_calls.append(p),
+    )
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+
+    with pytest.raises(ArchiveError, match="invalid or unreadable ZIP"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    with open(zip_path, "rb") as f:
+        assert f.read() == payload
+    assert os.path.exists(archive._manifest_path(period)) is False
+    assert archive.exists(period) is False
+    assert delete_calls == []
+    assert downloads == []
+
+
+def test_unsupported_compression_orphan_zip_not_promoted_s3(tmp_path, monkeypatch):
+    db_url = f"sqlite:///{tmp_path / 'uc_orphan_s3'}.db"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("SEC_USER_AGENT", "TestBot/1.0 test@example.com")
+
+    period = "2006-Q1"
+    payload = _unsupported_compression_zip_bytes()
     zip_key = f"sec-archives/{period}.zip"
     manifest_key = f"sec-archives/{period}.json"
     store = {zip_key: payload}

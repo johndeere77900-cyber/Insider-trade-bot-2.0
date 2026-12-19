@@ -313,10 +313,16 @@ class S3SECArchive(SECArchiveInterface):
                         try:
                             existing_obj = client.get_object(Bucket=self.bucket, Key=zip_key)
                             existing_bytes = existing_obj["Body"].read()
-                            existing_sha, _ = self._compute_sha256(existing_bytes)
                         except Exception as inner_exc:
                             raise ArchiveError(f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}") from inner_exc
 
+                        # A competing worker may have created a CRC-corrupt or
+                        # otherwise unreadable ZIP after the initial existence
+                        # check. Validate its structure and every entry CRC
+                        # before any manifest is created. Preserve the object.
+                        validate_zip_bytes_for_recovery(existing_bytes, norm_period)
+
+                        existing_sha, _ = self._compute_sha256(existing_bytes)
                         if existing_sha != calc_sha256:
                             raise ArchiveExistsError(
                                 f"Concurrent upload conflict for period '{norm_period}': ZIP exists with different SHA-256."

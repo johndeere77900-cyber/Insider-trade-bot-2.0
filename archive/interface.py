@@ -231,6 +231,7 @@ def validate_zip_bytes_for_recovery(raw: bytes, period: str) -> None:
         OSError,
         ValueError,
         RuntimeError,
+        NotImplementedError,
     ) as exc:
         _fail(str(exc), exc)
 

@@ -146,6 +146,7 @@ def _verify_archive_integrity(archive_backend, period: str):
         OSError,
         ValueError,
         RuntimeError,
+        NotImplementedError,
     ) as exc:
         raise ArchiveError(
             f"Archive ZIP for period '{norm_period}' is not a structurally valid ZIP: "
