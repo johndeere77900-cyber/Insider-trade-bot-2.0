@@ -750,13 +750,11 @@ def test_verify_run1_normalized_amendment_absent_archive_not_testable(tmp_path: 
 
     state_file = str(tmp_path / "sec_norm_amend_run1_stats.json")
 
-    res = verify_run1("2006-Q1", state_file)
-    assert res == 0
+    # A Neon-COMPLETED period whose archive is missing must fail verification.
+    with pytest.raises(SystemExit):
+        verify_run1("2006-Q1", state_file)
 
-    with open(state_file, "r") as f:
-        saved = json.load(f)
-
-    assert saved["amendment_result"] == "NOT TESTABLE"
+    assert not Path(state_file).exists()
 
 
 def test_verify_run1_malformed_archive_fails_verification(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -803,7 +801,7 @@ def test_verify_run1_malformed_archive_fails_verification(tmp_path: Path, monkey
 
     state_file = str(tmp_path / "sec_corrupt_run1_stats.json")
 
-    with pytest.raises(Exception):
+    with pytest.raises(SystemExit):
         verify_run1("2006-Q1", state_file)
 
 
@@ -849,13 +847,11 @@ def test_verify_run1_archive_absent_yields_not_testable(tmp_path: Path, monkeypa
 
     state_file = str(tmp_path / "sec_absent_run1_stats.json")
 
-    res = verify_run1("2006-Q1", state_file)
-    assert res == 0
+    # A Neon-COMPLETED period whose archive is missing must fail verification.
+    with pytest.raises(SystemExit):
+        verify_run1("2006-Q1", state_file)
 
-    with open(state_file, "r") as f:
-        data = json.load(f)
-
-    assert data["amendment_result"] == "NOT TESTABLE"
+    assert not Path(state_file).exists()
 
 
 def test_verify_run1_archive_error_propagates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -956,6 +952,26 @@ def test_verify_run1_lean_neon_mode_null_raw_payload(tmp_path: Path, monkeypatch
             """
         )
         conn.commit()
+
+    # Lean storage requires a verified archive before the period is accepted.
+    import zipfile
+
+    from archive import FilesystemSECArchive
+
+    archive_dir = tmp_path / "lean_archive"
+    zip_file = tmp_path / "2006Q1_lean.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr(
+            "SUBMISSION.tsv",
+            "ACCESSION_NUMBER\tISSUERCIK\tISSUERNAME\tISSUERTRADINGSYMBOL\tFILING_DATE\n"
+            "0000000000-06-000001\t0000001234\tACME CORP\tACME\t2006-01-16\n",
+        )
+
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    archive.put("2006-Q1", str(zip_file))
+
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
 
     state_file = str(tmp_path / "sec_lean_run1_stats.json")
 

@@ -7,12 +7,19 @@ and enables idempotent, resumable execution across runs.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from database.connection import connect, initialize_database, is_postgresql_url
 from storage.repository import _placeholder, _row_value, utc_now
+
+
+_QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
+
+# Values that mean "resolve the reference from authoritative storage".
+_REFERENCE_ALIASES = {"AUTO", "LATEST", "AUTHORITATIVE"}
 
 
 def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
@@ -56,6 +63,98 @@ def get_latest_available_sec_period(
         "No authoritative SEC dataset period is available from completed "
         "ingestion state or archive backend."
     )
+
+
+def period_index(period: str) -> int:
+    """Return the absolute quarter index for a 'YYYY-QX' period. Raises ValueError when invalid."""
+    norm = AcquisitionStateManager.normalize_period(period)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        raise ValueError(
+            f"Invalid period '{period}'. Expected format YYYY-Q1, YYYY-Q2, "
+            "YYYY-Q3, or YYYY-Q4."
+        )
+    return int(norm[:4]) * 4 + (int(norm[-1]) - 1)
+
+
+def validate_retention_reference_input(reference_period: Optional[str]) -> str:
+    """
+    Validate the requested retention reference before any infrastructure is touched.
+
+    Returns either 'auto' (resolve from authoritative storage) or a normalized
+    'YYYY-QX' period. A missing or malformed reference raises ValueError so the
+    run fails closed before any download, archive write, or database write.
+    """
+    if reference_period is None or not str(reference_period).strip():
+        raise ValueError(
+            "reference_period is required for historical acquisition. "
+            "Pass the latest authoritative SEC dataset period (YYYY-Q1 to YYYY-Q4), "
+            "or 'auto' to resolve it from completed ingestion state and the archive. "
+            "The requested backfill end period must never define the retention window."
+        )
+
+    cleaned = str(reference_period).strip().upper()
+    if cleaned in _REFERENCE_ALIASES:
+        return "auto"
+
+    norm = AcquisitionStateManager.normalize_period(cleaned)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        raise ValueError(
+            f"Invalid reference_period '{reference_period}'. "
+            "Expected format YYYY-Q1, YYYY-Q2, YYYY-Q3, or YYYY-Q4, or 'auto'."
+        )
+    return norm
+
+
+def resolve_retention_reference_period(
+    reference_period: Optional[str],
+    *,
+    end_period: Optional[str] = None,
+    database_url: Optional[str] = None,
+    archive_backend: Any = None,
+) -> str:
+    """
+    Resolve and validate the operational retention reference period.
+
+    The reference must represent the latest authoritative SEC dataset period.
+    Rules:
+    - A missing or malformed reference period raises ValueError (fail closed).
+    - 'auto' resolves the latest completed ingestion period or complete archive
+      period. When no authoritative period exists, the run fails closed.
+    - An explicit reference older than the requested end period raises ValueError,
+      so a historical backfill cannot narrow the retention window by choosing an
+      older end date.
+    - An explicit reference is used as given and does not trigger a latest-period
+      lookup, so an operator-selected window stays fixed for every period in the
+      run and never depends on archive listing.
+
+    Storage, database and archive errors propagate instead of being treated as
+    "no authoritative period".
+    """
+    requested = validate_retention_reference_input(reference_period)
+
+    if requested == "auto":
+        try:
+            latest_authoritative = AcquisitionStateManager.normalize_period(
+                get_latest_available_sec_period(database_url, archive_backend)
+            )
+        except RuntimeError as exc:
+            raise ValueError(
+                "reference_period 'auto' cannot be resolved: no authoritative SEC "
+                "dataset period is available from completed ingestion state or the "
+                "archive. Pass the latest authoritative period explicitly."
+            ) from exc
+        return latest_authoritative
+
+    if end_period is not None and str(end_period).strip():
+        end_index = period_index(end_period)
+        if period_index(requested) < end_index:
+            raise ValueError(
+                f"Invalid reference_period '{requested}': it is older than the "
+                f"requested end period '{end_period}'. A historical backfill must "
+                "not narrow the operational retention window."
+            )
+
+    return requested
 
 
 @dataclass

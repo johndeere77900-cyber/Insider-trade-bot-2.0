@@ -11,6 +11,14 @@ on:
         description: 'End period (e.g. 2010-Q4)'
         required: true
         default: '2010-Q4'
+      reference_period:
+        description: >-
+          Authoritative SEC dataset period that anchors the operational retention
+          window (YYYY-Q1 to YYYY-Q4), or 'auto' to use the latest completed
+          ingestion period / complete archive period. Never derived from the
+          requested end period.
+        required: true
+        default: 'auto'
       batch_size:
         description: 'Batch size for database insertion'
         required: true
@@ -64,6 +72,19 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
 
+      - name: Validate Retention Reference Period
+        run: |
+          if [ -z "${REFERENCE_PERIOD}" ]; then
+            echo "::error::reference_period is required. Set it to the latest authoritative SEC dataset period (YYYY-QX) or 'auto'."
+            exit 1
+          fi
+          if ! printf '%s' "${REFERENCE_PERIOD}" | grep -Eq '^([0-9]{4}-Q[1-4]|auto|latest|authoritative)$'; then
+            echo "::error::Invalid reference_period '${REFERENCE_PERIOD}'. Expected YYYY-Q1 to YYYY-Q4 or 'auto'."
+            exit 1
+          fi
+        env:
+          REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}
+
       - name: Run Historical Ingestion Engine (R2 Archive + Lean Operational Cache)
         run: |
           if [ "${FORCE}" = "true" ]; then
@@ -83,7 +104,7 @@ jobs:
         env:
           START_PERIOD: ${{ github.event.inputs.start_period }}
           END_PERIOD: ${{ github.event.inputs.end_period }}
-          REFERENCE_PERIOD: ${{ github.event.inputs.end_period }}
+          REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}
           BATCH_SIZE: ${{ github.event.inputs.batch_size }}
           FORCE: ${{ github.event.inputs.force }}
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
@@ -91,9 +112,9 @@ jobs:
           SEC_STORE_RAW_PAYLOAD: "false"
           SEC_OPERATIONAL_RETENTION_YEARS: "3"
 
-      - name: Verify Range Ingestion & Output Final Report
+      - name: Verify Range Ingestion, Archive Integrity & Output Final Report
         run: |
-          python scripts/verify_ingestion.py --verify-range --start "${START_PERIOD}" --end "${END_PERIOD}"
+          python scripts/verify_ingestion.py --verify-range --verify-archive --start "${START_PERIOD}" --end "${END_PERIOD}"
         env:
           START_PERIOD: ${{ github.event.inputs.start_period }}
           END_PERIOD: ${{ github.event.inputs.end_period }}

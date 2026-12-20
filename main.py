@@ -166,23 +166,17 @@ def run_historical_acquisition(
     """
     Execute historical SEC dataset acquisition from start_period to end_period
     using temporary disk files and bounded streaming batches to prevent high memory usage.
+
+    The operational retention window is anchored to an explicit reference period.
+    The requested backfill end period never defines that window.
     """
-    import re
+    from data.acquisition_state import (
+        resolve_retention_reference_period,
+        validate_retention_reference_input,
+    )
 
-    if reference_period is None or not str(reference_period).strip():
-        raise ValueError(
-            "reference_period is required for historical acquisition. "
-            "Pass --reference-period using the authoritative SEC dataset "
-            "period that should anchor the operational retention window."
-        )
-
-    retention_ref = str(reference_period).strip().upper()
-
-    if not re.fullmatch(r"\d{4}-Q[1-4]", retention_ref):
-        raise ValueError(
-            f"Invalid reference_period '{reference_period}'. "
-            "Expected format YYYY-Q1, YYYY-Q2, YYYY-Q3, or YYYY-Q4."
-        )
+    # Validate before any infrastructure, network, archive or database access.
+    retention_request = validate_retention_reference_input(reference_period)
 
     import hashlib
     import os
@@ -235,6 +229,20 @@ def run_historical_acquisition(
     period_range = state_mgr.parse_period_range(start_period, end_period)
 
     retention_years = getattr(settings, "sec_operational_retention_years", 3)
+
+    # Resolve the retention reference against authoritative storage. This fails
+    # closed when the reference is missing, malformed, or older than the latest
+    # authoritative SEC dataset period.
+    retention_ref = resolve_retention_reference_period(
+        retention_request,
+        end_period=end_period,
+        database_url=db_url,
+        archive_backend=archive_backend,
+    )
+    print(
+        f"Operational retention reference period: {retention_ref} "
+        f"(retention_years={retention_years})."
+    )
 
 
     periods_processed = 0
@@ -600,7 +608,17 @@ def main() -> int:
             ),
         )
         args = parser.parse_args()
-        return run_historical_acquisition(args.start, args.end, batch_size=args.batch_size, force=args.force, reference_period=args.reference_period)
+        try:
+            return run_historical_acquisition(
+                args.start,
+                args.end,
+                batch_size=args.batch_size,
+                force=args.force,
+                reference_period=args.reference_period,
+            )
+        except ValueError as exc:
+            print(f"Historical acquisition configuration error: {exc}", file=sys.stderr)
+            return 2
 
     try:
         settings = load_environment()

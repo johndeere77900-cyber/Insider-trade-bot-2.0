@@ -14,10 +14,15 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
+import io
 import json
 import os
+import re
 import sys
 import tempfile
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
@@ -142,6 +147,143 @@ def check_temp_files_cleaned(period: str) -> bool:
         print(f"ERROR: Temporary ZIP file(s) found after run: {matches}", file=sys.stderr)
         return False
     return True
+
+
+class ArchiveVerificationError(Exception):
+    """Raised when the immutable object-storage archive for a period is missing or invalid."""
+
+
+_QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
+_SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
+
+
+def build_archive_backend() -> Any:
+    """Build the configured archive backend (S3/R2 or filesystem) for verification."""
+    from archive import get_archive_backend
+
+    settings = load_environment()
+    archive_kwargs: Dict[str, Any] = {}
+    if settings.sec_archive_bucket:
+        archive_kwargs["bucket"] = settings.sec_archive_bucket
+    if settings.sec_archive_endpoint_url:
+        archive_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
+    archive_kwargs["region_name"] = (
+        os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
+    )
+    return get_archive_backend(
+        backend_type=settings.sec_archive_backend,
+        archive_path=settings.sec_archive_path,
+        **archive_kwargs,
+    )
+
+
+def verify_archive_period(period: str, archive_backend: Any) -> Any:
+    """
+    Independently verify the immutable archive for a period. Read-only.
+
+    A Neon ingestion_state of COMPLETED is not evidence that the archive exists.
+    This check reads the ZIP object and its manifest from the archive backend and
+    proves: both objects exist, the manifest identity and metadata are valid for
+    the period, the manifest SHA-256 and size match the actual ZIP bytes, and the
+    ZIP structure and every entry CRC are valid.
+
+    Returns the manifest on success and never repairs, uploads or deletes objects.
+    Raises ArchiveVerificationError on any failure. Storage and network errors
+    propagate unchanged so they are never mistaken for a missing archive.
+    """
+    from archive import ArchiveError, ArchiveNotFoundError
+
+    norm_period = AcquisitionStateManager.normalize_period(period)
+
+    def _fail(detail: str) -> None:
+        raise ArchiveVerificationError(
+            f"Archive verification failed for period '{norm_period}': {detail}"
+        )
+
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm_period):
+        _fail(f"'{period}' is not a normalized SEC quarter period (YYYY-Q1..YYYY-Q4)")
+
+    if not archive_backend.exists(norm_period):
+        _fail(
+            "the archive ZIP object and/or its manifest is missing from the "
+            "archive backend"
+        )
+
+    metadata_reader = getattr(archive_backend, "metadata", None)
+    try:
+        if not callable(metadata_reader):
+            _fail("the archive backend cannot read the manifest")
+        meta = metadata_reader(norm_period)
+    except ArchiveNotFoundError:
+        _fail("the archive manifest is missing")
+    except ArchiveError:
+        raise
+
+    try:
+        zip_bytes = archive_backend.get(norm_period)
+    except ArchiveNotFoundError:
+        _fail("the archive ZIP object is missing")
+
+    manifest_period = str(getattr(meta, "period", "") or "").strip().upper()
+    if manifest_period != norm_period:
+        _fail(
+            f"the manifest records period '{getattr(meta, 'period', '')}' instead of "
+            f"'{norm_period}'"
+        )
+
+    source = str(getattr(meta, "source", "") or "").strip().upper()
+    if source != "SEC":
+        _fail(f"the manifest source field is missing or invalid ({getattr(meta, 'source', '')!r})")
+
+    validation_status = str(getattr(meta, "validation_status", "") or "").strip().lower()
+    if validation_status != "validated":
+        _fail(
+            "the manifest validation_status field is missing or invalid "
+            f"({getattr(meta, 'validation_status', '')!r})"
+        )
+
+    manifest_sha256 = str(getattr(meta, "sha256", "") or "").strip().lower()
+    if not _SHA256_PATTERN.fullmatch(manifest_sha256):
+        _fail(f"the manifest sha256 field is missing or malformed ({getattr(meta, 'sha256', '')!r})")
+
+    file_size = getattr(meta, "file_size_bytes", None)
+    if isinstance(file_size, bool) or not isinstance(file_size, int) or file_size <= 0:
+        _fail(f"the manifest file_size_bytes field is missing or invalid ({file_size!r})")
+    if file_size != len(zip_bytes):
+        _fail(
+            f"the manifest file_size_bytes {file_size} does not match the stored "
+            f"ZIP size {len(zip_bytes)}"
+        )
+
+    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+    if actual_sha256 != manifest_sha256:
+        _fail(
+            f"the manifest sha256 {manifest_sha256} does not match the stored ZIP "
+            f"sha256 {actual_sha256}"
+        )
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            if not zf.namelist():
+                _fail("the stored ZIP contains no entries")
+            bad_entry = zf.testzip()
+            if bad_entry is not None:
+                _fail(f"the stored ZIP failed the entry CRC check at {bad_entry!r}")
+    except ArchiveVerificationError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
+        _fail(f"the stored ZIP is not a structurally valid ZIP ({exc})")
+
+    return meta
 
 
 def verify_run1(period: str, state_file: str) -> int:
@@ -293,33 +435,41 @@ def verify_run1(period: str, state_file: str) -> int:
         )
         period_rows = query_all(conn, db_url, period_sql, (start_date, end_date))
 
-        # Check if archive-backed raw details are needed (lean storage mode where raw_payload is NULL in Neon)
+        # Lean storage mode keeps raw details only in the immutable archive, so the
+        # archive must be independently verified. An explicit archive backend
+        # configuration also requires verification.
+        needs_archive = any(
+            get_field(r, "raw_payload", period_tx_cols) is None for r in period_rows
+        )
         archive_raw_by_hash = {}
         archive_genuinely_absent = False
-        if any(get_field(r, "raw_payload", period_tx_cols) is None for r in period_rows):
-            from archive import ArchiveError, ArchiveNotFoundError, get_archive_backend
-            from data.sec_dataset_pipeline import parse_dataset_zip
-            settings = load_environment()
-            archive_kwargs = {}
-            if settings.sec_archive_bucket:
-                archive_kwargs["bucket"] = settings.sec_archive_bucket
-            if settings.sec_archive_endpoint_url:
-                archive_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
+        archive_sha256: Optional[str] = None
+        archive_verification_status = "NOT REQUIRED"
 
-            archive_backend = get_archive_backend(
-                backend_type=settings.sec_archive_backend,
-                archive_path=settings.sec_archive_path,
-                **archive_kwargs,
+        if needs_archive or os.environ.get("SEC_ARCHIVE_BACKEND", "").strip():
+            archive_backend = build_archive_backend()
+            try:
+                verified_meta = verify_archive_period(period, archive_backend)
+            except ArchiveVerificationError as exc:
+                print(f"ERROR: {exc}", file=sys.stderr)
+                sys.exit(1)
+
+            archive_sha256 = str(getattr(verified_meta, "sha256", ""))
+            archive_verification_status = "PASS"
+            print(
+                f"ARCHIVE VERIFICATION: PASS (period {period}, "
+                f"sha256 {archive_sha256}, "
+                f"size {getattr(verified_meta, 'file_size_bytes', 0)} bytes)."
             )
 
-            if archive_backend.exists(period):
+            if needs_archive:
+                from data.sec_dataset_pipeline import parse_dataset_zip
+
                 zip_bytes = archive_backend.get(period)
                 for rec in parse_dataset_zip(zip_bytes):
                     h = rec.get("record_hash")
                     if h:
                         archive_raw_by_hash[h] = rec.get("raw", {})
-            else:
-                archive_genuinely_absent = True
 
         dq_pass = True
 
@@ -458,12 +608,14 @@ def verify_run1(period: str, state_file: str) -> int:
             "latest_date": json_safe_value(latest_date),
             "multi_owner_result": multi_owner_result,
             "amendment_result": amendment_result,
+            "archive_verification": archive_verification_status,
+            "archive_sha256": archive_sha256,
         }
 
         with open(state_file, "w", encoding="utf-8") as f:
             json.dump(run1_data, f, indent=2)
 
-        print(f"Run 1 verification PASSED. Total DB Records: {total_tx_count}, Period {period} Records: {period_tx_count}. Multi-Owner: {multi_owner_result}, Amendment: {amendment_result}. Saved state to {state_file}.")
+        print(f"Run 1 verification PASSED. Total DB Records: {total_tx_count}, Period {period} Records: {period_tx_count}. Multi-Owner: {multi_owner_result}, Amendment: {amendment_result}, Archive: {archive_verification_status}. Saved state to {state_file}.")
         return 0
 
 
@@ -653,7 +805,7 @@ def verify_run2(period: str, state_file: str) -> int:
         return 0
 
 
-def verify_range(start_period: str, end_period: str) -> int:
+def verify_range(start_period: str, end_period: str, verify_archive: bool = False) -> int:
     """Verify a historical period range and output summary report."""
     db_url = get_db_url()
     state_mgr = AcquisitionStateManager(db_url)
@@ -732,7 +884,21 @@ def verify_range(start_period: str, end_period: str) -> int:
         earliest_tx = get_field(row, "min_d", tx_date_cols) if row else None
         latest_tx = get_field(row, "max_d", tx_date_cols) if row else None
 
-    overall_pass = (periods_failed == 0) and (periods_completed == periods_requested_count)
+    archive_failures: list = []
+    if verify_archive:
+        archive_backend = build_archive_backend()
+        for p_str in requested_periods:
+            try:
+                verify_archive_period(p_str, archive_backend)
+            except ArchiveVerificationError as exc:
+                archive_failures.append(p_str)
+                print(f"ERROR: {exc}", file=sys.stderr)
+
+    overall_pass = (
+        (periods_failed == 0)
+        and (periods_completed == periods_requested_count)
+        and not archive_failures
+    )
 
     print("\nHISTORICAL SEC BACKFILL\n")
     print("Requested range:")
@@ -748,6 +914,9 @@ def verify_range(start_period: str, end_period: str) -> int:
     print(f"Ingestion states:      {ingestion_states}\n")
     print(f"Earliest transaction:  {earliest_tx}")
     print(f"Latest transaction:    {latest_tx}\n")
+    if verify_archive:
+        print(f"Archive verified:      {periods_requested_count - len(archive_failures)}")
+        print(f"Archive failures:      {len(archive_failures)}\n")
     print(f"OVERALL: {'PASS' if overall_pass else 'FAIL'}\n")
 
     if not overall_pass:
@@ -763,13 +932,21 @@ def main() -> int:
     parser.add_argument("--period", default="2006-Q1", help="Target SEC dataset period")
     parser.add_argument("--state-file", default="/tmp/sec_run1_stats.json", help="Path to JSON state file between runs")
     parser.add_argument("--verify-range", action="store_true", help="Verify range of historical periods")
+    parser.add_argument(
+        "--verify-archive",
+        action="store_true",
+        help=(
+            "Independently verify the archive ZIP and manifest for every requested "
+            "period during range verification"
+        ),
+    )
     parser.add_argument("--start", default="2006-Q1", help="Start period for range verification")
     parser.add_argument("--end", default="2010-Q4", help="End period for range verification")
 
     args = parser.parse_args()
 
     if args.verify_range:
-        return verify_range(args.start, args.end)
+        return verify_range(args.start, args.end, verify_archive=args.verify_archive)
 
     if args.run == 1:
         return verify_run1(args.period, args.state_file)
