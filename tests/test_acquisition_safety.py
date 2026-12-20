@@ -20,7 +20,13 @@ from archive import (
     S3SECArchive,
     get_archive_backend,
 )
-from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period, get_current_sec_period
+from data.acquisition_state import (
+    AcquisitionStateManager,
+    get_current_sec_period,
+    get_latest_archived_sec_period,
+    get_latest_authoritative_sec_period,
+    get_latest_completed_ingestion_period,
+)
 from main import _verify_archive_integrity, run_historical_acquisition
 from storage.repository import count_records, store_bulk_insider_transactions
 from data.sec_dataset_pipeline import NormalizedBulkTransaction
@@ -166,10 +172,14 @@ def test_explicit_reference_period_prevents_latest_period_lookup(tmp_path, monke
     monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
     monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
 
-    def fail_latest_lookup(*args, **kwargs):
-        raise AssertionError("latest-period discovery must not be used when reference_period is explicit")
+    def no_cross_verified_authority(*args, **kwargs):
+        raise RuntimeError("no cross-verified authority available")
 
-    monkeypatch.setattr("data.acquisition_state.get_latest_available_sec_period", fail_latest_lookup)
+    # An explicit reference is used as given when no cross-verified authority exists.
+    monkeypatch.setattr(
+        "data.acquisition_state.get_latest_authoritative_sec_period",
+        no_cross_verified_authority,
+    )
 
     def mock_download(year, qtr, user_agent, target_path):
         with zipfile.ZipFile(target_path, "w") as zf:
@@ -314,6 +324,19 @@ def test_s3_orphan_zip_recovery_zero_sec_downloads(tmp_path, monkeypatch):
                 raise Exception("NotFound 404")
             return {"Body": MockBody(store[Key])}
 
+        def get_paginator(self, operation_name: str):
+            class MockPaginator:
+                def paginate(self, Bucket: str, Prefix: str):
+                    class Page:
+                        def get(self, name, default=None):
+                            if name != "Contents":
+                                return default
+                            return [{"Key": k} for k in store if k.startswith(Prefix)]
+
+                    yield Page()
+
+            return MockPaginator()
+
     mock_client = MockS3Client()
     s3_backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=mock_client)
     monkeypatch.setattr("archive.get_archive_backend", lambda *a, **k: s3_backend)
@@ -332,31 +355,40 @@ def test_s3_orphan_zip_recovery_zero_sec_downloads(tmp_path, monkeypatch):
     assert s3_backend.exists(period) is True
 
 
-def test_latest_available_sec_period_detection(tmp_path):
+def test_latest_authoritative_period_requires_cross_verified_evidence(tmp_path):
+    """Local Neon or R2 evidence alone is never the latest authoritative SEC period."""
     db_file = tmp_path / "latest_period_test.db"
     db_url = f"sqlite:///{db_file}"
     archive_dir = tmp_path / "archive"
     archive = FilesystemSECArchive(base_path=str(archive_dir))
 
-    # 1. Uninitialized state (no completed DB period, no archived period) -> raises RuntimeError
+    # 1. Uninitialized state (no completed DB period, no archived period) -> RuntimeError
     with pytest.raises(RuntimeError, match="No authoritative SEC dataset period is available"):
-        get_latest_available_sec_period(db_url, archive)
+        get_latest_authoritative_sec_period(db_url, archive)
 
-    # 2. Add completed period in DB (2025-Q3)
+    # 2. A completed period in the local database is local evidence only.
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion("2025-Q3", 100, 100, 0, 0, 0, status="COMPLETED")
-    assert get_latest_available_sec_period(db_url, archive) == "2025-Q3"
+    assert get_latest_completed_ingestion_period(db_url) == "2025-Q3"
+    with pytest.raises(RuntimeError, match="No authoritative SEC dataset period is available"):
+        get_latest_authoritative_sec_period(db_url, archive)
 
-    # 3. Add newer archive in R2 (2026-Q1)
-    zfile = tmp_path / "2026Q1.zip"
+    # 3. Verify the same period in the archive: now it is cross-verified.
+    zfile = tmp_path / "2025Q3.zip"
     with zipfile.ZipFile(zfile, "w") as zf:
         zf.writestr("test.txt", "content")
-    archive.put("2026-Q1", str(zfile))
+    archive.put("2025-Q3", str(zfile))
+    assert get_latest_authoritative_sec_period(db_url, archive) == "2025-Q3"
 
-    # Returns 2026-Q1 (max of DB and R2)
-    assert get_latest_available_sec_period(db_url, archive) == "2026-Q1"
+    # 4. A newer archive-only period must not become authoritative.
+    newer_zip = tmp_path / "2026Q1.zip"
+    with zipfile.ZipFile(newer_zip, "w") as zf:
+        zf.writestr("test.txt", "content")
+    archive.put("2026-Q1", str(newer_zip))
+    assert get_latest_archived_sec_period(archive) == "2026-Q1"
+    assert get_latest_authoritative_sec_period(db_url, archive) == "2025-Q3"
 
-    # 4. Verify historical acquisition end_period="2010-Q4" evaluated relative to 2026-Q1 reference
+    # 5. Verify historical acquisition end_period="2010-Q4" evaluated relative to a 2026-Q1 reference
     assert AcquisitionStateManager.is_within_operational_retention(
         "2010-Q4",
         reference_period="2026-Q1",
@@ -1349,6 +1381,19 @@ def test_corrupt_crc_orphan_zip_not_promoted_s3(tmp_path, monkeypatch):
             deletes.append(Key)
             store.pop(Key, None)
 
+        def get_paginator(self, operation_name: str):
+            class MockPaginator:
+                def paginate(self, Bucket: str, Prefix: str):
+                    class Page:
+                        def get(self, name, default=None):
+                            if name != "Contents":
+                                return default
+                            return [{"Key": k} for k in store if k.startswith(Prefix)]
+
+                    yield Page()
+
+            return MockPaginator()
+
     s3_backend = S3SECArchive(
         bucket="test-bucket", prefix="sec-archives", s3_client=MockS3Client()
     )
@@ -1466,6 +1511,19 @@ def test_unsupported_compression_orphan_zip_not_promoted_s3(tmp_path, monkeypatc
         def delete_object(self, Bucket: str, Key: str):
             deletes.append(Key)
             store.pop(Key, None)
+
+        def get_paginator(self, operation_name: str):
+            class MockPaginator:
+                def paginate(self, Bucket: str, Prefix: str):
+                    class Page:
+                        def get(self, name, default=None):
+                            if name != "Contents":
+                                return default
+                            return [{"Key": k} for k in store if k.startswith(Prefix)]
+
+                    yield Page()
+
+            return MockPaginator()
 
     s3_backend = S3SECArchive(
         bucket="test-bucket", prefix="sec-archives", s3_client=MockS3Client()

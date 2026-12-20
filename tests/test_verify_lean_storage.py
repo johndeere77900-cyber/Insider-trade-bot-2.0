@@ -7,8 +7,10 @@ from __future__ import annotations
 import json
 import os
 import sys
+import zipfile
 import pytest
 
+from archive import FilesystemSECArchive
 from data.acquisition_state import AcquisitionStateManager
 from database.connection import connect, initialize_database
 from scripts.verify_lean_storage import (
@@ -17,6 +19,23 @@ from scripts.verify_lean_storage import (
     verify_lean_run2_and_summary,
 )
 from storage.repository import store_bulk_insider_transactions, store_provenance
+
+
+@pytest.fixture
+def lean_archive(tmp_path, monkeypatch):
+    """Create a valid filesystem archive for 2006-Q1 and configure verification env."""
+    source_zip = tmp_path / "source" / "2006-Q1.zip"
+    source_zip.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(source_zip, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000001-06-000001\n")
+
+    archive_dir = tmp_path / "archive"
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    archive.put("2006-Q1", str(source_zip))
+
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
+    return archive
 
 
 @pytest.fixture
@@ -73,7 +92,7 @@ def test_check_lean_env_var_fail_missing(monkeypatch):
     assert exc.value.code == 1
 
 
-def test_verify_lean_run1_pass(setup_lean_db, tmp_path):
+def test_verify_lean_run1_pass(setup_lean_db, lean_archive, tmp_path):
     db_url = setup_lean_db
     period = "2006-Q1"
 
@@ -106,7 +125,7 @@ def test_verify_lean_run1_pass(setup_lean_db, tmp_path):
     )
 
     state_file = str(tmp_path / "state_run1.json")
-    run1_data = verify_lean_run1(period, state_file)
+    run1_data = verify_lean_run1(period, state_file, lean_archive)
 
     assert run1_data["total_tx_count"] == 2
     assert run1_data["raw_null_count"] == 2
@@ -114,10 +133,12 @@ def test_verify_lean_run1_pass(setup_lean_db, tmp_path):
     assert run1_data["missing_record_hash_count"] == 0
     assert run1_data["tx_prov_count"] == 0
     assert run1_data["status"] == "COMPLETED"
+    assert run1_data["archive_verification"] == "PASS"
+    assert run1_data["archive_sha256"] == lean_archive.checksum("2006-Q1")
     assert os.path.exists(state_file)
 
 
-def test_verify_lean_run1_fail_raw_payload_populated(setup_lean_db, tmp_path):
+def test_verify_lean_run1_fail_raw_payload_populated(setup_lean_db, lean_archive, tmp_path):
     db_url = setup_lean_db
     period = "2006-Q1"
 
@@ -140,11 +161,11 @@ def test_verify_lean_run1_fail_raw_payload_populated(setup_lean_db, tmp_path):
 
     state_file = str(tmp_path / "state_run1.json")
     with pytest.raises(SystemExit) as exc:
-        verify_lean_run1(period, state_file)
+        verify_lean_run1(period, state_file, lean_archive)
     assert exc.value.code == 1
 
 
-def test_verify_lean_run1_fail_tx_provenance_exists(setup_lean_db, tmp_path):
+def test_verify_lean_run1_fail_tx_provenance_exists(setup_lean_db, lean_archive, tmp_path):
     db_url = setup_lean_db
     period = "2006-Q1"
 
@@ -159,11 +180,11 @@ def test_verify_lean_run1_fail_tx_provenance_exists(setup_lean_db, tmp_path):
 
     state_file = str(tmp_path / "state_run1.json")
     with pytest.raises(SystemExit) as exc:
-        verify_lean_run1(period, state_file)
+        verify_lean_run1(period, state_file, lean_archive)
     assert exc.value.code == 1
 
 
-def test_verify_lean_run2_pass(setup_lean_db, tmp_path, monkeypatch):
+def test_verify_lean_run2_pass(setup_lean_db, lean_archive, tmp_path, monkeypatch):
     db_url = setup_lean_db
     period = "2006-Q1"
 
@@ -175,21 +196,22 @@ def test_verify_lean_run2_pass(setup_lean_db, tmp_path, monkeypatch):
     state_mgr.record_period_completion(period, 2, 2, 0, 0, 0, "COMPLETED")
 
     state_file = str(tmp_path / "state_run1.json")
-    verify_lean_run1(period, state_file)
+    verify_lean_run1(period, state_file, lean_archive)
 
     summary_file = tmp_path / "github_summary.md"
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
 
-    verify_lean_run2_and_summary(period, state_file)
+    verify_lean_run2_and_summary(period, state_file, lean_archive)
 
     assert summary_file.exists()
     summary_text = summary_file.read_text(encoding="utf-8")
     assert "LEAN STORAGE VALIDATION" in summary_text
     assert "FINAL RESULT:\nPASS" in summary_text
     assert "difference: 0" in summary_text
+    assert "verification: PASS" in summary_text
 
 
-def test_verify_lean_run2_idempotency_fail(setup_lean_db, tmp_path):
+def test_verify_lean_run2_idempotency_fail(setup_lean_db, lean_archive, tmp_path):
     db_url = setup_lean_db
     period = "2006-Q1"
 
@@ -201,12 +223,12 @@ def test_verify_lean_run2_idempotency_fail(setup_lean_db, tmp_path):
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, "COMPLETED")
 
     state_file = str(tmp_path / "state_run1.json")
-    verify_lean_run1(period, state_file)
+    verify_lean_run1(period, state_file, lean_archive)
 
     # Simulate second run adding new row (idempotency failure)
     recs2 = [MockRecord("002", "hash_002")]
     store_bulk_insider_transactions(db_url, recs2, store_raw_payload=False)
 
     with pytest.raises(SystemExit) as exc:
-        verify_lean_run2_and_summary(period, state_file)
+        verify_lean_run2_and_summary(period, state_file, lean_archive)
     assert exc.value.code == 1

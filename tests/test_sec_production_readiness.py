@@ -24,6 +24,8 @@ import main
 from archive import ArchiveMetadata, FilesystemSECArchive
 from data.acquisition_state import (
     AcquisitionStateManager,
+    get_latest_authoritative_sec_period,
+    get_latest_completed_ingestion_period,
     resolve_retention_reference_period,
     validate_retention_reference_input,
 )
@@ -32,6 +34,12 @@ from scripts.verify_ingestion import (
     ArchiveVerificationError,
     verify_archive_period,
     verify_run1,
+)
+from scripts.verify_lean_storage import (
+    IsolationError,
+    validate_isolated_environment,
+    verify_lean_run1,
+    verify_lean_run2_and_summary,
 )
 
 WORKFLOW_DIR = Path(__file__).resolve().parent.parent / ".github" / "workflows"
@@ -114,11 +122,16 @@ def test_auto_reference_period_resolves_latest_authoritative_period(tmp_path: Pa
     state_mgr.record_period_completion("2024-Q4", 5, 5, 0, 0, 0, status="COMPLETED")
     state_mgr.record_period_completion("2025-Q1", 5, 5, 0, 0, 0, status="COMPLETED")
 
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "auto_archive"))
+    for period in ("2024-Q4", "2025-Q1"):
+        archive.put(period, str(_valid_sec_zip(tmp_path / f"{period}.zip")))
+
     assert (
         resolve_retention_reference_period(
             "auto",
             end_period="2006-Q1",
             database_url=db_url,
+            archive_backend=archive,
         )
         == "2025-Q1"
     )
@@ -405,3 +418,249 @@ def test_diagnostic_workflow_does_not_mutate_production_data() -> None:
     assert "repository.store(" not in text
     assert "information_schema.tables" in text
     assert "read-only" in text
+
+
+# ---------------------------------------------------------------------------
+# 5. Lean-storage validation must use isolated resources only
+# ---------------------------------------------------------------------------
+
+
+PRODUCTION_DB = "postgresql://prod.example.neon.tech/neondb"
+
+
+def _isolated_env(**overrides) -> dict:
+    env = {
+        "LEAN_TEST_DATABASE_URL": "postgresql://test.example.neon.tech/lean_test",
+        "LEAN_TEST_R2_BUCKET": "lean-test-bucket",
+        "SEC_STORE_RAW_PAYLOAD": "false",
+    }
+    env.update(overrides)
+    return env
+
+
+def test_production_database_url_is_rejected_by_isolated_validation() -> None:
+    """The production DATABASE_URL must never be used as the validation database."""
+    with pytest.raises(IsolationError, match="production database"):
+        validate_isolated_environment(
+            _isolated_env(
+                LEAN_TEST_DATABASE_URL=PRODUCTION_DB,
+                PRODUCTION_DATABASE_URL=PRODUCTION_DB,
+            )
+        )
+
+    with pytest.raises(IsolationError, match="production database"):
+        validate_isolated_environment(
+            _isolated_env(LEAN_TEST_DATABASE_URL=PRODUCTION_DB, DATABASE_URL=PRODUCTION_DB)
+        )
+
+
+def test_missing_test_database_configuration_fails_before_initialization() -> None:
+    with pytest.raises(IsolationError, match="LEAN_TEST_DATABASE_URL is required"):
+        validate_isolated_environment({"LEAN_TEST_R2_BUCKET": "lean-test"})
+
+    text = _workflow_text("lean-storage-validation.yml")
+    assert "--check-isolation" in text
+    assert text.index("--check-isolation") < text.index(
+        "Initialize Isolated Test Database Schema"
+    )
+
+
+def test_missing_isolated_r2_configuration_fails() -> None:
+    with pytest.raises(IsolationError, match="LEAN_TEST_R2_BUCKET is required"):
+        validate_isolated_environment(
+            {
+                "LEAN_TEST_DATABASE_URL": "postgresql://test.example.neon.tech/lean_test",
+                "SEC_STORE_RAW_PAYLOAD": "false",
+            }
+        )
+
+    with pytest.raises(IsolationError, match="production archive bucket"):
+        validate_isolated_environment(
+            _isolated_env(LEAN_TEST_R2_BUCKET="prod-bucket", PRODUCTION_R2_BUCKET="prod-bucket")
+        )
+
+
+def test_lean_workflow_uses_isolated_resources_only() -> None:
+    text = _workflow_text("lean-storage-validation.yml")
+
+    assert "\n          DATABASE_URL: ${{ secrets.DATABASE_URL }}" not in text
+    assert "PRODUCTION_DATABASE_URL: ${{ secrets.DATABASE_URL }}" in text
+    assert "DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}" in text
+    assert "SEC_ARCHIVE_BUCKET: ${{ secrets.LEAN_TEST_R2_BUCKET }}" in text
+    assert "--run 2" in text
+
+
+# ---------------------------------------------------------------------------
+# 6. Authoritative period resolution
+# ---------------------------------------------------------------------------
+
+
+def test_local_ingestion_period_is_not_globally_authoritative(tmp_path: Path) -> None:
+    """The newest local Neon period must not be reported as the latest authoritative period."""
+    db_url = f"sqlite:///{tmp_path / 'local_only.db'}"
+    initialize_database(db_url)
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion("2006-Q1", 5, 5, 0, 0, 0, status="COMPLETED")
+    state_mgr.record_period_completion("2025-Q1", 5, 5, 0, 0, 0, status="COMPLETED")
+
+    archive = _archive_with_valid_period(tmp_path, "2006-Q1")
+
+    assert get_latest_completed_ingestion_period(db_url) == "2025-Q1"
+    assert get_latest_authoritative_sec_period(db_url, archive) == "2006-Q1"
+    assert (
+        resolve_retention_reference_period(
+            "auto", database_url=db_url, archive_backend=archive
+        )
+        == "2006-Q1"
+    )
+
+
+def test_stale_explicit_reference_is_rejected(tmp_path: Path) -> None:
+    """A stale explicit reference cannot silently redefine the retention window."""
+    db_url = f"sqlite:///{tmp_path / 'stale_explicit.db'}"
+    initialize_database(db_url)
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion("2025-Q1", 5, 5, 0, 0, 0, status="COMPLETED")
+
+    archive = _archive_with_valid_period(tmp_path, "2025-Q1")
+
+    with pytest.raises(ValueError, match="Stale reference_period"):
+        resolve_retention_reference_period(
+            "2024-Q1", end_period="2006-Q1", database_url=db_url, archive_backend=archive
+        )
+
+    # A reference equal to the cross-verified authoritative period is accepted.
+    assert (
+        resolve_retention_reference_period(
+            "2025-Q1", end_period="2006-Q1", database_url=db_url, archive_backend=archive
+        )
+        == "2025-Q1"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Lean-storage archive verification
+# ---------------------------------------------------------------------------
+
+
+def _lean_env(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path / 'lean_dummy.db'}")
+    monkeypatch.setenv("SEC_STORE_RAW_PAYLOAD", "false")
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(tmp_path / "archive"))
+
+
+def _lean_archive(tmp_path: Path) -> FilesystemSECArchive:
+    return _archive_with_valid_period(tmp_path, "2006-Q1")
+
+
+def test_lean_storage_verification_fails_on_missing_zip(tmp_path: Path, monkeypatch) -> None:
+    _lean_env(monkeypatch, tmp_path)
+    archive = _lean_archive(tmp_path)
+    Path(archive._zip_path("2006-Q1")).unlink()
+
+    with pytest.raises(SystemExit) as exc:
+        verify_lean_run1("2006-Q1", str(tmp_path / "lean_state.json"), archive)
+    assert exc.value.code == 1
+
+
+def test_lean_storage_verification_fails_on_missing_manifest(tmp_path: Path, monkeypatch) -> None:
+    _lean_env(monkeypatch, tmp_path)
+    archive = _lean_archive(tmp_path)
+    Path(archive._manifest_path("2006-Q1")).unlink()
+
+    with pytest.raises(SystemExit) as exc:
+        verify_lean_run1("2006-Q1", str(tmp_path / "lean_state.json"), archive)
+    assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"sha256": "0" * 64},
+        {"file_size_bytes": 1},
+        {"period": "2006-Q2"},
+    ],
+)
+def test_lean_storage_verification_fails_on_manifest_errors(
+    tmp_path: Path, monkeypatch, changes
+) -> None:
+    _lean_env(monkeypatch, tmp_path)
+    archive = _lean_archive(tmp_path)
+    _rewrite_manifest(archive, "2006-Q1", **changes)
+
+    with pytest.raises(SystemExit) as exc:
+        verify_lean_run1("2006-Q1", str(tmp_path / "lean_state.json"), archive)
+    assert exc.value.code == 1
+
+
+def test_lean_storage_verification_fails_on_invalid_zip_crc(tmp_path: Path, monkeypatch) -> None:
+    _lean_env(monkeypatch, tmp_path)
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    tampered = bytearray(buf.getvalue())
+    offset = tampered.find(b"ACCESSION_NUMBER")
+    assert offset > 0
+    tampered[offset] ^= 0xFF
+
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "crc_archive"))
+    archive.put("2006-Q1", bytes(tampered))
+
+    with pytest.raises(SystemExit) as exc:
+        verify_lean_run1("2006-Q1", str(tmp_path / "lean_state.json"), archive)
+    assert exc.value.code == 1
+
+
+def test_valid_isolated_lean_validation_succeeds(tmp_path: Path, monkeypatch) -> None:
+    db_url = f"sqlite:///{tmp_path / 'isolated_lean.db'}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("SEC_STORE_RAW_PAYLOAD", "false")
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(tmp_path / "archive"))
+    initialize_database(db_url)
+
+    period = "2006-Q1"
+    archive = _archive_with_valid_period(tmp_path, period)
+
+    with connect(db_url) as conn:
+        conn.execute(
+            """
+            INSERT INTO insider_transactions (
+                source, accession_number, issuer_cik, filing_date, transaction_date,
+                form_type, raw_payload, record_hash, created_at
+            ) VALUES (
+                'SEC', '0000000001-06-000001', '0000320193', '2006-02-10', '2006-02-08',
+                '4', NULL, 'hash_isolated_1', '2026-01-01T00:00:00Z'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO provenance (
+                record_type, record_id, source, source_reference, retrieved_at, checksum, validation_status
+            ) VALUES ('dataset_period', '2006-Q1', 'SEC', '2006q1_form345.zip', '2026-01-01', 'chk', 'validated')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO ingestion_state (
+                period, status, records_parsed, records_inserted, duplicates_count, invalid_count, failures_count, completed_at
+            ) VALUES ('2006-Q1', 'COMPLETED', 1, 1, 0, 0, 0, '2026-01-01')
+            """
+        )
+        conn.commit()
+
+    state_file = str(tmp_path / "lean_state.json")
+    run1 = verify_lean_run1(period, state_file, archive)
+    assert run1["archive_verification"] == "PASS"
+    assert run1["archive_sha256"] == archive.checksum(period)
+
+    summary_file = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary_file))
+    verify_lean_run2_and_summary(period, state_file, archive)
+
+    summary = summary_file.read_text(encoding="utf-8")
+    assert "FINAL RESULT:\nPASS" in summary
+    assert "verification: PASS" in summary

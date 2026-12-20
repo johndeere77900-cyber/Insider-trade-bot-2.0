@@ -1,5 +1,13 @@
 name: Lean Storage Validation
 
+# This workflow validates lean storage on ISOLATED test resources only.
+# Required secrets:
+#   LEAN_TEST_DATABASE_URL  - dedicated, empty Neon test database
+#   LEAN_TEST_R2_BUCKET     - isolated R2 test bucket
+#   R2_ENDPOINT, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, SEC_USER_AGENT
+# The production DATABASE_URL and R2_BUCKET_NAME secrets are read only to reject
+# any configuration that would point the validation at production resources.
+
 on:
   workflow_dispatch:
     inputs:
@@ -18,17 +26,19 @@ on:
 
 jobs:
   lean-storage-validation:
-    name: Fresh Neon Lean Storage Validation
+    name: Isolated Neon Lean Storage Validation
     runs-on: ubuntu-latest
 
     env:
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       SEC_STORE_RAW_PAYLOAD: "false"
       SEC_ARCHIVE_BACKEND: "s3"
-      SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+      SEC_ARCHIVE_BUCKET: ${{ secrets.LEAN_TEST_R2_BUCKET }}
       SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
       AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
       AWS_REGION: "auto"
+      DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
 
     steps:
       - name: Checkout repository
@@ -44,10 +54,37 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Require Isolated Test Resources
+        run: python scripts/verify_lean_storage.py --check-isolation
+        env:
+          LEAN_TEST_DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
+          LEAN_TEST_R2_BUCKET: ${{ secrets.LEAN_TEST_R2_BUCKET }}
+          LEAN_TEST_R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          PRODUCTION_DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PRODUCTION_R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
+          SEC_STORE_RAW_PAYLOAD: "false"
+
       - name: Verify Configuration & Enforcement
         run: |
           if [ -z "${DATABASE_URL}" ]; then
-            echo "::error::DATABASE_URL secret is missing or empty. Please set DATABASE_URL secret pointing to fresh Neon database."
+            echo "::error::LEAN_TEST_DATABASE_URL secret is missing or empty. Set it to a dedicated, empty test database."
+            exit 1
+          fi
+          if [ "${DATABASE_URL}" = "${PRODUCTION_DATABASE_URL}" ]; then
+            echo "::error::The production DATABASE_URL must not be used for validation."
+            exit 1
+          fi
+          if [ -z "${SEC_ARCHIVE_BUCKET}" ]; then
+            echo "::error::LEAN_TEST_R2_BUCKET secret is missing or empty. Set it to an isolated test bucket."
+            exit 1
+          fi
+          if [ "${SEC_ARCHIVE_BUCKET}" = "${PRODUCTION_R2_BUCKET}" ]; then
+            echo "::error::The production archive bucket must not be used for validation."
+            exit 1
+          fi
+          if [ -z "${SEC_ARCHIVE_ENDPOINT_URL}" ] || [ -z "${AWS_ACCESS_KEY_ID}" ] || [ -z "${AWS_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::Isolated R2 endpoint or credentials are missing."
             exit 1
           fi
           if [ -z "${SEC_USER_AGENT}" ]; then
@@ -67,9 +104,15 @@ jobs:
             exit 1
           fi
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
+          SEC_ARCHIVE_BUCKET: ${{ secrets.LEAN_TEST_R2_BUCKET }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           SEC_STORE_RAW_PAYLOAD: "false"
+          PRODUCTION_DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PRODUCTION_R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
           PERIOD: ${{ github.event.inputs.period }}
           REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}
 
@@ -78,11 +121,11 @@ jobs:
           python -m compileall .
           pytest -q
 
-      - name: Initialize Database Schema
+      - name: Initialize Isolated Test Database Schema
         run: |
           python -c "from database.connection import initialize_database; from config.environment import load_environment; initialize_database(load_environment().database_url)"
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
 
       - name: Run First Historical Ingestion
@@ -94,7 +137,7 @@ jobs:
         env:
           PERIOD: ${{ github.event.inputs.period }}
           REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           SEC_STORE_RAW_PAYLOAD: "false"
 
@@ -103,7 +146,7 @@ jobs:
           python scripts/verify_lean_storage.py --run 1 --period "${PERIOD}"
         env:
           PERIOD: ${{ github.event.inputs.period }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
           SEC_STORE_RAW_PAYLOAD: "false"
 
       - name: Run Second Historical Ingestion (Idempotency Test)
@@ -116,14 +159,14 @@ jobs:
         env:
           PERIOD: ${{ github.event.inputs.period }}
           REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           SEC_STORE_RAW_PAYLOAD: "false"
 
-      - name: Verify Lean Storage, Idempotency & Generate Summary
+      - name: Verify Lean Storage, Archive, Idempotency & Generate Summary
         run: |
           python scripts/verify_lean_storage.py --run 2 --period "${PERIOD}"
         env:
           PERIOD: ${{ github.event.inputs.period }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}
           SEC_STORE_RAW_PAYLOAD: "false"

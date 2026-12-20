@@ -30,39 +30,103 @@ def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
     return f"{reference_date.year}-Q{qtr}"
 
 
-def get_latest_available_sec_period(
+def get_latest_completed_ingestion_period(database_url: str) -> Optional[str]:
+    """Return the newest period marked COMPLETED in the local ingestion state.
+
+    This is local evidence only. It is not proof that the period is the latest
+    authoritative SEC dataset period.
+    """
+    completed = AcquisitionStateManager(database_url).get_completed_periods()
+    return max(completed) if completed else None
+
+
+def get_latest_archived_sec_period(archive_backend: Any) -> Optional[str]:
+    """Return the newest period with a complete archive object pair (ZIP + manifest).
+
+    This is archive evidence only. It is not proof that the period is the latest
+    authoritative SEC dataset period.
+    """
+    archived = [
+        AcquisitionStateManager.normalize_period(period)
+        for period in archive_backend.list()
+    ]
+    valid = [p for p in archived if _QUARTER_PERIOD_PATTERN.fullmatch(p)]
+    return max(valid) if valid else None
+
+
+def get_latest_authoritative_sec_period(
     database_url: Optional[str] = None,
     archive_backend: Any = None,
 ) -> str:
     """
-    Determine the latest authoritative SEC dataset period.
+    Determine the latest authoritative SEC dataset period from cross-verified evidence.
 
-    Uses only completed ingestion_state periods and complete archive periods.
-    Never falls back to the current calendar quarter.
-    Storage/database/archive errors must propagate instead of being treated
-    as evidence that no data exists.
+    A period is authoritative only when it is BOTH:
+    - marked COMPLETED in the ingestion state, AND
+    - stored in the archive with a complete, independently verified ZIP + manifest.
+
+    A period that exists in only one of the two locations is not authoritative.
+    When neither source is configured, or no period is cross-verified, this fails
+    closed with RuntimeError. Storage, database and archive errors propagate.
     """
-    candidates: List[str] = []
+    if not database_url or archive_backend is None:
+        raise RuntimeError(
+            "An authoritative SEC dataset period needs both completed ingestion "
+            "state and the archive backend. Local evidence alone is not enough."
+        )
 
-    if database_url:
-        state_mgr = AcquisitionStateManager(database_url)
-        completed = state_mgr.get_completed_periods()
-        if completed:
-            candidates.extend(completed)
+    # Imported late to avoid a circular import at module load time.
+    from scripts.verify_ingestion import ArchiveVerificationError, verify_archive_period
 
-    if archive_backend is not None:
-        archived = archive_backend.list()
-        if archived:
-            candidates.extend(archived)
+    completed = set(
+        AcquisitionStateManager(database_url).get_completed_periods()
+    )
+    archived = set(
+        AcquisitionStateManager.normalize_period(period)
+        for period in archive_backend.list()
+    )
 
-    if candidates:
-        candidates.sort()
-        return candidates[-1]
+    for candidate in sorted(completed & archived, reverse=True):
+        if not _QUARTER_PERIOD_PATTERN.fullmatch(candidate):
+            continue
+        try:
+            verify_archive_period(candidate, archive_backend)
+        except ArchiveVerificationError:
+            continue
+        return candidate
 
     raise RuntimeError(
-        "No authoritative SEC dataset period is available from completed "
-        "ingestion state or archive backend."
+        "No authoritative SEC dataset period is available: no period is both "
+        "COMPLETED in ingestion state and independently verified in the archive."
     )
+
+
+def get_period_authority_report(
+    database_url: Optional[str] = None,
+    archive_backend: Any = None,
+) -> Dict[str, Optional[str]]:
+    """Report each period source separately so they are never conflated."""
+    report: Dict[str, Optional[str]] = {
+        "latest_completed_ingestion": None,
+        "latest_archived": None,
+        "latest_authoritative": None,
+    }
+
+    if database_url:
+        report["latest_completed_ingestion"] = get_latest_completed_ingestion_period(
+            database_url
+        )
+    if archive_backend is not None:
+        report["latest_archived"] = get_latest_archived_sec_period(archive_backend)
+
+    try:
+        report["latest_authoritative"] = get_latest_authoritative_sec_period(
+            database_url, archive_backend
+        )
+    except RuntimeError:
+        pass
+
+    return report
 
 
 def period_index(period: str) -> int:
@@ -118,14 +182,17 @@ def resolve_retention_reference_period(
     The reference must represent the latest authoritative SEC dataset period.
     Rules:
     - A missing or malformed reference period raises ValueError (fail closed).
-    - 'auto' resolves the latest completed ingestion period or complete archive
-      period. When no authoritative period exists, the run fails closed.
+    - 'auto' resolves the latest authoritative period from cross-verified evidence:
+      a period that is both COMPLETED in ingestion state and verified in the
+      archive. Local or archive evidence alone is never treated as authoritative.
+      When no cross-verified period exists, the run fails closed.
     - An explicit reference older than the requested end period raises ValueError,
       so a historical backfill cannot narrow the retention window by choosing an
       older end date.
-    - An explicit reference is used as given and does not trigger a latest-period
-      lookup, so an operator-selected window stays fixed for every period in the
-      run and never depends on archive listing.
+    - An explicit reference older than a cross-verified authoritative period raises
+      ValueError, so a stale reference cannot silently redefine the window. When
+      no cross-verified evidence exists, the explicit value is operator-declared
+      and this is reported, never claimed as verified.
 
     Storage, database and archive errors propagate instead of being treated as
     "no authoritative period".
@@ -135,13 +202,14 @@ def resolve_retention_reference_period(
     if requested == "auto":
         try:
             latest_authoritative = AcquisitionStateManager.normalize_period(
-                get_latest_available_sec_period(database_url, archive_backend)
+                get_latest_authoritative_sec_period(database_url, archive_backend)
             )
         except RuntimeError as exc:
             raise ValueError(
-                "reference_period 'auto' cannot be resolved: no authoritative SEC "
-                "dataset period is available from completed ingestion state or the "
-                "archive. Pass the latest authoritative period explicitly."
+                "reference_period 'auto' cannot be resolved: no period is both "
+                "COMPLETED in ingestion state and independently verified in the "
+                "archive. Pass the latest authoritative period explicitly only "
+                "after independent verification."
             ) from exc
         return latest_authoritative
 
@@ -152,6 +220,21 @@ def resolve_retention_reference_period(
                 f"Invalid reference_period '{requested}': it is older than the "
                 f"requested end period '{end_period}'. A historical backfill must "
                 "not narrow the operational retention window."
+            )
+
+    if database_url and archive_backend is not None:
+        try:
+            authoritative = get_latest_authoritative_sec_period(
+                database_url, archive_backend
+            )
+        except RuntimeError:
+            authoritative = None
+        if authoritative is not None and period_index(requested) < period_index(authoritative):
+            raise ValueError(
+                f"Stale reference_period '{requested}': the latest authoritative SEC "
+                f"dataset period verified for this deployment is '{authoritative}'. A "
+                "stale explicit reference must not redefine the operational "
+                "retention window."
             )
 
     return requested

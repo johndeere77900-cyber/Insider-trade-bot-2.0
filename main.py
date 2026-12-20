@@ -190,7 +190,10 @@ def run_historical_acquisition(
         validate_zip_bytes_for_recovery,
     )
     from config.environment import load_environment
-    from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period
+    from data.acquisition_state import (
+        AcquisitionStateManager,
+        get_period_authority_report,
+    )
     from data.sec_dataset_pipeline import (
         build_dataset_url,
         download_dataset_zip_to_file,
@@ -239,10 +242,27 @@ def run_historical_acquisition(
         database_url=db_url,
         archive_backend=archive_backend,
     )
+    authority = get_period_authority_report(db_url, archive_backend)
+    print(
+        "Period authority: latest completed ingestion = "
+        f"{authority['latest_completed_ingestion'] or 'none'}; "
+        "latest archived = "
+        f"{authority['latest_archived'] or 'none'}; "
+        "latest cross-verified authoritative = "
+        f"{authority['latest_authoritative'] or 'none'}."
+    )
     print(
         f"Operational retention reference period: {retention_ref} "
         f"(retention_years={retention_years})."
     )
+    if retention_request == "auto":
+        print("Retention reference source: cross-verified authoritative period.")
+    else:
+        print(
+            "Retention reference source: operator-declared explicit period. "
+            "Stale references are rejected when cross-verified evidence exists; "
+            "otherwise the value is not claimed as independently verified."
+        )
 
 
     periods_processed = 0
