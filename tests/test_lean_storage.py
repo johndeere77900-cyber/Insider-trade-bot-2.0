@@ -343,3 +343,12 @@ def test_historical_acquisition_configuration_propagation(tmp_path, monkeypatch)
     assert len(captured_calls) > 0
     for _, passed_store_raw in captured_calls:
         assert passed_store_raw is False
+
+
+@pytest.fixture(autouse=True)
+def _mock_sec_discovery(monkeypatch):
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)

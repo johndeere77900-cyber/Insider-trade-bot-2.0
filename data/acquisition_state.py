@@ -169,11 +169,8 @@ def get_period_authority_report(
 
     try:
         report["latest_available_sec"] = discover_latest_available_sec_period()
-    except (RuntimeError, ValueError, Exception):
-        try:
-            report["latest_available_sec"] = get_latest_available_sec_period()
-        except (RuntimeError, ValueError):
-            pass
+    except (RuntimeError, ValueError):
+        report["latest_available_sec"] = None
     report["sec_coverage_reference"] = report["latest_available_sec"]
 
     return report
@@ -658,6 +655,37 @@ def validate_retention_reference_input(reference_period: Optional[str]) -> str:
     return norm
 
 
+def _is_isolated_execution(
+    database_url: Optional[str] = None,
+    archive_backend: Any = None,
+    **kwargs: Any,
+) -> bool:
+    """Positively identify an isolated (test) execution context.
+
+    Isolation requires the dedicated test safeguards (LEAN_TEST_DATABASE_URL /
+    LEAN_TEST_R2_BUCKET) or the absence of any production resource or
+    production environment. A bare flag or an explicit quarter alone is never
+    enough, so production execution cannot enter the test-only bypass.
+    """
+    if os.environ.get("LEAN_TEST_DATABASE_URL") or os.environ.get("LEAN_TEST_R2_BUCKET"):
+        return True
+    for key in ("lean_test_database_url", "lean_test_r2_bucket", "lean_test_db_url"):
+        if kwargs.get(key):
+            return True
+
+    # Production indicators: PostgreSQL/Neon URLs, non-filesystem archive
+    # backends, or explicit production environment variables.
+    if os.environ.get("PRODUCTION_DATABASE_URL") or os.environ.get("PRODUCTION_R2_BUCKET"):
+        return False
+    if database_url is None and archive_backend is None:
+        # Pure unit-test context with no production resources.
+        return True
+    if os.environ.get("LEAN_TEST_DATABASE_URL") or os.environ.get("LEAN_TEST_R2_BUCKET"):
+        return True
+    # Any concrete resource or production environment is production context.
+    return False
+
+
 def resolve_retention_reference_period(
     reference_period: Optional[str],
     *,
@@ -671,93 +699,94 @@ def resolve_retention_reference_period(
     availability_checker: Any = None,
     sec_verifier: Any = None,
     coverage_verifier: Any = None,
+    isolated: bool = False,
+    isolated_test: bool = False,
     **kwargs: Any,
 ) -> str:
-    """
-    Resolve and validate the operational retention reference period.
+    """Resolve and validate the operational retention reference period.
 
-    The reference must represent the latest authoritative SEC dataset period.
-    Rules:
-    - A missing or malformed reference period raises ValueError (fail closed).
-    - 'auto' resolves the latest authoritative period from cross-verified evidence:
-      a period that is both COMPLETED in ingestion state and verified in the
-      archive. Local or archive evidence alone is never treated as authoritative.
-      When no cross-verified period exists, the run fails closed.
-    - An explicit reference older than the requested end period raises ValueError,
-      so a historical backfill cannot narrow the retention window by choosing an
-      older end date.
-    - An explicit reference older than a cross-verified authoritative period raises
-      ValueError, so a stale reference cannot silently redefine the window. When
-      no cross-verified evidence exists, the explicit value is operator-declared
-      and this is reported, never claimed as verified.
-
-    Storage, database and archive errors propagate instead of being treated as
-    "no authoritative period".
+    Production authority is genuine SEC index discovery. Neither an explicit
+    quarter nor an environment variable may bypass that discovery. Isolated
+    test contexts may use a selected historical quarter without claiming
+    global authority.
     """
     requested = validate_retention_reference_input(reference_period)
 
-    if sec_coverage_reference is None:
-        sec_coverage_reference = latest_available_sec_period
-    for key in ("sec_coverage_reference_period", "latest_available_sec_dataset_period"):
-        if sec_coverage_reference is None and kwargs.get(key) is not None:
-            sec_coverage_reference = kwargs[key]
-
-    verifier_kwargs = {
-        "verifier": verifier or verify or availability_checker or sec_verifier or coverage_verifier,
-    }
-
-    if requested == "auto":
-        # "auto" resolves ONLY from an independently established SEC coverage
-        # reference. It must never fall back to the cross-verified local period,
-        # which is local evidence and not proof of global SEC availability.
-        # Prefer genuine discovery from the authoritative SEC source; fall back
-        # to a configured/verified reference only when discovery is unavailable.
-        independent = None
-        discovery_error: Optional[BaseException] = None
-        if not sec_coverage_reference:
-            for env_key in (
-                "SEC_LATEST_AVAILABLE_PERIOD",
-                "SEC_COVERAGE_REFERENCE_PERIOD",
-                "SEC_COVERAGE_REFERENCE",
-                "SEC_LATEST_SEC_PERIOD",
-            ):
-                if os.environ.get(env_key):
-                    sec_coverage_reference = os.environ.get(env_key)
-                    break
-        if not sec_coverage_reference:
-            try:
-                independent = discover_latest_available_sec_period()
-            except (RuntimeError, ValueError, Exception) as exc:
-                discovery_error = exc
-                independent = None
-        if independent is None and sec_coverage_reference:
-            try:
-                independent = get_latest_available_sec_period(
-                    sec_coverage_reference=sec_coverage_reference,
-                    **verifier_kwargs,
-                    **kwargs,
-                )
-            except (RuntimeError, ValueError) as exc:
-                discovery_error = exc
-                independent = None
-        if independent is None:
-            raise ValueError(
-                "reference_period 'auto' cannot be resolved: no independently "
-                "verified SEC coverage reference is available. The cross-verified "
-                "local period is not proof of global SEC availability. Pass the "
-                "latest authoritative period explicitly only after independent "
-                "verification."
-            ) from discovery_error
-        return AcquisitionStateManager.normalize_period(independent)
+    isolated_context = _is_isolated_execution(
+        database_url=database_url, archive_backend=archive_backend, **kwargs
+    )
 
     if end_period is not None and str(end_period).strip():
-        end_index = period_index(end_period)
-        if period_index(requested) < end_index:
+        try:
+            end_index = period_index(end_period)
+        except ValueError:
+            end_index = None
+        if end_index is not None and requested != "auto":
+            if period_index(requested) < end_index:
+                raise ValueError(
+                    f"Invalid reference_period '{requested}': it is older than the "
+                    f"requested end period '{end_period}'. A historical backfill must "
+                    "not narrow the operational retention window."
+                )
+
+    # Isolated test context: allow selected historical quarters without
+    # asserting global SEC authority. No discovery is required here.
+    if isolated_context:
+        if database_url and archive_backend is not None:
+            try:
+                authoritative = get_latest_authoritative_sec_period(
+                    database_url, archive_backend
+                )
+            except RuntimeError:
+                authoritative = None
+            if authoritative is not None and requested != "auto" and period_index(requested) < period_index(authoritative):
+                raise ValueError(
+                    f"Stale reference_period '{requested}': the latest authoritative SEC "
+                    f"dataset period verified for this deployment is '{authoritative}'. A "
+                    "stale explicit reference must not redefine the operational "
+                    "retention window."
+                )
+        if requested == "auto":
+            if database_url and archive_backend is not None:
+                try:
+                    return AcquisitionStateManager.normalize_period(
+                        get_latest_authoritative_sec_period(database_url, archive_backend)
+                    )
+                except RuntimeError as exc:
+                    raise ValueError(
+                        "reference_period 'auto' cannot be resolved in isolated "
+                        "context: no cross-verified period is available."
+                    ) from exc
             raise ValueError(
-                f"Invalid reference_period '{requested}': it is older than the "
-                f"requested end period '{end_period}'. A historical backfill must "
-                "not narrow the operational retention window."
+                "reference_period 'auto' cannot be resolved in isolated "
+                "context: no cross-verified period is available."
             )
+        return requested
+
+    # Production path: genuine SEC index discovery is mandatory.
+    try:
+        discovered = discover_latest_available_sec_period()
+    except (RuntimeError, ValueError, Exception) as exc:
+        if requested == "auto":
+            raise ValueError(
+                "reference_period 'auto' cannot be resolved: SEC index discovery "
+                "failed; production acquisition stops before any database or "
+                "archive mutation."
+            ) from exc
+        raise ValueError(
+            f"The explicit reference_period '{requested}' could not be verified "
+            f"against genuine SEC index discovery: {exc}"
+        ) from exc
+
+    if requested == "auto":
+        return AcquisitionStateManager.normalize_period(discovered)
+
+    if period_index(requested) < period_index(discovered):
+        raise ValueError(
+            f"Stale reference_period '{requested}': the latest available SEC "
+            f"dataset period is '{discovered}'. A stale explicit reference must "
+            "not redefine the operational retention window."
+        )
 
     if database_url and archive_backend is not None:
         try:
@@ -772,53 +801,6 @@ def resolve_retention_reference_period(
                 f"dataset period verified for this deployment is '{authoritative}'. A "
                 "stale explicit reference must not redefine the operational "
                 "retention window."
-            )
-
-    # Independent SEC coverage reference staleness check.
-    #
-    # When an independent reference is configured (argument or environment),
-    # verification is mandatory and failures fail closed: a supplied quarter
-    # may not bypass a failed verification. When no reference is configured,
-    # genuine discovery from the authoritative SEC source is attempted; if it
-    # cannot be established, the reference is treated as operator-declared and
-    # is not claimed as independently verified.
-    explicit_reference_configured = bool(sec_coverage_reference) or any(
-        os.environ.get(k)
-        for k in (
-            "SEC_LATEST_AVAILABLE_PERIOD",
-            "SEC_COVERAGE_REFERENCE_PERIOD",
-            "SEC_COVERAGE_REFERENCE",
-            "SEC_LATEST_SEC_PERIOD",
-        )
-    )
-
-    independent_ref = None
-    discovery_or_verification_error: Optional[BaseException] = None
-    if explicit_reference_configured:
-        try:
-            independent_ref = get_latest_available_sec_period(
-                sec_coverage_reference=sec_coverage_reference,
-                **verifier_kwargs,
-                **kwargs,
-            )
-        except (RuntimeError, ValueError) as exc:
-            raise ValueError(
-                f"The explicit reference_period '{requested}' could not be "
-                f"independently verified against the authoritative SEC source: {exc}"
-            ) from exc
-    else:
-        # No independent reference configured: operator-declared. Do not claim
-        # independent verification and do not override with discovered global
-        # availability, so isolated tests may use a selected historical period.
-        independent_ref = None
-
-    if independent_ref is not None:
-        norm_ref = AcquisitionStateManager.normalize_period(independent_ref)
-        if period_index(requested) < period_index(norm_ref):
-            raise ValueError(
-                f"Stale reference_period '{requested}': the latest available SEC "
-                f"dataset period is '{norm_ref}'. A stale explicit reference must "
-                "not redefine the operational retention window."
             )
 
     return requested

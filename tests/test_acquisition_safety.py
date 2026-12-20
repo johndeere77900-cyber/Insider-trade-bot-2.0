@@ -1544,3 +1544,12 @@ def test_unsupported_compression_orphan_zip_not_promoted_s3(tmp_path, monkeypatc
     assert deletes == []
     assert downloads == []
     assert s3_backend.exists(period) is False
+
+
+@pytest.fixture(autouse=True)
+def _mock_sec_discovery(monkeypatch):
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)

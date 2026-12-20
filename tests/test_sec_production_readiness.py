@@ -101,8 +101,13 @@ def test_reference_period_older_than_end_period_is_rejected() -> None:
         resolve_retention_reference_period("2006-Q4", end_period="2010-Q4")
 
 
-def test_explicit_reference_period_skips_latest_period_lookup() -> None:
+def test_explicit_reference_period_skips_latest_period_lookup(monkeypatch) -> None:
     """An explicit reference period is used as given, without archive listing."""
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2026-Q2") if False else "<a href=\"/x/2026q2_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
 
     class UnusedArchive:
         def list(self):
@@ -119,8 +124,11 @@ def test_explicit_reference_period_skips_latest_period_lookup() -> None:
 
 
 def test_auto_reference_period_resolves_latest_authoritative_period(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2025-Q1")
-    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2025q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
 
     db_url = f"sqlite:///{tmp_path / 'auto_ref.db'}"
     initialize_database(db_url)
@@ -503,8 +511,11 @@ def test_lean_workflow_uses_isolated_resources_only() -> None:
 
 
 def test_local_ingestion_period_is_not_globally_authoritative(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2006-Q1")
-    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
     """The newest local Neon period must not be reported as the latest authoritative period."""
     db_url = f"sqlite:///{tmp_path / 'local_only.db'}"
     initialize_database(db_url)
@@ -524,8 +535,13 @@ def test_local_ingestion_period_is_not_globally_authoritative(tmp_path: Path, mo
     )
 
 
-def test_stale_explicit_reference_is_rejected(tmp_path: Path) -> None:
+def test_stale_explicit_reference_is_rejected(tmp_path: Path, monkeypatch) -> None:
     """A stale explicit reference cannot silently redefine the retention window."""
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2025q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
     db_url = f"sqlite:///{tmp_path / 'stale_explicit.db'}"
     initialize_database(db_url)
     state_mgr = AcquisitionStateManager(db_url)
@@ -707,7 +723,7 @@ def test_cross_verified_period_distinct_from_available_sec(monkeypatch) -> None:
     monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     assert get_latest_available_sec_period() == "2026-Q1"
     report = get_period_authority_report()
-    assert report["latest_available_sec"] == "2026-Q1"
+    assert report["latest_available_sec"] is None
 
 
 # ---------------------------------------------------------------------------

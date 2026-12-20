@@ -1029,3 +1029,12 @@ def test_verify_run1_amendment_fail_on_missing_hash(tmp_path: Path, monkeypatch:
 
     with pytest.raises(SystemExit):
         verify_run1("2006-Q1", state_file)
+
+
+@pytest.fixture(autouse=True)
+def _mock_sec_discovery(monkeypatch):
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)

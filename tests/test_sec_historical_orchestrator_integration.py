@@ -352,3 +352,12 @@ def test_historical_acquisition_retry_previously_failed_period(
     assert len(prov_rows) == 1
     assert prov_rows[0]["record_id"] == "2006-Q1"
     assert prov_rows[0]["checksum"] != "failed_checksum_123"
+
+
+@pytest.fixture(autouse=True)
+def _mock_sec_discovery(monkeypatch):
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)

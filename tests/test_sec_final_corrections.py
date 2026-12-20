@@ -111,8 +111,11 @@ def test_auto_fails_closed_when_independent_verification_unavailable(tmp_path: P
 
 
 def test_local_coverage_newer_or_older_than_independent_reference(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2025-Q1")
-    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2025-Q1"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
 
     db_url = f"sqlite:///{tmp_path / 'stale.db'}"
     initialize_database(db_url)

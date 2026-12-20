@@ -14,9 +14,10 @@ on:
       reference_period:
         description: >-
           Authoritative SEC dataset period that anchors the operational retention
-          window (YYYY-Q1 to YYYY-Q4), or 'auto' to use the latest completed
-          ingestion period / complete archive period. Never derived from the
-          requested end period.
+          window (YYYY-Q1 to YYYY-Q4), or 'auto' to use the latest SEC dataset
+          period discovered from the SEC insider-transactions data-sets index.
+          Never derived from the requested end period, local ingestion state,
+          or archive contents.
         required: true
         default: 'auto'
       batch_size:
