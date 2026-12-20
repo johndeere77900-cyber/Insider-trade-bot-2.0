@@ -103,6 +103,7 @@ def test_auto_fails_closed_when_independent_verification_unavailable(tmp_path: P
     monkeypatch.delenv("SEC_LATEST_AVAILABLE_PERIOD", raising=False)
     monkeypatch.delenv("SEC_COVERAGE_REFERENCE_PERIOD", raising=False)
     monkeypatch.delenv("SEC_COVERAGE_REFERENCE", raising=False)
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     db_url = f"sqlite:///{tmp_path / 'auto_fail.db'}"
     initialize_database(db_url)
     with pytest.raises(ValueError, match="cannot be resolved"):
@@ -136,3 +137,127 @@ def test_local_coverage_newer_or_older_than_independent_reference(tmp_path: Path
         )
         == "2025-Q1"
     )
+
+
+# ---------------------------------------------------------------------------
+# SEC coverage authority: genuine latest-period discovery
+# ---------------------------------------------------------------------------
+
+
+def _fake_index(*periods):
+    lines = []
+    for p in periods:
+        y = p[:4]
+        q = p[-1]
+        lines.append(
+            f'<a href="/files/structureddata/data/insider-transactions-data-sets/{y}q{q}_form345.zip">{p}</a>'
+        )
+    return "\n".join(lines)
+
+
+def test_discover_latest_rejects_older_reachable_quarter(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2025-Q1", "2026-Q3"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    assert discover_latest_available_sec_period() == "2026-Q3"
+
+
+def test_discover_missing_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: "")
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    with pytest.raises((RuntimeError, ValueError)):
+        discover_latest_available_sec_period()
+
+
+def test_discover_timeout_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("timed out")),
+    )
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    with pytest.raises((RuntimeError, ValueError, TimeoutError)):
+        discover_latest_available_sec_period()
+
+
+def test_discover_http_failure_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("HTTP 500")),
+    )
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    with pytest.raises((RuntimeError, ValueError)):
+        discover_latest_available_sec_period()
+
+
+def test_discover_malformed_fails_closed(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: "<html>no links here</html>",
+    )
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    with pytest.raises((RuntimeError, ValueError)):
+        discover_latest_available_sec_period()
+
+
+def test_discover_newer_published_quarter(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2026-Q2", "2026-Q3"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
+    from data.acquisition_state import discover_latest_available_sec_period
+
+    assert discover_latest_available_sec_period() == "2026-Q3"
+
+
+def test_local_periods_cannot_override_global_authority(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("SEC_LATEST_AVAILABLE_PERIOD", raising=False)
+    monkeypatch.delenv("SEC_COVERAGE_REFERENCE_PERIOD", raising=False)
+    monkeypatch.delenv("SEC_COVERAGE_REFERENCE", raising=False)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2026-Q3"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
+
+    from data.acquisition_state import resolve_retention_reference_period
+
+    db_url = f"sqlite:///{tmp_path / 'local_override.db'}"
+    from database.connection import initialize_database
+
+    initialize_database(db_url)
+    from data.acquisition_state import AcquisitionStateManager
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion("2024-Q4", 5, 5, 0, 0, 0, status="COMPLETED")
+
+    assert resolve_retention_reference_period("auto", database_url=db_url) == "2026-Q3"
+
+
+def test_isolated_historical_period_not_global_authority(tmp_path: Path) -> None:
+    from data.acquisition_state import resolve_retention_reference_period
+
+    assert (
+        resolve_retention_reference_period("2024-Q1", end_period="2006-Q1") == "2024-Q1"
+    )
+
+
+def test_production_auto_requires_independent_coverage(monkeypatch) -> None:
+    for k in ("SEC_LATEST_AVAILABLE_PERIOD", "SEC_COVERAGE_REFERENCE_PERIOD", "SEC_COVERAGE_REFERENCE", "SEC_LATEST_SEC_PERIOD"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="cannot be resolved"):
+        resolve_retention_reference_period("auto")

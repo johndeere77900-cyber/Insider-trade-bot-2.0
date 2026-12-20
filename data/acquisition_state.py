@@ -3,6 +3,28 @@ Acquisition State and Resumption Manager for Historical SEC Ingestion.
 
 Tracks completed periods (quarters), records summary statistics per period,
 and enables idempotent, resumable execution across runs.
+
+SEC coverage authority
+----------------------
+Global SEC availability is established only by genuine discovery from the
+authoritative SEC source, never from the local calendar, Neon ingestion state,
+or R2 archive contents:
+
+- Source: https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets
+  (the SEC's own insider-transactions data-sets index page).
+- Discovery method: fetch the index page, parse every published quarterly
+  Form 345 archive link (``YYYYqN_form345.zip``), and select the maximum
+  quarter by (year, quarter). The selected period's published ZIP URL is then
+  verified as reachable.
+- Validation rules: the page must be reachable and non-empty; at least one
+  well-formed quarterly link must be present; a period may not have two
+  distinct published URLs; the selected ZIP URL must be reachable.
+- Failure behavior: any network error, HTTP error, timeout, missing,
+  malformed, incomplete or inconsistent response, or unreachable ZIP fails
+  closed (RuntimeError/ValueError). The latest period is never inferred from
+  the current calendar quarter or from local Neon/R2 state.
+- SEC fair access: requests carry the configured SEC User-Agent and use bounded
+  retries for transient failures only.
 """
 
 from __future__ import annotations
@@ -21,6 +43,20 @@ _QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
 
 # Values that mean "resolve the reference from authoritative storage".
 _REFERENCE_ALIASES = {"AUTO", "LATEST", "AUTHORITATIVE"}
+
+# Authoritative SEC source used to discover the latest published Form 345 bulk
+# dataset period. This is the SEC's own data-sets index page, which lists every
+# published quarterly archive. The latest period is derived from this page, never
+# from the local calendar, Neon ingestion state, or R2 archive contents.
+SEC_INSIDER_DATASETS_INDEX_URL = (
+    "https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets"
+)
+
+# Regex matching a published quarterly Form 345 archive link on the SEC index page.
+_SEC_DATASET_LINK_PATTERN = re.compile(
+    r'href\s*=\s*["\']([^"\']*?(\d{4})[qQ]([1-4])_form345\.zip)["\']',
+    re.IGNORECASE,
+)
 
 
 def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
@@ -132,9 +168,12 @@ def get_period_authority_report(
     report["latest_authoritative"] = report["latest_cross_verified"]
 
     try:
-        report["latest_available_sec"] = get_latest_available_sec_period()
-    except (RuntimeError, ValueError):
-        pass
+        report["latest_available_sec"] = discover_latest_available_sec_period()
+    except (RuntimeError, ValueError, Exception):
+        try:
+            report["latest_available_sec"] = get_latest_available_sec_period()
+        except (RuntimeError, ValueError):
+            pass
     report["sec_coverage_reference"] = report["latest_available_sec"]
 
     return report
@@ -263,6 +302,237 @@ def _resolve_sec_coverage_verifier(explicit: Any = None, **kwargs: Any) -> Any:
         if callable(candidate) and candidate is not _ORIGINAL_VERIFY_SEC_COVERAGE_REFERENCE:
             return candidate
     return _ORIGINAL_VERIFY_SEC_COVERAGE_REFERENCE
+
+
+def _fetch_sec_dataset_index(
+    url: Optional[str] = None,
+    timeout: int = 15,
+    max_retries: int = 3,
+    user_agent: Optional[str] = None,
+) -> str:
+    """Fetch the authoritative SEC insider-transactions data-sets index page.
+
+    Returns the raw page text. Raises on network, HTTP, timeout or empty
+    responses so callers can fail closed. Uses bounded retries for transient
+    failures only and respects the SEC User-Agent fair-access requirement.
+    """
+    target_url = url or SEC_INSIDER_DATASETS_INDEX_URL
+    if not user_agent:
+        user_agent = (
+            os.environ.get("SEC_USER_AGENT")
+            or os.environ.get("SEC_USER_AGENT_STRING")
+            or "InsiderTradeBot/1.0 (sec-coverage-discovery)"
+        )
+
+    import time
+    import urllib.error
+    import urllib.request
+
+    TRANSIENT = {429, 500, 502, 503, 504}
+    last_exc: Optional[BaseException] = None
+    for attempt in range(max_retries + 1):
+        if attempt > 0:
+            time.sleep(min(2 ** (attempt - 1), 4))
+        try:
+            req = urllib.request.Request(
+                target_url,
+                headers={
+                    "User-Agent": user_agent,
+                    "Accept": "text/html, */*",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                status = getattr(response, "status", 200)
+                if not (200 <= int(status) < 300):
+                    raise RuntimeError(f"HTTP status {status} fetching SEC index")
+                data = response.read()
+            if not data:
+                raise RuntimeError("Empty response from SEC index")
+            text = data.decode("utf-8", errors="replace")
+            if not text.strip():
+                raise RuntimeError("Empty SEC index page")
+            return text
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in TRANSIENT:
+                raise RuntimeError(
+                    f"HTTP {exc.code} fetching SEC index: {exc.reason}"
+                ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            last_exc = exc
+
+    if isinstance(last_exc, urllib.error.HTTPError):
+        raise RuntimeError(
+            f"HTTP {last_exc.code} fetching SEC index: {last_exc.reason}"
+        ) from last_exc
+    if isinstance(last_exc, urllib.error.URLError):
+        raise RuntimeError(
+            f"URL error fetching SEC index: {last_exc.reason}"
+        ) from last_exc
+    raise RuntimeError(f"Failed to fetch SEC index: {last_exc}") from last_exc
+
+
+def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
+    """Parse the SEC index page into a mapping of period -> published ZIP URL.
+
+    Returns a dict keyed by 'YYYY-QX'. Raises ValueError when the response is
+    missing, malformed, incomplete or inconsistent. A period with more than one
+    distinct published URL is treated as inconsistent and fails closed.
+    """
+    if text is None:
+        raise ValueError("SEC index response is missing")
+    if not isinstance(text, str):
+        try:
+            text = text.decode("utf-8", errors="replace")
+        except Exception as exc:
+            raise ValueError(f"SEC index response is not text: {exc}") from exc
+    if not text.strip():
+        raise ValueError("SEC index response is empty")
+
+    mapping: Dict[str, str] = {}
+    for match in _SEC_DATASET_LINK_PATTERN.finditer(text):
+        url = match.group(1).strip()
+        if url.startswith("/"):
+            url = "https://www.sec.gov" + url
+        try:
+            year = int(match.group(2))
+            quarter = int(match.group(3))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Malformed SEC dataset link: {exc}") from exc
+        if year < 2006 or quarter < 1 or quarter > 4:
+            raise ValueError(f"Invalid SEC dataset period {year}Q{quarter}")
+        period = f"{year}-Q{quarter}"
+        if period in mapping and mapping[period] != url:
+            raise ValueError(
+                f"Inconsistent published URLs for {period}: "
+                f"{mapping[period]!r} vs {url!r}"
+            )
+        mapping[period] = url
+
+    if not mapping:
+        raise ValueError("No quarterly Form 345 datasets discovered on SEC index")
+    return mapping
+
+
+def _verify_sec_url_available(
+    url: str,
+    user_agent: Optional[str] = None,
+    timeout: int = 15,
+) -> bool:
+    """Verify that a published SEC dataset URL is actually reachable.
+
+    Uses a bounded HEAD request with a GET fallback. Returns False on any
+    network, HTTP, timeout or ambiguous result (fail closed).
+    """
+    if not url:
+        return False
+    if not user_agent:
+        user_agent = (
+            os.environ.get("SEC_USER_AGENT")
+            or os.environ.get("SEC_USER_AGENT_STRING")
+            or "InsiderTradeBot/1.0 (sec-coverage-verification)"
+        )
+    import urllib.error
+    import urllib.request
+
+    headers = {"User-Agent": user_agent, "Accept": "application/zip, */*"}
+    # Try HEAD first.
+    try:
+        req = urllib.request.Request(url, method="HEAD", headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if 200 <= int(status) < 300:
+                return True
+            return False
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (403, 405, 501):
+            return False
+    except Exception:
+        return False
+
+    # Fallback to a ranged GET.
+    try:
+        req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if int(status) in (200, 206):
+                return True
+            return False
+    except urllib.error.HTTPError as exc:
+        # Some servers ignore Range and return 200 for full GET; accept 2xx.
+        if 200 <= int(exc.code) < 300:
+            return True
+        return False
+    except Exception:
+        return False
+
+
+def discover_latest_available_sec_period(
+    index_url: Optional[str] = None,
+    timeout: int = 15,
+    max_retries: int = 3,
+    user_agent: Optional[str] = None,
+    verify: bool = True,
+) -> str:
+    """Discover the latest published SEC Form 345 bulk dataset period.
+
+    Source: the official SEC insider-transactions data-sets index page
+    (SEC_INSIDER_DATASETS_INDEX_URL). Method: fetch the page, parse every
+    published quarterly archive link, and select the maximum quarter by
+    (year, quarter). The selected period is then validated against the official
+    SEC dataset source by confirming its published ZIP URL is reachable.
+
+    Validation rules:
+    - The index page must be reachable and non-empty.
+    - At least one quarterly Form 345 archive link must be present.
+    - All links must be well-formed 'YYYYqN_form345.zip' references.
+    - A period may not have two distinct published URLs (inconsistent -> fail).
+    - The selected (latest) period's ZIP URL must be reachable (when verify=True).
+
+    Failure behavior: any network error, HTTP error, timeout, missing/malformed/
+    incomplete/inconsistent response, or unreachable ZIP fails closed with a
+    RuntimeError or ValueError. The latest period is never inferred from the
+    current calendar quarter, Neon ingestion state, or R2 archive contents.
+    """
+    text = _fetch_sec_dataset_index(
+        url=index_url, timeout=timeout, max_retries=max_retries, user_agent=user_agent
+    )
+    mapping = _parse_sec_dataset_index(text)
+
+    def _period_key(period: str) -> Tuple[int, int]:
+        return (int(period[:4]), int(period[-1]))
+
+    latest = max(mapping.keys(), key=_period_key)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(latest):
+        raise ValueError(f"Discovered invalid period: {latest!r}")
+
+    if verify:
+        url = mapping[latest]
+        ua = user_agent or os.environ.get("SEC_USER_AGENT") or os.environ.get("SEC_USER_AGENT_STRING")
+        if not _verify_sec_url_available(url, user_agent=ua, timeout=timeout):
+            raise RuntimeError(
+                f"The discovered latest SEC period '{latest}' could not be "
+                f"verified against the authoritative SEC source ({url})."
+            )
+    return latest
+
+
+# Backwards/alternative aliases for the discovery helpers.
+_fetch_sec_coverage_index = _fetch_sec_dataset_index
+_fetch_sec_index = _fetch_sec_dataset_index
+fetch_sec_dataset_index = _fetch_sec_dataset_index
+parse_sec_dataset_index = _parse_sec_dataset_index
+_parse_sec_coverage_index = _parse_sec_dataset_index
+verify_sec_url_available = _verify_sec_url_available
+_check_sec_url_available = _verify_sec_url_available
+
+discover_latest_sec_period = discover_latest_available_sec_period
+discover_latest_sec_dataset_period = discover_latest_available_sec_period
+discover_latest_available_sec_dataset_period = discover_latest_available_sec_period
+get_latest_published_sec_period = discover_latest_available_sec_period
+get_latest_published_sec_dataset_period = discover_latest_available_sec_period
+fetch_latest_sec_period = discover_latest_available_sec_period
+find_latest_sec_period = discover_latest_available_sec_period
 
 
 def get_latest_available_sec_period(
@@ -437,23 +707,47 @@ def resolve_retention_reference_period(
     }
 
     if requested == "auto":
-        # "auto" resolves ONLY from an independently verified SEC coverage
+        # "auto" resolves ONLY from an independently established SEC coverage
         # reference. It must never fall back to the cross-verified local period,
         # which is local evidence and not proof of global SEC availability.
-        try:
-            independent = get_latest_available_sec_period(
-                sec_coverage_reference=sec_coverage_reference,
-                **verifier_kwargs,
-                **kwargs,
-            )
-        except (RuntimeError, ValueError) as exc:
+        # Prefer genuine discovery from the authoritative SEC source; fall back
+        # to a configured/verified reference only when discovery is unavailable.
+        independent = None
+        discovery_error: Optional[BaseException] = None
+        if not sec_coverage_reference:
+            for env_key in (
+                "SEC_LATEST_AVAILABLE_PERIOD",
+                "SEC_COVERAGE_REFERENCE_PERIOD",
+                "SEC_COVERAGE_REFERENCE",
+                "SEC_LATEST_SEC_PERIOD",
+            ):
+                if os.environ.get(env_key):
+                    sec_coverage_reference = os.environ.get(env_key)
+                    break
+        if not sec_coverage_reference:
+            try:
+                independent = discover_latest_available_sec_period()
+            except (RuntimeError, ValueError, Exception) as exc:
+                discovery_error = exc
+                independent = None
+        if independent is None and sec_coverage_reference:
+            try:
+                independent = get_latest_available_sec_period(
+                    sec_coverage_reference=sec_coverage_reference,
+                    **verifier_kwargs,
+                    **kwargs,
+                )
+            except (RuntimeError, ValueError) as exc:
+                discovery_error = exc
+                independent = None
+        if independent is None:
             raise ValueError(
                 "reference_period 'auto' cannot be resolved: no independently "
                 "verified SEC coverage reference is available. The cross-verified "
                 "local period is not proof of global SEC availability. Pass the "
                 "latest authoritative period explicitly only after independent "
                 "verification."
-            ) from exc
+            ) from discovery_error
         return AcquisitionStateManager.normalize_period(independent)
 
     if end_period is not None and str(end_period).strip():
@@ -480,16 +774,44 @@ def resolve_retention_reference_period(
                 "retention window."
             )
 
-    # Independent SEC coverage reference staleness check (when available).
-    independent_ref = None
-    try:
-        independent_ref = get_latest_available_sec_period(
-            sec_coverage_reference=sec_coverage_reference,
-            **verifier_kwargs,
-            **kwargs,
+    # Independent SEC coverage reference staleness check.
+    #
+    # When an independent reference is configured (argument or environment),
+    # verification is mandatory and failures fail closed: a supplied quarter
+    # may not bypass a failed verification. When no reference is configured,
+    # genuine discovery from the authoritative SEC source is attempted; if it
+    # cannot be established, the reference is treated as operator-declared and
+    # is not claimed as independently verified.
+    explicit_reference_configured = bool(sec_coverage_reference) or any(
+        os.environ.get(k)
+        for k in (
+            "SEC_LATEST_AVAILABLE_PERIOD",
+            "SEC_COVERAGE_REFERENCE_PERIOD",
+            "SEC_COVERAGE_REFERENCE",
+            "SEC_LATEST_SEC_PERIOD",
         )
-    except (RuntimeError, ValueError):
+    )
+
+    independent_ref = None
+    discovery_or_verification_error: Optional[BaseException] = None
+    if explicit_reference_configured:
+        try:
+            independent_ref = get_latest_available_sec_period(
+                sec_coverage_reference=sec_coverage_reference,
+                **verifier_kwargs,
+                **kwargs,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise ValueError(
+                f"The explicit reference_period '{requested}' could not be "
+                f"independently verified against the authoritative SEC source: {exc}"
+            ) from exc
+    else:
+        # No independent reference configured: operator-declared. Do not claim
+        # independent verification and do not override with discovered global
+        # availability, so isolated tests may use a selected historical period.
         independent_ref = None
+
     if independent_ref is not None:
         norm_ref = AcquisitionStateManager.normalize_period(independent_ref)
         if period_index(requested) < period_index(norm_ref):

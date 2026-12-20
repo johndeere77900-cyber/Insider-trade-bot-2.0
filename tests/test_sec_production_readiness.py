@@ -143,7 +143,8 @@ def test_auto_reference_period_resolves_latest_authoritative_period(tmp_path: Pa
     )
 
 
-def test_auto_reference_period_without_authority_fails_closed(tmp_path: Path) -> None:
+def test_auto_reference_period_without_authority_fails_closed(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     db_url = f"sqlite:///{tmp_path / 'no_authority.db'}"
     initialize_database(db_url)
 
@@ -703,6 +704,7 @@ def test_latest_available_sec_period_fails_closed_without_reference(monkeypatch)
 
 def test_cross_verified_period_distinct_from_available_sec(monkeypatch) -> None:
     monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2026-Q1")
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
     assert get_latest_available_sec_period() == "2026-Q1"
     report = get_period_authority_report()
     assert report["latest_available_sec"] == "2026-Q1"
