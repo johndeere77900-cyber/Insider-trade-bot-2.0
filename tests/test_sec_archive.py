@@ -751,6 +751,150 @@ def test_s3_concurrent_zip_race_corrupt_raises_integrity_error(tmp_path) -> None
     assert backend.exists(period) is False
 
 
+def test_s3_concurrent_corrupt_zip_with_matching_manifest_rejects_before_return(tmp_path) -> None:
+    """A 412 race validates the competing ZIP before accepting a matching manifest."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    corrupt = make_corrupt_crc_zip_bytes()
+    corrupt_sha = hashlib.sha256(corrupt).hexdigest()
+    competing_manifest = build_manifest(
+        period,
+        corrupt_sha,
+        len(corrupt),
+        archive_path=zip_key,
+    ).encode("utf-8")
+
+    store = {}
+    deletes = []
+    get_keys = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class RacingClient:
+        def __init__(self) -> None:
+            self.zip_conditional_writes = 0
+
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key == zip_key and kwargs.get("IfNoneMatch") == "*":
+                self.zip_conditional_writes += 1
+                # The competing worker creates the corrupt ZIP and a manifest
+                # whose SHA-256 matches those corrupt bytes.
+                store[zip_key] = corrupt
+                store[manifest_key] = competing_manifest
+                raise Exception("PreconditionFailed 412")
+            if kwargs.get("IfNoneMatch") == "*" and Key in store:
+                raise Exception("PreconditionFailed 412")
+            store[Key] = Body
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            get_keys.append(Key)
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    client = RacingClient()
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=client)
+
+    with pytest.raises(ArchiveIntegrityError, match="CRC check failed"):
+        backend.put(period, corrupt)
+
+    assert client.zip_conditional_writes == 1
+    assert get_keys == [zip_key]
+    assert store[zip_key] == corrupt
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
+def test_s3_concurrent_valid_zip_with_matching_manifest_recovers(tmp_path) -> None:
+    """A 412 race accepts a verified ZIP and validates its existing manifest."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    valid = tmp_path / "incoming.zip"
+    create_dummy_zip(str(valid), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    valid_bytes = valid.read_bytes()
+    valid_sha = hashlib.sha256(valid_bytes).hexdigest()
+    competing_manifest = build_manifest(
+        period,
+        valid_sha,
+        len(valid_bytes),
+        archive_path=zip_key,
+    ).encode("utf-8")
+
+    store = {}
+    deletes = []
+    get_keys = []
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class RacingClient:
+        def __init__(self) -> None:
+            self.zip_conditional_writes = 0
+
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key == zip_key and kwargs.get("IfNoneMatch") == "*":
+                self.zip_conditional_writes += 1
+                # The competing worker wins with the same valid bytes and manifest.
+                store[zip_key] = valid_bytes
+                store[manifest_key] = competing_manifest
+                raise Exception("PreconditionFailed 412")
+            if kwargs.get("IfNoneMatch") == "*" and Key in store:
+                raise Exception("PreconditionFailed 412")
+            store[Key] = Body
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            get_keys.append(Key)
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    client = RacingClient()
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=client)
+
+    meta = backend.put(period, str(valid))
+
+    assert client.zip_conditional_writes == 1
+    assert get_keys == [zip_key, manifest_key]
+    assert meta.sha256 == valid_sha
+    assert meta.period == period
+    assert store[zip_key] == valid_bytes
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
 def test_s3_concurrent_zip_race_valid_same_content_recovers(tmp_path) -> None:
     """A competing worker's valid same-content ZIP surfaced via the 412 race recovers successfully."""
     period = "2006-Q1"

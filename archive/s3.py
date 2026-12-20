@@ -300,33 +300,49 @@ class S3SECArchive(SECArchiveInterface):
                 # Handle PreconditionFailed / 412 race condition where another worker created the object concurrently
                 exc_str = str(exc).lower()
                 if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
+                    # Always inspect the competing ZIP first. A manifest may
+                    # already exist and its SHA-256 may match the incoming
+                    # content, but that does not prove the ZIP is readable or
+                    # has valid entry CRCs.
                     try:
-                        existing_meta = self.metadata(norm_period)
-                        if existing_meta.sha256 == calc_sha256:
-                            return existing_meta
-                        else:
-                            raise ArchiveExistsError(
-                                f"Concurrent upload conflict for period '{norm_period}': Archive already exists with different SHA-256."
-                            ) from exc
-                    except ArchiveNotFoundError:
-                        # Manifest was not uploaded yet by racing worker, inspect ZIP bytes directly
-                        try:
-                            existing_obj = client.get_object(Bucket=self.bucket, Key=zip_key)
-                            existing_bytes = existing_obj["Body"].read()
-                        except Exception as inner_exc:
-                            raise ArchiveError(f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}") from inner_exc
+                        existing_obj = client.get_object(Bucket=self.bucket, Key=zip_key)
+                        existing_bytes = existing_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}") from inner_exc
 
-                        # A competing worker may have created a CRC-corrupt or
-                        # otherwise unreadable ZIP after the initial existence
-                        # check. Validate its structure and every entry CRC
-                        # before any manifest is created. Preserve the object.
-                        validate_zip_bytes_for_recovery(existing_bytes, norm_period)
+                    # Validate the competing ZIP's structure and every entry
+                    # CRC before accepting it or consulting its manifest.
+                    # Preserve the object on any failure.
+                    validate_zip_bytes_for_recovery(existing_bytes, norm_period)
 
-                        existing_sha, _ = self._compute_sha256(existing_bytes)
-                        if existing_sha != calc_sha256:
-                            raise ArchiveExistsError(
-                                f"Concurrent upload conflict for period '{norm_period}': ZIP exists with different SHA-256."
-                            ) from exc
+                    existing_sha, existing_size = self._compute_sha256(existing_bytes)
+                    if existing_sha != calc_sha256:
+                        raise ArchiveExistsError(
+                            f"Concurrent upload conflict for period '{norm_period}': ZIP exists with different SHA-256."
+                        ) from exc
+
+                    # If the competing worker also created a manifest, validate
+                    # its full metadata against the verified ZIP and period
+                    # before returning it. Never rewrite the manifest.
+                    competing_manifest_bytes: Optional[bytes] = None
+                    try:
+                        manifest_obj = client.get_object(Bucket=self.bucket, Key=manifest_key)
+                        competing_manifest_bytes = manifest_obj["Body"].read()
+                    except Exception as inner_exc:
+                        if not _is_not_found_exception(inner_exc):
+                            raise ArchiveError(
+                                f"Failed to inspect concurrent manifest object '{manifest_key}': {inner_exc}"
+                            ) from inner_exc
+
+                    if competing_manifest_bytes is not None:
+                        existing_meta = manifest_from_bytes(competing_manifest_bytes, norm_period)
+                        validate_manifest_for_recovery(
+                            existing_meta,
+                            norm_period,
+                            existing_sha,
+                            existing_size,
+                        )
+                        return existing_meta
 
                 else:
                     raise ArchiveError(f"Failed to upload ZIP archive key '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
