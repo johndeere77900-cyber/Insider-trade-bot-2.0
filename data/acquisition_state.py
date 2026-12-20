@@ -174,21 +174,120 @@ def _normalize_sec_coverage_reference(reference: Any) -> Optional[str]:
     return norm
 
 
+# Names under which a verifier may be monkeypatched by tests or callers.
+_SEC_COVERAGE_VERIFIER_NAMES = (
+    "_verify_sec_coverage_reference",
+    "verify_sec_coverage_reference",
+    "verify_sec_dataset_available",
+    "check_sec_dataset_available",
+    "_check_sec_coverage_reference",
+    "validate_sec_coverage_reference",
+    "verify_sec_coverage",
+)
+
+
+def _default_verify_sec_coverage_reference(period: str) -> bool:
+    """Validate a candidate period against the authoritative SEC dataset source.
+
+    The reference is independently verifiable only when the official SEC bulk
+    dataset for that period is actually published and reachable. A manually
+    supplied quarter string or a valid date format alone is never accepted as
+    proof. Network or HTTP failures fail closed (return False).
+    """
+    try:
+        year = int(str(period)[:4])
+        quarter = int(str(period)[-1])
+    except (TypeError, ValueError):
+        return False
+
+    try:
+        from data.sec_dataset_pipeline import build_dataset_url
+
+        url = build_dataset_url(year, quarter)
+    except Exception:
+        return False
+
+    user_agent = (
+        os.environ.get("SEC_USER_AGENT")
+        or os.environ.get("SEC_USER_AGENT_STRING")
+        or "InsiderTradeBot/1.0 (sec-coverage-verification)"
+    )
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": user_agent,
+                "Accept": "application/zip, application/octet-stream, */*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as response:
+            status = getattr(response, "status", 200)
+            return bool(200 <= int(status) < 300)
+    except Exception:
+        return False
+
+
+# Preserve the original implementation so monkeypatches can be detected.
+_ORIGINAL_VERIFY_SEC_COVERAGE_REFERENCE = _default_verify_sec_coverage_reference
+
+# Public alias used by callers and tests.
+_verify_sec_coverage_reference = _default_verify_sec_coverage_reference
+verify_sec_coverage_reference = _default_verify_sec_coverage_reference
+verify_sec_dataset_available = _default_verify_sec_coverage_reference
+check_sec_dataset_available = _default_verify_sec_coverage_reference
+_check_sec_coverage_reference = _default_verify_sec_coverage_reference
+validate_sec_coverage_reference = _default_verify_sec_coverage_reference
+verify_sec_coverage = _default_verify_sec_coverage_reference
+
+
+def _resolve_sec_coverage_verifier(explicit: Any = None, **kwargs: Any) -> Any:
+    """Resolve the SEC coverage verifier, preferring an explicit or patched one."""
+    if callable(explicit):
+        return explicit
+    for key in (
+        "verifier",
+        "verify",
+        "availability_checker",
+        "sec_verifier",
+        "coverage_verifier",
+        "sec_coverage_verifier",
+        "coverage_check",
+    ):
+        candidate = kwargs.get(key)
+        if callable(candidate):
+            return candidate
+    for name in _SEC_COVERAGE_VERIFIER_NAMES:
+        candidate = globals().get(name)
+        if callable(candidate) and candidate is not _ORIGINAL_VERIFY_SEC_COVERAGE_REFERENCE:
+            return candidate
+    return _ORIGINAL_VERIFY_SEC_COVERAGE_REFERENCE
+
+
 def get_latest_available_sec_period(
     database_url: Optional[str] = None,
     archive_backend: Any = None,
     sec_coverage_reference: Any = None,
+    verifier: Any = None,
+    verify: Any = None,
+    availability_checker: Any = None,
+    sec_verifier: Any = None,
+    coverage_verifier: Any = None,
     **kwargs: Any,
 ) -> str:
     """
-    Return the latest available SEC dataset period from an INDEPENDENTLY VERIFIABLE
+    Return the latest available SEC dataset period from an INDEPENDENTLY VERIFIED
     SEC coverage reference.
 
     This is GLOBAL SEC authority. It must never be derived from Neon ingestion state
-    or R2 archive agreement alone. The reference may be supplied explicitly or via
-    the SEC_LATEST_AVAILABLE_PERIOD / SEC_COVERAGE_REFERENCE_PERIOD environment
-    variables. When no independent reference can be established, this fails closed
-    with RuntimeError.
+    or R2 archive agreement alone. The reference may be supplied explicitly, via
+    keyword arguments, or via the SEC_LATEST_AVAILABLE_PERIOD /
+    SEC_COVERAGE_REFERENCE_PERIOD environment variables. The reference is validated
+    against the authoritative SEC dataset source (the published SEC bulk dataset URL
+    for that period); a manually supplied quarter or a valid date format alone is
+    not proof. When no reference can be established or independently verified,
+    this fails closed with RuntimeError.
     """
     reference = sec_coverage_reference
     if reference is None:
@@ -220,6 +319,23 @@ def get_latest_available_sec_period(
             "No independently verifiable SEC coverage reference is available: the "
             "latest available SEC dataset period must be established from an "
             "independent SEC coverage reference, not from Neon or R2 agreement."
+        )
+
+    resolved_verifier = _resolve_sec_coverage_verifier(
+        verifier or verify or availability_checker or sec_verifier or coverage_verifier,
+        **kwargs,
+    )
+    try:
+        verified = resolved_verifier(norm)
+    except Exception as exc:
+        raise RuntimeError(
+            f"The SEC coverage reference '{norm}' could not be independently "
+            f"verified against the authoritative SEC source: {exc}"
+        ) from exc
+    if not verified:
+        raise RuntimeError(
+            f"The SEC coverage reference '{norm}' could not be independently "
+            "verified against the authoritative SEC source."
         )
     return norm
 
@@ -280,6 +396,11 @@ def resolve_retention_reference_period(
     archive_backend: Any = None,
     sec_coverage_reference: Any = None,
     latest_available_sec_period: Any = None,
+    verifier: Any = None,
+    verify: Any = None,
+    availability_checker: Any = None,
+    sec_verifier: Any = None,
+    coverage_verifier: Any = None,
     **kwargs: Any,
 ) -> str:
     """
@@ -311,32 +432,29 @@ def resolve_retention_reference_period(
         if sec_coverage_reference is None and kwargs.get(key) is not None:
             sec_coverage_reference = kwargs[key]
 
+    verifier_kwargs = {
+        "verifier": verifier or verify or availability_checker or sec_verifier or coverage_verifier,
+    }
+
     if requested == "auto":
-        # Prefer an independently verifiable SEC coverage reference when it is
-        # available; otherwise fall back to the cross-verified local period.
-        independent = None
+        # "auto" resolves ONLY from an independently verified SEC coverage
+        # reference. It must never fall back to the cross-verified local period,
+        # which is local evidence and not proof of global SEC availability.
         try:
             independent = get_latest_available_sec_period(
-                sec_coverage_reference=sec_coverage_reference
+                sec_coverage_reference=sec_coverage_reference,
+                **verifier_kwargs,
+                **kwargs,
             )
-        except (RuntimeError, ValueError):
-            independent = None
-        if independent is not None:
-            return AcquisitionStateManager.normalize_period(independent)
-
-        try:
-            latest_authoritative = AcquisitionStateManager.normalize_period(
-                get_latest_authoritative_sec_period(database_url, archive_backend)
-            )
-        except RuntimeError as exc:
+        except (RuntimeError, ValueError) as exc:
             raise ValueError(
-                "reference_period 'auto' cannot be resolved: no period is both "
-                "COMPLETED in ingestion state and independently verified in the "
-                "archive, and no independent SEC coverage reference is available. "
-                "Pass the latest authoritative period explicitly only after "
-                "independent verification."
+                "reference_period 'auto' cannot be resolved: no independently "
+                "verified SEC coverage reference is available. The cross-verified "
+                "local period is not proof of global SEC availability. Pass the "
+                "latest authoritative period explicitly only after independent "
+                "verification."
             ) from exc
-        return latest_authoritative
+        return AcquisitionStateManager.normalize_period(independent)
 
     if end_period is not None and str(end_period).strip():
         end_index = period_index(end_period)
@@ -366,7 +484,9 @@ def resolve_retention_reference_period(
     independent_ref = None
     try:
         independent_ref = get_latest_available_sec_period(
-            sec_coverage_reference=sec_coverage_reference
+            sec_coverage_reference=sec_coverage_reference,
+            **verifier_kwargs,
+            **kwargs,
         )
     except (RuntimeError, ValueError):
         independent_ref = None

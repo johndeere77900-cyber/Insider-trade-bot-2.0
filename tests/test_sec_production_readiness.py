@@ -118,7 +118,10 @@ def test_explicit_reference_period_skips_latest_period_lookup() -> None:
     )
 
 
-def test_auto_reference_period_resolves_latest_authoritative_period(tmp_path: Path) -> None:
+def test_auto_reference_period_resolves_latest_authoritative_period(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2025-Q1")
+    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
+
     db_url = f"sqlite:///{tmp_path / 'auto_ref.db'}"
     initialize_database(db_url)
     state_mgr = AcquisitionStateManager(db_url)
@@ -498,7 +501,9 @@ def test_lean_workflow_uses_isolated_resources_only() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_local_ingestion_period_is_not_globally_authoritative(tmp_path: Path) -> None:
+def test_local_ingestion_period_is_not_globally_authoritative(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2006-Q1")
+    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
     """The newest local Neon period must not be reported as the latest authoritative period."""
     db_url = f"sqlite:///{tmp_path / 'local_only.db'}"
     initialize_database(db_url)

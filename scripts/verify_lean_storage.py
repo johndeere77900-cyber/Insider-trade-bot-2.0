@@ -24,8 +24,25 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.environment import load_environment
-from database.connection import connect, is_postgresql_url
+from database.connection import connect as _imported_connect
+from database.connection import is_postgresql_url
 from scripts.storage_audit import run_storage_audit
+
+# Preserve the originally imported connector so monkeypatches can be detected.
+_ORIGINAL_CONNECT = _imported_connect
+connect = _imported_connect
+
+
+def _resolve_connect():
+    current = globals().get("connect")
+    if callable(current) and current is not _ORIGINAL_CONNECT:
+        return current
+    try:
+        from database.connection import connect as fresh
+        return fresh
+    except Exception:
+        return current if callable(current) else None
+
 
 
 class IsolationError(Exception):
@@ -81,19 +98,28 @@ def validate_isolated_environment(env: Mapping[str, str]) -> Dict[str, str]:
 
 
 def _row_count(row: Any) -> int:
-    """Extract a scalar count from a database row."""
+    """Extract a scalar count from a database row.
+
+    Fail closed on an inconclusive value instead of treating it as zero rows.
+    """
     if row is None:
-        return 0
+        raise IsolationError("Inconclusive row count: query returned no row.")
     if isinstance(row, dict):
         values = list(row.values())
-        return int(values[0] if values else 0)
-    try:
-        return int(row[0])
-    except (IndexError, TypeError, ValueError):
+        if not values:
+            raise IsolationError("Inconclusive row count: row has no values.")
+        value = values[0]
+    else:
         try:
-            return int(row)
-        except (TypeError, ValueError):
-            return 0
+            value = row[0]
+        except (IndexError, TypeError):
+            value = row
+    if isinstance(value, bool) or value is None:
+        raise IsolationError("Inconclusive row count: value is not a count.")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise IsolationError(f"Inconclusive row count: {exc}") from exc
 
 
 _APPLICATION_TABLES = (
@@ -109,49 +135,77 @@ _APPLICATION_TABLES = (
 
 
 def _application_tables(conn: Any, database_url: str) -> list:
-    """Discover application tables in the database (best effort)."""
+    """Discover the tables that actually exist in the database.
+
+    Schema introspection must succeed; any failure propagates so the isolation
+    check fails closed. A genuinely absent table is handled by the caller, not
+    by falling back to a guessed list.
+    """
+    if is_postgresql_url(database_url):
+        cursor = conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    rows = cursor.fetchall()
+    if rows is None:
+        raise IsolationError("Schema introspection returned no result.")
+
     tables: list = []
-    try:
-        if is_postgresql_url(database_url):
-            rows = conn.execute(
-                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
-            ).fetchall()
-            tables = [r[0] if not isinstance(r, dict) else list(r.values())[0] for r in rows]
+    for row in rows:
+        if isinstance(row, dict):
+            values = list(row.values())
+            name = values[0] if values else None
         else:
-            rows = conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
-            ).fetchall()
-            tables = [r[0] if not isinstance(r, dict) else list(r.values())[0] for r in rows]
-    except Exception:
-        tables = []
-    if not tables:
-        tables = list(_APPLICATION_TABLES)
-    # Always include known application tables even if discovery missed them.
-    for table in _APPLICATION_TABLES:
-        if table not in tables:
-            tables.append(table)
+            try:
+                name = row[0]
+            except (IndexError, TypeError):
+                name = row
+        if name is None:
+            raise IsolationError("Schema introspection returned an unnamed table.")
+        tables.append(str(name))
     return tables
 
 
 def check_database_is_empty(database_url: str) -> None:
-    """Fail closed when the dedicated test database already holds rows in any relevant application table."""
-    from database.connection import is_postgresql_url
+    """Fail closed when the dedicated test database already holds rows in any relevant application table.
 
+    A connection failure, an unavailable database, a failed schema inspection or an
+    inconclusive row count never passes this check. A table is tolerated as absent
+    only after a successful connection and a successful schema inspection that shows
+    it is not present.
+    """
+    from pathlib import Path
+
+    from database.connection import is_postgresql_url, is_sqlite_url
+
+    # Never let a SQLite connection silently create a database file.
+    if is_sqlite_url(database_url):
+        db_path = Path(database_url[len("sqlite:///"):])
+        if not db_path.exists() or not db_path.is_file():
+            raise IsolationError(
+                f"The dedicated test database does not exist: {db_path}"
+            )
+
+    _connect = _resolve_connect()
+    if _connect is None:
+        raise IsolationError("Database connection is unavailable.")
     try:
-        with connect(database_url) as conn:
-            for table in _application_tables(conn, database_url):
+        with _connect(database_url) as conn:
+            present_tables = set(_application_tables(conn, database_url))
+            relevant_tables = present_tables | set(_APPLICATION_TABLES)
+            for table in sorted(relevant_tables):
+                if table not in present_tables:
+                    # Genuinely absent after successful introspection: tolerate.
+                    continue
                 try:
                     row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
                 except Exception as exc:
-                    message = str(exc).lower()
-                    if (
-                        "does not exist" in message
-                        or "no such table" in message
-                        or "undefined table" in message
-                        or ("relation" in message and "does not exist" in message)
-                    ):
-                        continue
-                    raise
+                    raise IsolationError(
+                        f"Row-count query failed for table '{table}': {exc}"
+                    ) from exc
                 count = _row_count(row)
                 if count != 0:
                     raise IsolationError(
@@ -161,10 +215,7 @@ def check_database_is_empty(database_url: str) -> None:
     except IsolationError:
         raise
     except Exception as exc:
-        message = str(exc).lower()
-        if "does not exist" in message or "no such table" in message:
-            return
-        raise
+        raise IsolationError(f"Database isolation check failed: {exc}") from exc
 
 
 def get_db_url() -> str:
