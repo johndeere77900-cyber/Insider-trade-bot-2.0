@@ -384,13 +384,55 @@ class S3SECArchive(SECArchiveInterface):
             except Exception as exc:
                 exc_str = str(exc).lower()
                 if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
-                    existing_meta = self.metadata(norm_period)
-                    if existing_meta.sha256 == calc_sha256:
-                        return existing_meta
-                    else:
+                    # A competing manifest won the conditional write. Never
+                    # trust self.metadata() as the integrity check: fetch the
+                    # manifest bytes and validate the complete recovery
+                    # contract against the ZIP that is actually stored.
+                    try:
+                        competing_manifest_obj = client.get_object(
+                            Bucket=self.bucket, Key=manifest_key
+                        )
+                        competing_manifest_bytes = competing_manifest_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(
+                            f"Failed to inspect concurrent manifest object '{manifest_key}': {inner_exc}"
+                        ) from inner_exc
+
+                    try:
+                        competing_zip_obj = client.get_object(
+                            Bucket=self.bucket, Key=zip_key
+                        )
+                        competing_zip_bytes = competing_zip_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(
+                            f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}"
+                        ) from inner_exc
+
+                    # Validate the stored ZIP's structure and every entry CRC,
+                    # then bind the manifest to the verified ZIP checksum and
+                    # size. Preserve both objects on any failure.
+                    validate_zip_bytes_for_recovery(competing_zip_bytes, norm_period)
+                    competing_zip_sha, competing_zip_size = self._compute_sha256(
+                        competing_zip_bytes
+                    )
+
+                    if competing_zip_sha != calc_sha256:
                         raise ArchiveExistsError(
-                            f"Concurrent manifest upload conflict for period '{norm_period}': Manifest already exists with different SHA-256."
+                            f"Concurrent manifest upload conflict for period '{norm_period}': "
+                            f"Manifest is bound to a ZIP with different SHA-256 "
+                            f"({competing_zip_sha} vs incoming {calc_sha256})."
                         ) from exc
+
+                    existing_meta = manifest_from_bytes(
+                        competing_manifest_bytes, norm_period
+                    )
+                    validate_manifest_for_recovery(
+                        existing_meta,
+                        norm_period,
+                        competing_zip_sha,
+                        competing_zip_size,
+                    )
+                    return existing_meta
 
                 raise ArchiveError(f"Failed to upload manifest key '{manifest_key}' in bucket '{self.bucket}': {exc}") from exc
 

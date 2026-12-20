@@ -356,7 +356,7 @@ def test_s3_manifest_concurrency_and_immutability_races(tmp_path) -> None:
     BEFORE our conditional manifest write, so the conditional write itself returns
     HTTP 412 (PreconditionFailed). Covered:
     A. Same SHA-256 race -> returns existing metadata, original manifest unchanged
-    B. Different SHA-256 race -> ArchiveExistsError, original manifest unchanged
+    B. Different SHA-256 race -> ArchiveIntegrityError, original manifest unchanged
     C. Non-412 storage failure on the manifest write -> ArchiveError
     D. Existing complete archive with different bytes cannot be overwritten
     """
@@ -419,8 +419,11 @@ def test_s3_manifest_concurrency_and_immutability_races(tmp_path) -> None:
 
     # CASE A: same SHA-256 race -> idempotent success, original manifest preserved
     same_period = "2024-Q1"
-    competing_same = json.dumps(
-        {"period": same_period, "source": "SEC", "sha256": z1_sha, "validation_status": "validated"}
+    competing_same = build_manifest(
+        same_period,
+        z1_sha,
+        z_file1.stat().st_size,
+        archive_path=f"sec-archives/{same_period}.zip",
     ).encode("utf-8")
     racing_client.inject_manifest_before_write = competing_same
 
@@ -444,7 +447,7 @@ def test_s3_manifest_concurrency_and_immutability_races(tmp_path) -> None:
     ).encode("utf-8")
     racing_client.inject_manifest_before_write = competing_diff
 
-    with pytest.raises(ArchiveExistsError, match="Concurrent manifest upload conflict"):
+    with pytest.raises(ArchiveIntegrityError, match="does not match the incoming ZIP"):
         s3_backend.put(diff_period, str(z_file2))
 
     assert store[f"sec-archives/{diff_period}.json"] == competing_diff
@@ -891,6 +894,191 @@ def test_s3_concurrent_valid_zip_with_matching_manifest_recovers(tmp_path) -> No
     assert meta.sha256 == valid_sha
     assert meta.period == period
     assert store[zip_key] == valid_bytes
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
+def _build_manifest_412_race(store, deletes, get_keys, competing_manifest: bytes):
+    """Return a backend whose conditional manifest write always hits a 412 race.
+
+    The ZIP conditional write succeeds normally. The competing worker writes the
+    given manifest bytes between our existence check and the manifest write.
+    """
+
+    class MockBody:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self) -> bytes:
+            return self._content
+
+    class RacingClient:
+        def __init__(self) -> None:
+            self.manifest_conditional_writes = 0
+
+        def head_object(self, Bucket: str, Key: str):
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {}
+
+        def put_object(self, Bucket: str, Key: str, Body: bytes, **kwargs):
+            if Key.endswith(".zip") and kwargs.get("IfNoneMatch") == "*":
+                if Key in store:
+                    raise Exception("PreconditionFailed 412")
+                store[Key] = Body
+                return {}
+            if Key.endswith(".json") and kwargs.get("IfNoneMatch") == "*":
+                self.manifest_conditional_writes += 1
+                # The competing worker wins the race with this manifest.
+                store[Key] = competing_manifest
+                raise Exception("PreconditionFailed 412")
+            store[Key] = Body
+            return {}
+
+        def get_object(self, Bucket: str, Key: str):
+            get_keys.append(Key)
+            if Key not in store:
+                raise Exception("NotFound 404")
+            return {"Body": MockBody(store[Key])}
+
+        def delete_object(self, Bucket: str, Key: str):
+            deletes.append(Key)
+            store.pop(Key, None)
+
+    client = RacingClient()
+    backend = S3SECArchive(bucket="test-bucket", prefix="sec-archives", s3_client=client)
+    return backend, client
+
+
+def test_s3_manifest_412_race_incomplete_manifest_rejects(tmp_path) -> None:
+    """A 412 race rejects a competing manifest with missing required metadata."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    incoming = tmp_path / "incoming.zip"
+    create_dummy_zip(str(incoming), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    incoming_bytes = incoming.read_bytes()
+    incoming_sha = hashlib.sha256(incoming_bytes).hexdigest()
+
+    competing_manifest = json.dumps(
+        {
+            "period": period,
+            "source": "SEC",
+            "sha256": incoming_sha,
+            "validation_status": "validated",
+        }
+    ).encode("utf-8")
+
+    store, deletes, get_keys = {}, [], []
+    backend, client = _build_manifest_412_race(
+        store, deletes, get_keys, competing_manifest
+    )
+
+    with pytest.raises(ArchiveIntegrityError, match="retrieved_at"):
+        backend.put(period, str(incoming))
+
+    assert client.manifest_conditional_writes == 1
+    assert store[zip_key] == incoming_bytes
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
+def test_s3_manifest_412_race_wrong_period_rejects(tmp_path) -> None:
+    """A 412 race rejects a competing manifest for a different period."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    incoming = tmp_path / "incoming.zip"
+    create_dummy_zip(str(incoming), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    incoming_bytes = incoming.read_bytes()
+    incoming_sha = hashlib.sha256(incoming_bytes).hexdigest()
+
+    competing_manifest = build_manifest(
+        "2005-Q4",
+        incoming_sha,
+        len(incoming_bytes),
+        archive_path=zip_key,
+    ).encode("utf-8")
+
+    store, deletes, get_keys = {}, [], []
+    backend, client = _build_manifest_412_race(
+        store, deletes, get_keys, competing_manifest
+    )
+
+    with pytest.raises(ArchiveIntegrityError, match="does not match the requested period"):
+        backend.put(period, str(incoming))
+
+    assert client.manifest_conditional_writes == 1
+    assert store[zip_key] == incoming_bytes
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
+def test_s3_manifest_412_race_wrong_file_size_rejects(tmp_path) -> None:
+    """A 412 race rejects a competing manifest with an incorrect file size."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    incoming = tmp_path / "incoming.zip"
+    create_dummy_zip(str(incoming), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    incoming_bytes = incoming.read_bytes()
+    incoming_sha = hashlib.sha256(incoming_bytes).hexdigest()
+
+    competing_manifest = build_manifest(
+        period,
+        incoming_sha,
+        len(incoming_bytes) + 1,
+        archive_path=zip_key,
+    ).encode("utf-8")
+
+    store, deletes, get_keys = {}, [], []
+    backend, client = _build_manifest_412_race(
+        store, deletes, get_keys, competing_manifest
+    )
+
+    with pytest.raises(ArchiveIntegrityError, match="does not match the incoming ZIP size"):
+        backend.put(period, str(incoming))
+
+    assert client.manifest_conditional_writes == 1
+    assert store[zip_key] == incoming_bytes
+    assert store[manifest_key] == competing_manifest
+    assert deletes == []
+
+
+def test_s3_manifest_412_race_valid_manifest_recovers(tmp_path) -> None:
+    """A 412 race returns metadata only after the competing manifest is fully validated."""
+    period = "2006-Q1"
+    zip_key = f"sec-archives/{period}.zip"
+    manifest_key = f"sec-archives/{period}.json"
+
+    incoming = tmp_path / "incoming.zip"
+    create_dummy_zip(str(incoming), {"SUBMISSION.tsv": "SAME_CONTENT"})
+    incoming_bytes = incoming.read_bytes()
+    incoming_sha = hashlib.sha256(incoming_bytes).hexdigest()
+
+    competing_manifest = build_manifest(
+        period,
+        incoming_sha,
+        len(incoming_bytes),
+        archive_path=zip_key,
+    ).encode("utf-8")
+
+    store, deletes, get_keys = {}, [], []
+    backend, client = _build_manifest_412_race(
+        store, deletes, get_keys, competing_manifest
+    )
+
+    meta = backend.put(period, str(incoming))
+
+    assert client.manifest_conditional_writes == 1
+    assert get_keys == [manifest_key, zip_key]
+    assert meta.sha256 == incoming_sha
+    assert meta.period == period
+    assert meta.file_size_bytes == len(incoming_bytes)
+    assert store[zip_key] == incoming_bytes
     assert store[manifest_key] == competing_manifest
     assert deletes == []
 
