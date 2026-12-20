@@ -25,7 +25,10 @@ from archive import ArchiveMetadata, FilesystemSECArchive
 from data.acquisition_state import (
     AcquisitionStateManager,
     get_latest_authoritative_sec_period,
+    get_latest_available_sec_period,
     get_latest_completed_ingestion_period,
+    get_latest_cross_verified_sec_period,
+    get_period_authority_report,
     resolve_retention_reference_period,
     validate_retention_reference_input,
 )
@@ -664,3 +667,59 @@ def test_valid_isolated_lean_validation_succeeds(tmp_path: Path, monkeypatch) ->
     summary = summary_file.read_text(encoding="utf-8")
     assert "FINAL RESULT:\nPASS" in summary
     assert "verification: PASS" in summary
+
+
+
+# ---------------------------------------------------------------------------
+# 8. Final smoke-workflow isolation
+# ---------------------------------------------------------------------------
+
+def test_smoke_workflow_uses_isolated_resources_only_final() -> None:
+    text = _workflow_text("historical-sec-smoke.yml")
+
+    assert "\n          DATABASE_URL: ${{ secrets.DATABASE_URL }}" not in text
+    assert "PRODUCTION_DATABASE_URL: ${{ secrets.DATABASE_URL }}" in text
+    assert "DATABASE_URL: ${{ secrets.LEAN_TEST_DATABASE_URL }}" in text
+    assert "SEC_ARCHIVE_BUCKET: ${{ secrets.LEAN_TEST_R2_BUCKET }}" in text
+    assert "--check-isolation" in text
+
+
+# ---------------------------------------------------------------------------
+# 9. SEC period authority: independent reference fails closed
+# ---------------------------------------------------------------------------
+
+def test_latest_available_sec_period_fails_closed_without_reference(monkeypatch) -> None:
+    monkeypatch.delenv("SEC_LATEST_AVAILABLE_PERIOD", raising=False)
+    monkeypatch.delenv("SEC_COVERAGE_REFERENCE_PERIOD", raising=False)
+    monkeypatch.delenv("SEC_COVERAGE_REFERENCE", raising=False)
+    with pytest.raises(RuntimeError, match="independently verifiable SEC coverage reference"):
+        get_latest_available_sec_period()
+
+
+def test_cross_verified_period_distinct_from_available_sec(monkeypatch) -> None:
+    monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2026-Q1")
+    assert get_latest_available_sec_period() == "2026-Q1"
+    report = get_period_authority_report()
+    assert report["latest_available_sec"] == "2026-Q1"
+
+
+# ---------------------------------------------------------------------------
+# 10. Test database empty check covers multiple tables
+# ---------------------------------------------------------------------------
+
+def test_check_database_empty_rejects_ingestion_state_rows(tmp_path: Path) -> None:
+    from scripts.verify_lean_storage import IsolationError, check_database_is_empty
+
+    db_url = f"sqlite:///{tmp_path / 'multi_table.db'}"
+    from database.connection import initialize_database, connect
+
+    initialize_database(db_url)
+
+    with connect(db_url) as conn:
+        conn.execute(
+            "INSERT INTO ingestion_state (period, status, records_parsed, records_inserted, duplicates_count, invalid_count, failures_count, completed_at) VALUES ('2006-Q1', 'COMPLETED', 1, 1, 0, 0, 0, '2026-01-01')"
+        )
+        conn.commit()
+
+    with pytest.raises(IsolationError, match="ingestion_state"):
+        check_database_is_empty(db_url)

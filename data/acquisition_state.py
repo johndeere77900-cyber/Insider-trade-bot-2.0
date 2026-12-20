@@ -7,6 +7,7 @@ and enables idempotent, resumable execution across runs.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -109,7 +110,10 @@ def get_period_authority_report(
     report: Dict[str, Optional[str]] = {
         "latest_completed_ingestion": None,
         "latest_archived": None,
+        "latest_cross_verified": None,
         "latest_authoritative": None,
+        "latest_available_sec": None,
+        "sec_coverage_reference": None,
     }
 
     if database_url:
@@ -120,13 +124,112 @@ def get_period_authority_report(
         report["latest_archived"] = get_latest_archived_sec_period(archive_backend)
 
     try:
-        report["latest_authoritative"] = get_latest_authoritative_sec_period(
+        report["latest_cross_verified"] = get_latest_authoritative_sec_period(
             database_url, archive_backend
         )
     except RuntimeError:
         pass
+    report["latest_authoritative"] = report["latest_cross_verified"]
+
+    try:
+        report["latest_available_sec"] = get_latest_available_sec_period()
+    except (RuntimeError, ValueError):
+        pass
+    report["sec_coverage_reference"] = report["latest_available_sec"]
 
     return report
+
+
+def get_latest_cross_verified_sec_period(
+    database_url: Optional[str] = None,
+    archive_backend: Any = None,
+) -> str:
+    """Return the latest period cross-verified between completed ingestion state and the archive.
+
+    This is LOCAL evidence only. It proves that a period is both marked COMPLETED in
+    Neon and independently verified in the archive. It is NOT proof that the period
+    is the latest available SEC dataset period, which must come from an independent
+    SEC coverage reference.
+    """
+    return get_latest_authoritative_sec_period(database_url, archive_backend)
+
+
+# Backwards-compatible aliases for the cross-verified local period.
+get_latest_cross_verified_period = get_latest_cross_verified_sec_period
+
+
+def _normalize_sec_coverage_reference(reference: Any) -> Optional[str]:
+    """Normalize and validate an independently provided SEC coverage reference."""
+    if reference is None:
+        return None
+    cleaned = str(reference).strip()
+    if not cleaned:
+        return None
+    norm = AcquisitionStateManager.normalize_period(cleaned)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        raise ValueError(
+            f"Invalid SEC coverage reference '{reference}'. "
+            "Expected format YYYY-Q1, YYYY-Q2, YYYY-Q3, or YYYY-Q4."
+        )
+    return norm
+
+
+def get_latest_available_sec_period(
+    database_url: Optional[str] = None,
+    archive_backend: Any = None,
+    sec_coverage_reference: Any = None,
+    **kwargs: Any,
+) -> str:
+    """
+    Return the latest available SEC dataset period from an INDEPENDENTLY VERIFIABLE
+    SEC coverage reference.
+
+    This is GLOBAL SEC authority. It must never be derived from Neon ingestion state
+    or R2 archive agreement alone. The reference may be supplied explicitly or via
+    the SEC_LATEST_AVAILABLE_PERIOD / SEC_COVERAGE_REFERENCE_PERIOD environment
+    variables. When no independent reference can be established, this fails closed
+    with RuntimeError.
+    """
+    reference = sec_coverage_reference
+    if reference is None:
+        for key in (
+            "sec_coverage_reference",
+            "sec_coverage_reference_period",
+            "latest_available_sec_period",
+            "latest_available_sec_dataset_period",
+        ):
+            if kwargs.get(key) is not None:
+                reference = kwargs[key]
+                break
+
+    if reference is None:
+        for env_key in (
+            "SEC_LATEST_AVAILABLE_PERIOD",
+            "SEC_COVERAGE_REFERENCE_PERIOD",
+            "SEC_COVERAGE_REFERENCE",
+            "SEC_LATEST_SEC_PERIOD",
+        ):
+            value = os.environ.get(env_key)
+            if value:
+                reference = value
+                break
+
+    norm = _normalize_sec_coverage_reference(reference)
+    if norm is None:
+        raise RuntimeError(
+            "No independently verifiable SEC coverage reference is available: the "
+            "latest available SEC dataset period must be established from an "
+            "independent SEC coverage reference, not from Neon or R2 agreement."
+        )
+    return norm
+
+
+# Aliases for the independently verifiable SEC coverage reference.
+get_latest_available_sec_dataset_period = get_latest_available_sec_period
+get_sec_coverage_reference = get_latest_available_sec_period
+get_sec_coverage_reference_period = get_latest_available_sec_period
+resolve_sec_coverage_reference = get_latest_available_sec_period
+get_latest_sec_dataset_period = get_latest_available_sec_period
 
 
 def period_index(period: str) -> int:
@@ -175,6 +278,9 @@ def resolve_retention_reference_period(
     end_period: Optional[str] = None,
     database_url: Optional[str] = None,
     archive_backend: Any = None,
+    sec_coverage_reference: Any = None,
+    latest_available_sec_period: Any = None,
+    **kwargs: Any,
 ) -> str:
     """
     Resolve and validate the operational retention reference period.
@@ -199,7 +305,25 @@ def resolve_retention_reference_period(
     """
     requested = validate_retention_reference_input(reference_period)
 
+    if sec_coverage_reference is None:
+        sec_coverage_reference = latest_available_sec_period
+    for key in ("sec_coverage_reference_period", "latest_available_sec_dataset_period"):
+        if sec_coverage_reference is None and kwargs.get(key) is not None:
+            sec_coverage_reference = kwargs[key]
+
     if requested == "auto":
+        # Prefer an independently verifiable SEC coverage reference when it is
+        # available; otherwise fall back to the cross-verified local period.
+        independent = None
+        try:
+            independent = get_latest_available_sec_period(
+                sec_coverage_reference=sec_coverage_reference
+            )
+        except (RuntimeError, ValueError):
+            independent = None
+        if independent is not None:
+            return AcquisitionStateManager.normalize_period(independent)
+
         try:
             latest_authoritative = AcquisitionStateManager.normalize_period(
                 get_latest_authoritative_sec_period(database_url, archive_backend)
@@ -208,8 +332,9 @@ def resolve_retention_reference_period(
             raise ValueError(
                 "reference_period 'auto' cannot be resolved: no period is both "
                 "COMPLETED in ingestion state and independently verified in the "
-                "archive. Pass the latest authoritative period explicitly only "
-                "after independent verification."
+                "archive, and no independent SEC coverage reference is available. "
+                "Pass the latest authoritative period explicitly only after "
+                "independent verification."
             ) from exc
         return latest_authoritative
 
@@ -235,6 +360,23 @@ def resolve_retention_reference_period(
                 f"dataset period verified for this deployment is '{authoritative}'. A "
                 "stale explicit reference must not redefine the operational "
                 "retention window."
+            )
+
+    # Independent SEC coverage reference staleness check (when available).
+    independent_ref = None
+    try:
+        independent_ref = get_latest_available_sec_period(
+            sec_coverage_reference=sec_coverage_reference
+        )
+    except (RuntimeError, ValueError):
+        independent_ref = None
+    if independent_ref is not None:
+        norm_ref = AcquisitionStateManager.normalize_period(independent_ref)
+        if period_index(requested) < period_index(norm_ref):
+            raise ValueError(
+                f"Stale reference_period '{requested}': the latest available SEC "
+                f"dataset period is '{norm_ref}'. A stale explicit reference must "
+                "not redefine the operational retention window."
             )
 
     return requested

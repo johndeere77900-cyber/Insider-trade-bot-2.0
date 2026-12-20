@@ -248,8 +248,10 @@ def run_historical_acquisition(
         f"{authority['latest_completed_ingestion'] or 'none'}; "
         "latest archived = "
         f"{authority['latest_archived'] or 'none'}; "
-        "latest cross-verified authoritative = "
-        f"{authority['latest_authoritative'] or 'none'}."
+        "latest cross-verified local = "
+        f"{authority['latest_cross_verified'] or 'none'}; "
+        "latest available SEC dataset period = "
+        f"{authority['latest_available_sec'] or 'none (independent reference not established)'}."
     )
     print(
         f"Operational retention reference period: {retention_ref} "

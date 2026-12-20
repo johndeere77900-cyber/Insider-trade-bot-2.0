@@ -80,25 +80,91 @@ def validate_isolated_environment(env: Mapping[str, str]) -> Dict[str, str]:
     return {"database_url": test_database_url, "bucket": test_bucket}
 
 
+def _row_count(row: Any) -> int:
+    """Extract a scalar count from a database row."""
+    if row is None:
+        return 0
+    if isinstance(row, dict):
+        values = list(row.values())
+        return int(values[0] if values else 0)
+    try:
+        return int(row[0])
+    except (IndexError, TypeError, ValueError):
+        try:
+            return int(row)
+        except (TypeError, ValueError):
+            return 0
+
+
+_APPLICATION_TABLES = (
+    "insider_transactions",
+    "ingestion_state",
+    "provenance",
+    "market_prices",
+    "corporate_actions",
+    "research_events",
+    "signals",
+    "trade_runs",
+)
+
+
+def _application_tables(conn: Any, database_url: str) -> list:
+    """Discover application tables in the database (best effort)."""
+    tables: list = []
+    try:
+        if is_postgresql_url(database_url):
+            rows = conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+            ).fetchall()
+            tables = [r[0] if not isinstance(r, dict) else list(r.values())[0] for r in rows]
+        else:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchall()
+            tables = [r[0] if not isinstance(r, dict) else list(r.values())[0] for r in rows]
+    except Exception:
+        tables = []
+    if not tables:
+        tables = list(_APPLICATION_TABLES)
+    # Always include known application tables even if discovery missed them.
+    for table in _APPLICATION_TABLES:
+        if table not in tables:
+            tables.append(table)
+    return tables
+
+
 def check_database_is_empty(database_url: str) -> None:
-    """Fail closed when the dedicated test database already holds ingested rows."""
+    """Fail closed when the dedicated test database already holds rows in any relevant application table."""
+    from database.connection import is_postgresql_url
+
     try:
         with connect(database_url) as conn:
-            row = conn.execute("SELECT COUNT(*) FROM insider_transactions").fetchone()
+            for table in _application_tables(conn, database_url):
+                try:
+                    row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                except Exception as exc:
+                    message = str(exc).lower()
+                    if (
+                        "does not exist" in message
+                        or "no such table" in message
+                        or "undefined table" in message
+                        or ("relation" in message and "does not exist" in message)
+                    ):
+                        continue
+                    raise
+                count = _row_count(row)
+                if count != 0:
+                    raise IsolationError(
+                        f"The dedicated test database is not clean: {table} already "
+                        f"contains {count} row(s). Use a fresh isolated test database."
+                    )
+    except IsolationError:
+        raise
     except Exception as exc:
         message = str(exc).lower()
         if "does not exist" in message or "no such table" in message:
             return
         raise
-
-    if row is None:
-        return
-    count = row[0] if isinstance(row, (tuple, list)) else row
-    if int(count or 0) != 0:
-        raise IsolationError(
-            "The dedicated test database is not clean: insider_transactions already "
-            f"contains {int(count)} row(s). Use a fresh isolated test database."
-        )
 
 
 def get_db_url() -> str:

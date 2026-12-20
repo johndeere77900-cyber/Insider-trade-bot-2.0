@@ -928,6 +928,11 @@ def verify_range(start_period: str, end_period: str, verify_archive: bool = Fals
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify SEC historical ingestion.")
+    parser.add_argument(
+        "--check-isolation",
+        action="store_true",
+        help="Check that dedicated isolated test resources are configured and empty.",
+    )
     parser.add_argument("--run", type=int, choices=[1, 2], help="Run number to verify (1 or 2)")
     parser.add_argument("--period", default="2006-Q1", help="Target SEC dataset period")
     parser.add_argument("--state-file", default="/tmp/sec_run1_stats.json", help="Path to JSON state file between runs")
@@ -944,6 +949,25 @@ def main() -> int:
     parser.add_argument("--end", default="2010-Q4", help="End period for range verification")
 
     args = parser.parse_args()
+
+    if args.check_isolation:
+        try:
+            from scripts.verify_lean_storage import (
+                IsolationError,
+                check_database_is_empty,
+                validate_isolated_environment,
+            )
+
+            config = validate_isolated_environment(os.environ)
+            check_database_is_empty(config["database_url"])
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(
+            "Isolated validation environment verified: dedicated test database "
+            f"and isolated archive bucket '{config['bucket']}'."
+        )
+        return 0
 
     if args.verify_range:
         return verify_range(args.start, args.end, verify_archive=args.verify_archive)
