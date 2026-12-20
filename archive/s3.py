@@ -16,6 +16,9 @@ from archive.interface import (
     ArchiveMetadata,
     ArchiveNotFoundError,
     SECArchiveInterface,
+    manifest_from_bytes,
+    validate_manifest_for_recovery,
+    validate_zip_bytes_for_recovery,
 )
 
 
@@ -219,6 +222,7 @@ class S3SECArchive(SECArchiveInterface):
         manifest_exists = self._object_exists(manifest_key)
 
         calc_sha256, calc_size = self._compute_sha256(content)
+        recovered_meta: Optional[ArchiveMetadata] = None
 
         if zip_exists and manifest_exists:
             existing_meta = self.metadata(norm_period)
@@ -241,6 +245,12 @@ class S3SECArchive(SECArchiveInterface):
                 else:
                     raise ArchiveError(f"Failed to inspect incomplete ZIP object '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
 
+            if existing_sha is not None:
+                # A matching SHA-256 alone does not prove the orphan ZIP is
+                # usable. Validate its structure and every entry CRC before a
+                # manifest can be created. Fail closed and preserve the object.
+                validate_zip_bytes_for_recovery(existing_bytes, norm_period)
+
             if existing_sha == calc_sha256:
                 pass
             else:
@@ -250,25 +260,31 @@ class S3SECArchive(SECArchiveInterface):
                 )
         elif manifest_exists and not zip_exists:
             client = self._get_client()
+            manifest_bytes: Optional[bytes] = None
             try:
                 m_obj = client.get_object(Bucket=self.bucket, Key=manifest_key)
-                m_data = json.loads(m_obj["Body"].read().decode("utf-8"))
-                existing_sha = str(m_data.get("sha256", ""))
+                manifest_bytes = m_obj["Body"].read()
             except Exception as exc:
                 if _is_not_found_exception(exc):
-                    existing_sha = None
+                    # The manifest disappeared between the existence check and the
+                    # read. Fall through to the normal create path.
+                    manifest_exists = False
                 else:
                     raise ArchiveError(f"Failed to inspect incomplete manifest object '{manifest_key}' in bucket '{self.bucket}': {exc}") from exc
 
-            if existing_sha == calc_sha256:
-                pass
-            else:
-                raise ArchiveExistsError(
-                    f"Incomplete S3 archive manifest for period '{norm_period}' exists with different SHA-256 "
-                    f"({existing_sha} vs incoming {calc_sha256}). Conflicting manifest cannot be overwritten."
+            if manifest_exists:
+                # The existing manifest must pass the full integrity contract
+                # before any missing ZIP object is uploaded. Fail closed and
+                # preserve the manifest on any mismatch.
+                recovered_meta = manifest_from_bytes(manifest_bytes, norm_period)
+                validate_manifest_for_recovery(
+                    recovered_meta,
+                    norm_period,
+                    calc_sha256,
+                    calc_size,
                 )
 
-        # Upload ZIP bytes
+        # Upload ZIP bytes with conditional write protection against concurrent worker races
         if isinstance(content, str):
             with open(content, "rb") as f:
                 zip_bytes = f.read()
@@ -276,10 +292,65 @@ class S3SECArchive(SECArchiveInterface):
             zip_bytes = bytes(content)
 
         client = self._get_client()
-        try:
-            client.put_object(Bucket=self.bucket, Key=zip_key, Body=zip_bytes)
-        except Exception as exc:
-            raise ArchiveError(f"Failed to upload ZIP archive key '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
+        if not zip_exists:
+            try:
+                # Try conditional write if supported by client/mock
+                client.put_object(Bucket=self.bucket, Key=zip_key, Body=zip_bytes, IfNoneMatch="*")
+            except Exception as exc:
+                # Handle PreconditionFailed / 412 race condition where another worker created the object concurrently
+                exc_str = str(exc).lower()
+                if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
+                    # Always inspect the competing ZIP first. A manifest may
+                    # already exist and its SHA-256 may match the incoming
+                    # content, but that does not prove the ZIP is readable or
+                    # has valid entry CRCs.
+                    try:
+                        existing_obj = client.get_object(Bucket=self.bucket, Key=zip_key)
+                        existing_bytes = existing_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}") from inner_exc
+
+                    # Validate the competing ZIP's structure and every entry
+                    # CRC before accepting it or consulting its manifest.
+                    # Preserve the object on any failure.
+                    validate_zip_bytes_for_recovery(existing_bytes, norm_period)
+
+                    existing_sha, existing_size = self._compute_sha256(existing_bytes)
+                    if existing_sha != calc_sha256:
+                        raise ArchiveExistsError(
+                            f"Concurrent upload conflict for period '{norm_period}': ZIP exists with different SHA-256."
+                        ) from exc
+
+                    # If the competing worker also created a manifest, validate
+                    # its full metadata against the verified ZIP and period
+                    # before returning it. Never rewrite the manifest.
+                    competing_manifest_bytes: Optional[bytes] = None
+                    try:
+                        manifest_obj = client.get_object(Bucket=self.bucket, Key=manifest_key)
+                        competing_manifest_bytes = manifest_obj["Body"].read()
+                    except Exception as inner_exc:
+                        if not _is_not_found_exception(inner_exc):
+                            raise ArchiveError(
+                                f"Failed to inspect concurrent manifest object '{manifest_key}': {inner_exc}"
+                            ) from inner_exc
+
+                    if competing_manifest_bytes is not None:
+                        existing_meta = manifest_from_bytes(competing_manifest_bytes, norm_period)
+                        validate_manifest_for_recovery(
+                            existing_meta,
+                            norm_period,
+                            existing_sha,
+                            existing_size,
+                        )
+                        return existing_meta
+
+                else:
+                    raise ArchiveError(f"Failed to upload ZIP archive key '{zip_key}' in bucket '{self.bucket}': {exc}") from exc
+
+        if recovered_meta is not None:
+            # Manifest-only recovery: the validated manifest is immutable and is
+            # never rewritten. Return it as the authoritative metadata.
+            return recovered_meta
 
         retrieved_at = datetime.now(timezone.utc).isoformat()
 
@@ -307,10 +378,63 @@ class S3SECArchive(SECArchiveInterface):
             )
 
         manifest_bytes = json.dumps(final_meta.to_dict(), indent=2).encode("utf-8")
-        try:
-            client.put_object(Bucket=self.bucket, Key=manifest_key, Body=manifest_bytes)
-        except Exception as exc:
-            raise ArchiveError(f"Failed to upload manifest key '{manifest_key}' in bucket '{self.bucket}': {exc}") from exc
+        if not manifest_exists:
+            try:
+                client.put_object(Bucket=self.bucket, Key=manifest_key, Body=manifest_bytes, IfNoneMatch="*")
+            except Exception as exc:
+                exc_str = str(exc).lower()
+                if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
+                    # A competing manifest won the conditional write. Never
+                    # trust self.metadata() as the integrity check: fetch the
+                    # manifest bytes and validate the complete recovery
+                    # contract against the ZIP that is actually stored.
+                    try:
+                        competing_manifest_obj = client.get_object(
+                            Bucket=self.bucket, Key=manifest_key
+                        )
+                        competing_manifest_bytes = competing_manifest_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(
+                            f"Failed to inspect concurrent manifest object '{manifest_key}': {inner_exc}"
+                        ) from inner_exc
+
+                    try:
+                        competing_zip_obj = client.get_object(
+                            Bucket=self.bucket, Key=zip_key
+                        )
+                        competing_zip_bytes = competing_zip_obj["Body"].read()
+                    except Exception as inner_exc:
+                        raise ArchiveError(
+                            f"Failed to inspect concurrent ZIP object '{zip_key}': {inner_exc}"
+                        ) from inner_exc
+
+                    # Validate the stored ZIP's structure and every entry CRC,
+                    # then bind the manifest to the verified ZIP checksum and
+                    # size. Preserve both objects on any failure.
+                    validate_zip_bytes_for_recovery(competing_zip_bytes, norm_period)
+                    competing_zip_sha, competing_zip_size = self._compute_sha256(
+                        competing_zip_bytes
+                    )
+
+                    if competing_zip_sha != calc_sha256:
+                        raise ArchiveExistsError(
+                            f"Concurrent manifest upload conflict for period '{norm_period}': "
+                            f"Manifest is bound to a ZIP with different SHA-256 "
+                            f"({competing_zip_sha} vs incoming {calc_sha256})."
+                        ) from exc
+
+                    existing_meta = manifest_from_bytes(
+                        competing_manifest_bytes, norm_period
+                    )
+                    validate_manifest_for_recovery(
+                        existing_meta,
+                        norm_period,
+                        competing_zip_sha,
+                        competing_zip_size,
+                    )
+                    return existing_meta
+
+                raise ArchiveError(f"Failed to upload manifest key '{manifest_key}' in bucket '{self.bucket}': {exc}") from exc
 
         return final_meta
 

@@ -15,6 +15,147 @@ from config.environment_validator import (
 from core.logging_config import configure_logging
 
 
+def _verify_archive_integrity(archive_backend, period: str):
+    """
+    Verify that an immutable archive is present and internally consistent.
+
+    Returns archive metadata only when the ZIP and manifest both exist, the
+    manifest identity and required metadata are valid for the requested period,
+    the manifest SHA-256 and size match the actual ZIP bytes, and the ZIP is
+    structurally valid. Returns None when the archive (or either of its two
+    components) is missing. Raises ArchiveError when the archive exists but is
+    malformed or inconsistent, because an immutable archive must never be
+    silently overwritten or trusted.
+    """
+    import hashlib
+    import io
+    import re
+    import zipfile
+    import zlib
+
+    from archive import ArchiveError, ArchiveNotFoundError
+
+    norm_period = str(period).strip().upper()
+
+    if not archive_backend.exists(norm_period):
+        return None
+
+    try:
+        meta = archive_backend.metadata(norm_period)
+        zip_bytes = archive_backend.get(norm_period)
+    except ArchiveNotFoundError:
+        # One component disappeared between the existence check and the read.
+        # Treat the archive as incomplete so the caller can reacquire it.
+        return None
+    except ArchiveError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise ArchiveError(
+            f"Malformed archive manifest for period '{norm_period}': {exc}"
+        ) from exc
+
+    manifest_period = str(getattr(meta, "period", "") or "").strip().upper()
+    if manifest_period != norm_period:
+        raise ArchiveError(
+            f"Archive manifest period mismatch for period '{norm_period}': "
+            f"manifest records '{getattr(meta, 'period', '')}'. "
+            "The immutable archive needs operator repair."
+        )
+
+    manifest_sha256 = str(getattr(meta, "sha256", "") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", manifest_sha256):
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or malformed "
+            f"sha256 field ({getattr(meta, 'sha256', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    source = str(getattr(meta, "source", "") or "").strip()
+    if source.upper() != "SEC":
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or invalid "
+            f"source field ({getattr(meta, 'source', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    validation_status = str(getattr(meta, "validation_status", "") or "").strip().lower()
+    if validation_status != "validated":
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' has a missing or invalid "
+            f"validation_status field ({getattr(meta, 'validation_status', '')!r}). "
+            "The immutable archive needs operator repair."
+        )
+
+    retrieved_at = str(getattr(meta, "retrieved_at", "") or "").strip()
+    if not retrieved_at:
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' is missing the required "
+            "retrieved_at field. The immutable archive needs operator repair."
+        )
+
+    archive_path = str(getattr(meta, "archive_path", "") or "").strip()
+    if not archive_path:
+        raise ArchiveError(
+            f"Archive manifest for period '{norm_period}' is missing the required "
+            "archive_path field. The immutable archive needs operator repair."
+        )
+
+    file_size = getattr(meta, "file_size_bytes", None)
+    if (
+        not isinstance(file_size, int)
+        or isinstance(file_size, bool)
+        or file_size <= 0
+        or file_size != len(zip_bytes)
+    ):
+        raise ArchiveError(
+            f"Archive manifest size mismatch for period '{norm_period}': manifest records "
+            f"{file_size!r} bytes but archive is {len(zip_bytes)} bytes. "
+            "The immutable archive needs operator repair."
+        )
+
+    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+    if actual_sha256 != manifest_sha256:
+        raise ArchiveError(
+            f"Archive checksum mismatch for period '{norm_period}': manifest records "
+            f"{manifest_sha256} but archive bytes hash to {actual_sha256}. "
+            "The immutable archive needs operator repair."
+        )
+
+    # The checksum can be valid for bytes that are not a usable ZIP. Validate the
+    # ZIP structure and every entry checksum so malformed archives fail closed.
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            if not zf.namelist():
+                raise ArchiveError(
+                    f"Archive ZIP for period '{norm_period}' is empty. "
+                    "The immutable archive needs operator repair."
+                )
+            bad_entry = zf.testzip()
+            if bad_entry is not None:
+                raise ArchiveError(
+                    f"Archive ZIP for period '{norm_period}' is corrupt at entry "
+                    f"'{bad_entry}'. The immutable archive needs operator repair."
+                )
+    except ArchiveError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
+        raise ArchiveError(
+            f"Archive ZIP for period '{norm_period}' is not a structurally valid ZIP: "
+            f"{exc}. The immutable archive needs operator repair."
+        ) from exc
+
+    return meta
+
+
 def run_historical_acquisition(
     start_period: str,
     end_period: str,
@@ -47,7 +188,13 @@ def run_historical_acquisition(
     import os
     import tempfile
     import zipfile
-    from archive import ArchiveError, ArchiveMetadata, get_archive_backend
+    from archive import (
+        ArchiveError,
+        ArchiveMetadata,
+        ArchiveNotFoundError,
+        get_archive_backend,
+        validate_zip_bytes_for_recovery,
+    )
     from config.environment import load_environment
     from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period
     from data.sec_dataset_pipeline import (
@@ -97,16 +244,32 @@ def run_historical_acquisition(
     total_duplicates = 0
     total_invalid = 0
     total_failures = 0
+    total_archives_reacquired = 0
 
     print(f"Starting historical acquisition from {start_period} to {end_period} (batch_size={batch_size})...")
 
     for year, qtr, period_str in period_range:
         periods_processed += 1
 
-        # Check resume state: skip completed periods unless force=True; retry failed/partial/unknown
+        # Neon ingestion state is NOT proof that the immutable archive exists.
+        # Keep the two states distinct: a period is skipped only when its R2
+        # archive is verified (ZIP + manifest + matching checksum) as well.
+        archive_reacquire_only = False
         if not force and state_mgr.should_skip_period(period_str):
-            print(f"Period {period_str}: Already completed. Skipping.")
-            continue
+            verified_meta = _verify_archive_integrity(archive_backend, period_str)
+            if verified_meta is not None:
+                print(
+                    f"Period {period_str}: Neon ingestion COMPLETED and R2 archive verified. "
+                    "Skipping."
+                )
+                continue
+
+            print(
+                f"Period {period_str}: Neon ingestion COMPLETED but the R2 archive is missing "
+                "or incomplete. Reacquiring the SEC source archive only; existing Neon "
+                "transactions will not be reinserted."
+            )
+            archive_reacquire_only = True
 
         print(f"Processing period {period_str}...")
 
@@ -142,10 +305,11 @@ def run_historical_acquisition(
                         with open(temp_zip_path, "wb") as f:
                             f.write(zip_bytes)
 
-                        if not zipfile.is_zipfile(temp_zip_path):
-                            raise ValueError(
-                                f"Incomplete archive ZIP for period {period_str} is invalid."
-                            )
+                        # A matching SHA-256 alone does not prove that the orphan
+                        # ZIP is usable. Validate the structure and every entry CRC
+                        # before a manifest can be created. Never delete the object
+                        # and never start a replacement SEC download on failure.
+                        validate_zip_bytes_for_recovery(zip_bytes, period_str)
 
                         hasher = hashlib.sha256()
                         file_size = os.path.getsize(temp_zip_path)
@@ -171,14 +335,27 @@ def run_historical_acquisition(
                             metadata=archive_meta,
                         )
 
+                    except ArchiveNotFoundError:
+                        # A manifest exists but its ZIP is missing. Reacquire the
+                        # official SEC source; put() enforces immutability against
+                        # the existing manifest (a differing SHA is rejected).
+                        pass
+
                     except ArchiveError:
                         # Storage/auth/network failures are fatal.
                         # Never delete the orphan archive and never fall back to SEC.
                         raise
 
-                    except (zipfile.BadZipFile, ValueError):
-                        # Only an actually invalid ZIP may be treated as unrecoverable.
-                        archive_backend.delete_incomplete_archive(period_str)
+                    except (zipfile.BadZipFile, ValueError) as exc:
+                        # An orphan ZIP that is not a usable archive is preserved for
+                        # operator investigation. Never delete it automatically and
+                        # never fall back to a SEC re-download that could hide it.
+                        raise ArchiveError(
+                            f"Incomplete archive for period {period_str} has an invalid "
+                            f"or unreadable ZIP: {exc}. The orphan ZIP object is left "
+                            "unchanged. Operator action is required before this period "
+                            "can be recovered."
+                        ) from exc
 
                 # Download from SEC if temp ZIP is not available or not valid
                 if not os.path.exists(temp_zip_path) or os.path.getsize(temp_zip_path) == 0 or not zipfile.is_zipfile(temp_zip_path):
@@ -212,6 +389,16 @@ def run_historical_acquisition(
                     metadata=archive_meta,
                 )
 
+            # Durability gate: never treat a period as archived until the persisted
+            # ZIP and manifest are verified together against the manifest checksum.
+            verified_meta = _verify_archive_integrity(archive_backend, period_str)
+            if verified_meta is None:
+                raise ArchiveError(
+                    f"Archive persistence verification failed for period {period_str}: "
+                    "the archive ZIP or manifest is missing after upload."
+                )
+            saved_meta = verified_meta
+
             # Dataset Provenance tracking
             store_provenance(
                 db_url,
@@ -222,6 +409,16 @@ def run_historical_acquisition(
                 checksum=saved_meta.sha256,
                 validation_status="validated",
             )
+
+            if archive_reacquire_only:
+                # Neon ingestion already completed for this period. The archive was
+                # the only missing artifact, so leave ingestion state untouched.
+                total_archives_reacquired += 1
+                print(
+                    f"Period {period_str}: R2 archive reacquired and verified. "
+                    "Neon ingestion state left unchanged and no transactions reinserted."
+                )
+                continue
 
             within_retention = AcquisitionStateManager.is_within_operational_retention(
                 period_str,
@@ -293,17 +490,26 @@ def run_historical_acquisition(
             )
 
         except (SECDatasetDownloadError, SECDatasetError, zipfile.BadZipFile, ValueError) as exc:
-            print(f"Period {period_str}: Recoverable dataset ingestion error ({exc}). Marking FAILED.")
             total_failures += 1
-            state_mgr.record_period_completion(
-                period=period_str,
-                records_parsed=0,
-                records_inserted=0,
-                duplicates_count=0,
-                invalid_count=0,
-                failures_count=1,
-                status="FAILED",
-            )
+            if archive_reacquire_only:
+                # Never downgrade a completed Neon ingestion state because archive
+                # reacquisition failed. The archive stays incomplete and retryable.
+                print(
+                    f"Period {period_str}: Archive reacquisition error ({exc}). "
+                    "Neon ingestion state kept as COMPLETED; archive remains incomplete "
+                    "and will be retried on the next run."
+                )
+            else:
+                print(f"Period {period_str}: Recoverable dataset ingestion error ({exc}). Marking FAILED.")
+                state_mgr.record_period_completion(
+                    period=period_str,
+                    records_parsed=0,
+                    records_inserted=0,
+                    duplicates_count=0,
+                    invalid_count=0,
+                    failures_count=1,
+                    status="FAILED",
+                )
 
         finally:
             # Always clean up temporary ZIP file from disk
@@ -333,6 +539,7 @@ def run_historical_acquisition(
     print("\n================ HISTORICAL ACQUISITION SUMMARY ================")
     print(f"Periods processed: {periods_processed}")
     print(f"Periods downloaded: {periods_downloaded}")
+    print(f"Missing archives reacquired: {total_archives_reacquired}")
     print(f"Records parsed: {total_parsed}")
     print(f"Records inserted: {total_inserted}")
     print(f"Duplicates: {total_duplicates}")
