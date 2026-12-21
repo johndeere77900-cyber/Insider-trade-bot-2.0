@@ -28,7 +28,7 @@ from data.acquisition_state import (
     get_latest_completed_ingestion_period,
 )
 from main import _verify_archive_integrity, run_historical_acquisition
-from storage.repository import count_records, store_bulk_insider_transactions
+from storage.repository import count_records, store_bulk_insider_transactions, store_provenance, get_dataset_period_provenance_checksum
 from data.sec_dataset_pipeline import NormalizedBulkTransaction
 
 
@@ -777,6 +777,20 @@ def test_completed_neon_period_with_missing_r2_archive_reacquires_without_reinse
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
 
+    expected_zip = tmp_path / "missing_r2_expected.zip"
+    with zipfile.ZipFile(expected_zip, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=expected_hash,
+        validation_status="validated",
+    )
+
     downloads = []
     _install_download(monkeypatch, downloads)
 
@@ -838,6 +852,18 @@ def test_completed_neon_period_with_zip_but_missing_manifest_recovers(tmp_path, 
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
 
+    with open(archive._zip_path(period), "rb") as f:
+        original_hash = hashlib.sha256(f.read()).hexdigest()
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=original_hash,
+        validation_status="validated",
+    )
+
     downloads = []
     _install_download(monkeypatch, downloads)
     monkeypatch.setattr(
@@ -877,6 +903,20 @@ def test_completed_neon_period_with_manifest_but_missing_zip_not_marked_archived
 
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    expected_zip = tmp_path / "manifest_only_expected.zip"
+    with zipfile.ZipFile(expected_zip, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=expected_hash,
+        validation_status="validated",
+    )
 
     downloads = []
     _install_download(monkeypatch, downloads)
@@ -1572,3 +1612,132 @@ def _mock_sec_discovery(monkeypatch):
 
     monkeypatch.setattr(acq, "discover_latest_available_sec_period", fake_discover)
     monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
+
+
+def test_sec_provenance_checksum_mismatch_stops_before_r2_upload(tmp_path, monkeypatch):
+    """A completed period's recovered SEC ZIP must match the original Neon provenance checksum."""
+    db_url, archive = _env(tmp_path, monkeypatch, "prov_mismatch")
+    period = "2024-Q1"
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+    original_checksum = "0" * 64
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=original_checksum,
+        validation_status="validated",
+    )
+
+    # An existing transaction proves the recovery path does not insert or
+    # modify rows when the recovered SEC ZIP fails the checksum guard.
+    store_bulk_insider_transactions(
+        db_url,
+        [_dummy_transaction("prov_mismatch_existing")],
+        store_raw_payload=False,
+    )
+    from database.connection import connect
+
+    with connect(db_url) as conn:
+        rows_before = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert len(rows_before) == 1
+
+    # Spy on the archive backend write so the test proves no R2 upload happens.
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append((period, content, metadata))
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run")),
+    )
+
+    from main import ProvenanceChecksumMismatchError
+
+    with pytest.raises(ProvenanceChecksumMismatchError, match="checksum mismatch"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 1
+    assert put_calls == []
+    assert archive.exists(period) is False
+    assert os.path.exists(archive._manifest_path(period)) is False
+    assert get_dataset_period_provenance_checksum(db_url, period) == original_checksum
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 1
+    with connect(db_url) as conn:
+        rows_after = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert rows_after == rows_before
+
+
+def test_sec_provenance_missing_checksum_fails_closed(tmp_path, monkeypatch):
+    """A completed period without a usable original provenance checksum cannot be recovered."""
+    db_url, archive = _env(tmp_path, monkeypatch, "prov_missing")
+    period = "2024-Q1"
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    downloads = []
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file",
+        lambda *a, **k: downloads.append(1) or (_ for _ in ()).throw(AssertionError("download must not run")),
+    )
+
+    from main import ProvenanceChecksumMissingError
+
+    with pytest.raises(ProvenanceChecksumMissingError, match="manual reconciliation"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert archive.exists(period) is False
+    assert count_records(db_url, "insider_transactions") == 0
+
+
+def test_sec_provenance_matching_checksum_preserves_original_provenance(tmp_path, monkeypatch):
+    """When checksums match, recovery proceeds and the original provenance row is not overwritten."""
+    db_url, archive = _env(tmp_path, monkeypatch, "prov_match")
+    period = "2024-Q1"
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    expected_zip = tmp_path / "prov_match_expected.zip"
+    with zipfile.ZipFile(expected_zip, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=expected_hash,
+        validation_status="validated",
+    )
+
+    downloads = []
+    _install_download(monkeypatch, downloads)
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run")),
+    )
+
+    assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
+    assert len(downloads) == 1
+    assert archive.exists(period) is True
+    assert get_dataset_period_provenance_checksum(db_url, period) == expected_hash
+    assert count_records(db_url, "insider_transactions") == 0

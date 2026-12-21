@@ -13,6 +13,11 @@ from config.environment_validator import (
     EnvironmentValidator,
 )
 from core.logging_config import configure_logging
+from storage.repository import (
+    ProvenanceChecksumMismatchError,
+    ProvenanceChecksumMissingError,
+    get_dataset_period_provenance_checksum,
+)
 
 
 def _verify_archive_integrity(archive_backend, period: str):
@@ -223,6 +228,9 @@ def run_historical_acquisition(
         is_postgresql_url,
         store_bulk_insider_transactions,
         store_provenance,
+        get_dataset_period_provenance_checksum,
+        ProvenanceChecksumMismatchError,
+        ProvenanceChecksumMissingError,
     )
 
     settings = load_environment()
@@ -327,6 +335,22 @@ def run_historical_acquisition(
         temp_fd, temp_zip_path = tempfile.mkstemp(suffix=".zip", prefix=f"sec_{period_str}_")
         os.close(temp_fd)
 
+        # For a completed period whose archive must be recovered, protect the
+        # original Neon provenance checksum before any replacement archive is
+        # processed. A missing checksum fails closed and requires manual
+        # reconciliation; a checksum is compared with the newly downloaded SEC
+        # ZIP before any R2 upload or provenance mutation.
+        original_provenance_checksum = None
+        if archive_reacquire_only:
+            original_provenance_checksum = (
+                get_dataset_period_provenance_checksum(db_url, period_str)
+            )
+            if not original_provenance_checksum:
+                raise ProvenanceChecksumMissingError(
+                    f"Period {period_str}: no usable original provenance "
+                    "checksum found in Neon; manual reconciliation is required."
+                )
+
         try:
             dataset_url = build_dataset_url(year, qtr)
 
@@ -369,6 +393,19 @@ def run_historical_acquisition(
                                 hasher.update(chunk)
 
                         zip_checksum = hasher.hexdigest()
+
+                        if (
+                            archive_reacquire_only
+                            and original_provenance_checksum is not None
+                            and zip_checksum != original_provenance_checksum
+                        ):
+                            raise ProvenanceChecksumMismatchError(
+                                f"Period {period_str}: provenance checksum mismatch: "
+                                f"original Neon checksum {original_provenance_checksum!r} "
+                                f"does not match recovered SEC ZIP checksum "
+                                f"{zip_checksum!r}. Recovery stopped before R2 "
+                                "upload."
+                            )
 
                         archive_meta = ArchiveMetadata(
                             period=period_str,
@@ -424,6 +461,18 @@ def run_historical_acquisition(
                         hasher.update(chunk)
                 zip_checksum = hasher.hexdigest()
 
+                if (
+                    archive_reacquire_only
+                    and original_provenance_checksum is not None
+                    and zip_checksum != original_provenance_checksum
+                ):
+                    raise ProvenanceChecksumMismatchError(
+                        f"Period {period_str}: provenance checksum mismatch: "
+                        f"original Neon checksum {original_provenance_checksum!r} "
+                        f"does not match newly downloaded SEC ZIP checksum "
+                        f"{zip_checksum!r}. Recovery stopped before R2 upload."
+                    )
+
                 # Immutable Archive persistence
                 archive_meta = ArchiveMetadata(
                     period=period_str,
@@ -450,15 +499,19 @@ def run_historical_acquisition(
             saved_meta = verified_meta
 
             # Dataset Provenance tracking
-            store_provenance(
-                db_url,
-                record_type="dataset_period",
-                record_id=period_str,
-                source="SEC",
-                source_reference=dataset_url,
-                checksum=saved_meta.sha256,
-                validation_status="validated",
-            )
+            # Preserve the original provenance checksum for completed periods that
+            # are only recovering their R2 archive. Re-running store_provenance
+            # here would overwrite historical evidence.
+            if not archive_reacquire_only:
+                store_provenance(
+                    db_url,
+                    record_type="dataset_period",
+                    record_id=period_str,
+                    source="SEC",
+                    source_reference=dataset_url,
+                    checksum=saved_meta.sha256,
+                    validation_status="validated",
+                )
 
             if archive_reacquire_only:
                 # Neon ingestion already completed for this period. The archive was
@@ -540,6 +593,8 @@ def run_historical_acquisition(
             )
 
         except (SECDatasetDownloadError, SECDatasetError, zipfile.BadZipFile, ValueError) as exc:
+            if isinstance(exc, ProvenanceChecksumMismatchError):
+                raise
             total_failures += 1
             if archive_reacquire_only:
                 # Never downgrade a completed Neon ingestion state because archive
