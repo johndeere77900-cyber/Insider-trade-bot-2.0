@@ -232,6 +232,44 @@ def test_backfill_workflow_does_not_derive_reference_from_end_period() -> None:
     assert "--verify-archive" in text
 
 
+def test_backfill_workflow_validates_r2_secrets_before_ingestion() -> None:
+    """R2 configuration must be validated before any ingestion or DB operation."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    r2_validation_index = text.index("Verify R2 Secrets Configuration")
+    install_index = text.index("Install dependencies")
+    ingestion_index = text.index("Run Historical Ingestion Engine")
+
+    assert r2_validation_index < install_index
+    assert r2_validation_index < ingestion_index
+
+    for secret_name in (
+        "R2_BUCKET_NAME",
+        "R2_ENDPOINT",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+    ):
+        assert secret_name in text
+
+    assert 'echo "PASS: All required R2 secrets are present."' in text
+
+
+def test_backfill_workflow_preserves_database_and_sec_user_agent_checks() -> None:
+    """Existing DATABASE_URL and SEC_USER_AGENT validation must remain intact."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    assert "DATABASE_URL secret is missing or empty" in text
+    assert "SEC_USER_AGENT secret is missing or empty" in text
+
+
+def test_backfill_workflow_keeps_s3_backend_and_auto_region() -> None:
+    """No fallback to local archive storage and region stays auto."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    assert 'SEC_ARCHIVE_BACKEND: "s3"' in text
+    assert 'AWS_REGION: "auto"' in text
+
+
 # ---------------------------------------------------------------------------
 # 3. Independent archive verification
 # ---------------------------------------------------------------------------
