@@ -14,6 +14,8 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -230,6 +232,44 @@ def test_backfill_workflow_does_not_derive_reference_from_end_period() -> None:
     assert "REFERENCE_PERIOD: ${{ github.event.inputs.reference_period }}" in text
     assert "--reference-period \"${REFERENCE_PERIOD}\"" in text
     assert "--verify-archive" in text
+
+
+def test_backfill_workflow_validates_r2_secrets_before_ingestion() -> None:
+    """R2 configuration must be validated before any ingestion or DB operation."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    r2_validation_index = text.index("Verify R2 Secrets Configuration")
+    install_index = text.index("Install dependencies")
+    ingestion_index = text.index("Run Historical Ingestion Engine")
+
+    assert r2_validation_index < install_index
+    assert r2_validation_index < ingestion_index
+
+    for secret_name in (
+        "R2_BUCKET_NAME",
+        "R2_ENDPOINT",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+    ):
+        assert secret_name in text
+
+    assert 'echo "PASS: All required R2 secrets are present."' in text
+
+
+def test_backfill_workflow_preserves_database_and_sec_user_agent_checks() -> None:
+    """Existing DATABASE_URL and SEC_USER_AGENT validation must remain intact."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    assert "DATABASE_URL secret is missing or empty" in text
+    assert "SEC_USER_AGENT secret is missing or empty" in text
+
+
+def test_backfill_workflow_keeps_s3_backend_and_auto_region() -> None:
+    """No fallback to local archive storage and region stays auto."""
+    text = _workflow_text("historical-sec-backfill.yml")
+
+    assert 'SEC_ARCHIVE_BACKEND: "s3"' in text
+    assert 'AWS_REGION: "auto"' in text
 
 
 # ---------------------------------------------------------------------------
@@ -748,3 +788,140 @@ def test_check_database_empty_rejects_ingestion_state_rows(tmp_path: Path) -> No
 
     with pytest.raises(IsolationError, match="ingestion_state"):
         check_database_is_empty(db_url)
+
+
+# ---------------------------------------------------------------------------
+# 11. R2 fail-fast validation: behavioral execution of the workflow script
+# ---------------------------------------------------------------------------
+
+
+R2_VALIDATION_VARS = (
+    "R2_BUCKET_NAME",
+    "R2_ENDPOINT",
+    "R2_ACCESS_KEY_ID",
+    "R2_SECRET_ACCESS_KEY",
+)
+
+TEST_R2_VALUES = {
+    "R2_BUCKET_NAME": "test-bucket-name",
+    "R2_ENDPOINT": "https://test.example.com",
+    "R2_ACCESS_KEY_ID": "test-access-key-id",
+    "R2_SECRET_ACCESS_KEY": "test-secret-access-key",
+}
+
+
+def _extract_r2_validation_script() -> str:
+    """Extract the shell validation script from the historical backfill workflow."""
+    text = _workflow_text("historical-sec-backfill.yml")
+    marker = "      - name: Verify R2 Secrets Configuration\n"
+    assert marker in text, "R2 validation step missing from workflow"
+    rest = text[text.index(marker):]
+    run_marker = "        run: |"
+    assert run_marker in rest, "R2 validation run block missing"
+    after_run = rest[rest.index(run_marker) + len(run_marker):]
+    lines = after_run.splitlines()
+    i = 0
+    while i < len(lines) and lines[i].strip() == "":
+        i += 1
+    script_lines = []
+    for line in lines[i:]:
+        if line.strip() == "":
+            break
+        if line.startswith("          "):
+            script_lines.append(line[10:])
+        else:
+            break
+    assert script_lines, "Failed to extract R2 validation script"
+    return "\n".join(script_lines) + "\n"
+
+
+def _run_r2_validation(env_overrides: dict) -> subprocess.CompletedProcess:
+    script = _extract_r2_validation_script()
+    env = dict(os.environ)
+    for var in R2_VALIDATION_VARS:
+        env.pop(var, None)
+    env.update(env_overrides)
+    return subprocess.run(
+        ["bash", "-s"],
+        input=script,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+
+def _combined_output(result: subprocess.CompletedProcess) -> str:
+    return (result.stdout or "") + (result.stderr or "")
+
+
+def test_r2_validation_script_extracts_from_workflow() -> None:
+    script = _extract_r2_validation_script()
+    assert "R2_BUCKET_NAME" in script
+    assert "R2_SECRET_ACCESS_KEY" in script
+    assert "PASS: All required R2 secrets are present." in script
+
+
+def test_r2_validation_all_four_populated_exits_zero() -> None:
+    result = _run_r2_validation(dict(TEST_R2_VALUES))
+    assert result.returncode == 0, _combined_output(result)
+    assert "PASS: All required R2 secrets are present." in _combined_output(result)
+
+
+def test_r2_validation_missing_bucket_fails() -> None:
+    env = {k: v for k, v in TEST_R2_VALUES.items() if k != "R2_BUCKET_NAME"}
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    assert "::error::R2_BUCKET_NAME secret is missing or empty." in _combined_output(result)
+
+
+def test_r2_validation_missing_endpoint_fails() -> None:
+    env = {k: v for k, v in TEST_R2_VALUES.items() if k != "R2_ENDPOINT"}
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    assert "::error::R2_ENDPOINT secret is missing or empty." in _combined_output(result)
+
+
+def test_r2_validation_missing_access_key_fails() -> None:
+    env = {k: v for k, v in TEST_R2_VALUES.items() if k != "R2_ACCESS_KEY_ID"}
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    assert "::error::R2_ACCESS_KEY_ID secret is missing or empty." in _combined_output(result)
+
+
+def test_r2_validation_missing_secret_key_fails() -> None:
+    env = {k: v for k, v in TEST_R2_VALUES.items() if k != "R2_SECRET_ACCESS_KEY"}
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    assert "::error::R2_SECRET_ACCESS_KEY secret is missing or empty." in _combined_output(result)
+
+
+@pytest.mark.parametrize("var_name", R2_VALIDATION_VARS)
+def test_r2_validation_empty_value_fails(var_name: str) -> None:
+    env = dict(TEST_R2_VALUES)
+    env[var_name] = ""
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    assert f"::error::{var_name} secret is missing or empty." in _combined_output(result)
+
+
+def test_r2_validation_does_not_print_secret_values() -> None:
+    secret_values = {
+        "R2_BUCKET_NAME": "super-secret-bucket-value-abc123",
+        "R2_ENDPOINT": "https://super-secret-endpoint-xyz.example.com",
+        "R2_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
+        "R2_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    }
+    result = _run_r2_validation(secret_values)
+    assert result.returncode == 0, _combined_output(result)
+    output = _combined_output(result)
+    for value in secret_values.values():
+        assert value not in output, f"Secret value leaked into output: {value}"
+
+
+def test_r2_validation_failure_occurs_before_ingestion() -> None:
+    """The validation script itself exits non-zero before any ingestion step runs."""
+    env = {k: v for k, v in TEST_R2_VALUES.items() if k != "R2_BUCKET_NAME"}
+    result = _run_r2_validation(env)
+    assert result.returncode != 0
+    # Ensure the failure is from validation, not ingestion.
+    assert "PASS: All required R2 secrets are present." not in _combined_output(result)

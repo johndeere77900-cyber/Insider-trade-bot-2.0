@@ -55,6 +55,31 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Verify R2 Secrets Configuration
+        run: |
+          if [ -z "${R2_BUCKET_NAME}" ]; then
+            echo "::error::R2_BUCKET_NAME secret is missing or empty."
+            exit 1
+          fi
+          if [ -z "${R2_ENDPOINT}" ]; then
+            echo "::error::R2_ENDPOINT secret is missing or empty."
+            exit 1
+          fi
+          if [ -z "${R2_ACCESS_KEY_ID}" ]; then
+            echo "::error::R2_ACCESS_KEY_ID secret is missing or empty."
+            exit 1
+          fi
+          if [ -z "${R2_SECRET_ACCESS_KEY}" ]; then
+            echo "::error::R2_SECRET_ACCESS_KEY secret is missing or empty."
+            exit 1
+          fi
+          echo "PASS: All required R2 secrets are present."
+        env:
+          R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
