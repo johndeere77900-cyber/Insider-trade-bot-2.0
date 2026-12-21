@@ -544,17 +544,17 @@ def get_latest_available_sec_period(
     **kwargs: Any,
 ) -> str:
     """
-    Return the latest available SEC dataset period from an INDEPENDENTLY VERIFIED
-    SEC coverage reference.
+    Return the latest available SEC dataset period from genuine SEC index discovery.
 
-    This is GLOBAL SEC authority. It must never be derived from Neon ingestion state
-    or R2 archive agreement alone. The reference may be supplied explicitly, via
-    keyword arguments, or via the SEC_LATEST_AVAILABLE_PERIOD /
-    SEC_COVERAGE_REFERENCE_PERIOD environment variables. The reference is validated
-    against the authoritative SEC dataset source (the published SEC bulk dataset URL
-    for that period); a manually supplied quarter or a valid date format alone is
-    not proof. When no reference can be established or independently verified,
-    this fails closed with RuntimeError.
+    This is GLOBAL SEC authority. The only authority is discovery from the
+    authoritative SEC insider-transactions data-sets index page. It must never be
+    derived from Neon ingestion state, R2 archive agreement, a manually supplied
+    quarter, or an environment variable.
+
+    Compatibility: a reference passed explicitly or via SEC_LATEST_AVAILABLE_PERIOD,
+    SEC_COVERAGE_REFERENCE_PERIOD, SEC_COVERAGE_REFERENCE or SEC_LATEST_SEC_PERIOD is
+    only compared against the discovered period. A mismatch fails closed. Discovery
+    failure always fails closed with RuntimeError, even when a reference is present.
     """
     reference = sec_coverage_reference
     if reference is None:
@@ -580,31 +580,32 @@ def get_latest_available_sec_period(
                 reference = value
                 break
 
-    norm = _normalize_sec_coverage_reference(reference)
-    if norm is None:
-        raise RuntimeError(
-            "No independently verifiable SEC coverage reference is available: the "
-            "latest available SEC dataset period must be established from an "
-            "independent SEC coverage reference, not from Neon or R2 agreement."
-        )
+    # Validate the format of a supplied compatibility reference before any
+    # network access. This never grants authority.
+    supplied = _normalize_sec_coverage_reference(reference)
 
-    resolved_verifier = _resolve_sec_coverage_verifier(
-        verifier or verify or availability_checker or sec_verifier or coverage_verifier,
-        **kwargs,
-    )
     try:
-        verified = resolved_verifier(norm)
+        discovered = discover_latest_available_sec_period()
     except Exception as exc:
         raise RuntimeError(
-            f"The SEC coverage reference '{norm}' could not be independently "
-            f"verified against the authoritative SEC source: {exc}"
+            "The latest available SEC dataset period could not be discovered from "
+            f"the authoritative SEC index: {exc}"
         ) from exc
-    if not verified:
+
+    discovered_norm = AcquisitionStateManager.normalize_period(discovered)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(discovered_norm):
         raise RuntimeError(
-            f"The SEC coverage reference '{norm}' could not be independently "
-            "verified against the authoritative SEC source."
+            f"SEC index discovery returned an invalid period: {discovered!r}"
         )
-    return norm
+
+    if supplied is not None and supplied != discovered_norm:
+        raise RuntimeError(
+            f"The supplied SEC reference '{supplied}' does not match the latest SEC "
+            f"dataset period discovered from the authoritative SEC index "
+            f"('{discovered_norm}'). A manual reference or environment variable "
+            "never establishes latest-period authority."
+        )
+    return discovered_norm
 
 
 # Aliases for the independently verifiable SEC coverage reference.
@@ -655,6 +656,17 @@ def validate_retention_reference_input(reference_period: Optional[str]) -> str:
     return norm
 
 
+def _archive_bucket_name(archive_backend: Any) -> Optional[str]:
+    """Return the bucket name of an archive backend, or None when it has none."""
+    if archive_backend is None:
+        return None
+    for attr in ("bucket", "bucket_name", "_bucket"):
+        value = getattr(archive_backend, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
 def _is_isolated_execution(
     database_url: Optional[str] = None,
     archive_backend: Any = None,
@@ -662,28 +674,66 @@ def _is_isolated_execution(
 ) -> bool:
     """Positively identify an isolated (test) execution context.
 
-    Isolation requires the dedicated test safeguards (LEAN_TEST_DATABASE_URL /
-    LEAN_TEST_R2_BUCKET) or the absence of any production resource or
-    production environment. A bare flag or an explicit quarter alone is never
-    enough, so production execution cannot enter the test-only bypass.
-    """
-    if os.environ.get("LEAN_TEST_DATABASE_URL") or os.environ.get("LEAN_TEST_R2_BUCKET"):
-        return True
-    for key in ("lean_test_database_url", "lean_test_r2_bucket", "lean_test_db_url"):
-        if kwargs.get(key):
-            return True
+    Production indicators take precedence over test indicators, so production
+    execution can never enter the isolated bypass, even when test variables are
+    also present.
 
-    # Production indicators: PostgreSQL/Neon URLs, non-filesystem archive
-    # backends, or explicit production environment variables.
-    if os.environ.get("PRODUCTION_DATABASE_URL") or os.environ.get("PRODUCTION_R2_BUCKET"):
+    Isolation requires positive verification that the ACTUAL database and R2
+    resources are the dedicated test resources (LEAN_TEST_DATABASE_URL /
+    LEAN_TEST_R2_BUCKET). Both must be configured and both must match. Missing,
+    partial, conflicting or mismatched test configuration fails closed. The
+    absence of any resource or production environment is also treated as a pure
+    unit-test context. A single test variable alone never authorizes isolation.
+
+    An explicit, safely scoped ``isolated_test=True`` (or ``isolated=True``) flag
+    is accepted only when no production indicator is present.
+    """
+    env = os.environ
+    production_db = (env.get("PRODUCTION_DATABASE_URL") or "").strip()
+    production_bucket = (env.get("PRODUCTION_R2_BUCKET") or "").strip()
+    actual_db = str(database_url or env.get("DATABASE_URL") or "").strip()
+    actual_bucket = (
+        _archive_bucket_name(archive_backend)
+        or (env.get("SEC_ARCHIVE_BUCKET") or "").strip()
+        or ""
+    )
+
+    # 1. Production indicators always win.
+    if production_db or production_bucket:
         return False
-    if database_url is None and archive_backend is None:
-        # Pure unit-test context with no production resources.
+    if production_db and actual_db and actual_db == production_db:
+        return False
+    if production_bucket and actual_bucket and actual_bucket == production_bucket:
+        return False
+
+    test_db = str(
+        kwargs.get("lean_test_database_url")
+        or kwargs.get("lean_test_db_url")
+        or env.get("LEAN_TEST_DATABASE_URL")
+        or ""
+    ).strip()
+    test_bucket = str(
+        kwargs.get("lean_test_r2_bucket") or env.get("LEAN_TEST_R2_BUCKET") or ""
+    ).strip()
+
+    # 2. Positive verification against the dedicated test resources.
+    if test_db or test_bucket:
+        if not (test_db and test_bucket):
+            # Partial test configuration is never enough.
+            return False
+        if not (actual_db and actual_bucket):
+            # The actual resources cannot be positively identified.
+            return False
+        return actual_db == test_db and actual_bucket == test_bucket
+
+    # 3. Explicit, safely scoped test opt-in (no production indicator present).
+    if kwargs.get("isolated_test") or kwargs.get("isolated"):
         return True
-    if os.environ.get("LEAN_TEST_DATABASE_URL") or os.environ.get("LEAN_TEST_R2_BUCKET"):
-        return True
-    # Any concrete resource or production environment is production context.
-    return False
+
+    # 4. A pure unit-test context has no concrete resource at all.
+    if actual_db or actual_bucket:
+        return False
+    return True
 
 
 def resolve_retention_reference_period(
@@ -713,7 +763,11 @@ def resolve_retention_reference_period(
     requested = validate_retention_reference_input(reference_period)
 
     isolated_context = _is_isolated_execution(
-        database_url=database_url, archive_backend=archive_backend, **kwargs
+        database_url=database_url,
+        archive_backend=archive_backend,
+        isolated=isolated,
+        isolated_test=isolated_test,
+        **kwargs,
     )
 
     if end_period is not None and str(end_period).strip():
@@ -778,14 +832,32 @@ def resolve_retention_reference_period(
             f"against genuine SEC index discovery: {exc}"
         ) from exc
 
-    if requested == "auto":
-        return AcquisitionStateManager.normalize_period(discovered)
+    discovered_norm = AcquisitionStateManager.normalize_period(discovered)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(discovered_norm):
+        raise ValueError(
+            f"SEC index discovery returned an invalid period: {discovered!r}. "
+            "Production acquisition stops before any database or archive mutation."
+        )
 
-    if period_index(requested) < period_index(discovered):
+    if requested == "auto":
+        return discovered_norm
+
+    # An explicit production quarter must equal the discovered latest quarter.
+    # A published ZIP URL alone is never proof, and neither older nor future/
+    # unpublished quarters are accepted.
+    if period_index(requested) < period_index(discovered_norm):
         raise ValueError(
             f"Stale reference_period '{requested}': the latest available SEC "
-            f"dataset period is '{discovered}'. A stale explicit reference must "
-            "not redefine the operational retention window."
+            f"dataset period discovered from the SEC index is '{discovered_norm}'. "
+            "A stale explicit reference must not redefine the operational "
+            "retention window."
+        )
+    if period_index(requested) > period_index(discovered_norm):
+        raise ValueError(
+            f"Unpublished reference_period '{requested}': it is newer than the "
+            f"latest available SEC dataset period discovered from the SEC index "
+            f"('{discovered_norm}'). A future or unpublished quarter must not "
+            "define the operational retention window."
         )
 
     if database_url and archive_backend is not None:

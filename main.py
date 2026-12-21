@@ -244,26 +244,30 @@ def run_historical_acquisition(
     )
     authority = get_period_authority_report(db_url, archive_backend)
     print(
-        "Period authority: latest completed ingestion = "
+        "Period authority: SEC dataset index discovery = "
+        f"{authority['latest_available_sec'] or 'none'}; "
+        "latest completed ingestion = "
         f"{authority['latest_completed_ingestion'] or 'none'}; "
         "latest archived = "
         f"{authority['latest_archived'] or 'none'}; "
         "latest cross-verified local = "
-        f"{authority['latest_cross_verified'] or 'none'}; "
-        "latest available SEC dataset period = "
-        f"{authority['latest_available_sec'] or 'none (independent reference not established)'}."
+        f"{authority['latest_cross_verified'] or 'none'}. "
+        "Local ingestion and archive state are evidence only."
     )
     print(
         f"Operational retention reference period: {retention_ref} "
         f"(retention_years={retention_years})."
     )
     if retention_request == "auto":
-        print("Retention reference source: cross-verified authoritative period.")
+        print(
+            "Retention reference source: genuine SEC dataset index discovery "
+            "(reference_period 'auto')."
+        )
     else:
         print(
-            "Retention reference source: operator-declared explicit period. "
-            "Stale references are rejected when cross-verified evidence exists; "
-            "otherwise the value is not claimed as independently verified."
+            "Retention reference source: genuine SEC dataset index discovery; "
+            f"the operator quarter '{retention_request}' matched the discovered "
+            f"latest SEC dataset period '{retention_ref}'."
         )
 
 

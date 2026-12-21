@@ -16,8 +16,9 @@ on:
           Authoritative SEC dataset period that anchors the operational retention
           window (YYYY-Q1 to YYYY-Q4), or 'auto' to use the latest SEC dataset
           period discovered from the SEC insider-transactions data-sets index.
-          Never derived from the requested end period, local ingestion state,
-          or archive contents.
+          An explicit quarter must equal the latest quarter discovered from that
+          index; older and future/unpublished quarters are rejected. Never derived
+          from the requested end period, local ingestion state, or archive contents.
         required: true
         default: 'auto'
       batch_size:

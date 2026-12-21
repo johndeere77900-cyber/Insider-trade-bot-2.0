@@ -710,18 +710,20 @@ def test_smoke_workflow_uses_isolated_resources_only_final() -> None:
 # 9. SEC period authority: independent reference fails closed
 # ---------------------------------------------------------------------------
 
-def test_latest_available_sec_period_fails_closed_without_reference(monkeypatch) -> None:
+def test_latest_available_sec_period_fails_closed_without_discovery(monkeypatch) -> None:
     monkeypatch.delenv("SEC_LATEST_AVAILABLE_PERIOD", raising=False)
     monkeypatch.delenv("SEC_COVERAGE_REFERENCE_PERIOD", raising=False)
     monkeypatch.delenv("SEC_COVERAGE_REFERENCE", raising=False)
-    with pytest.raises(RuntimeError, match="independently verifiable SEC coverage reference"):
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    with pytest.raises(RuntimeError, match="could not be discovered"):
         get_latest_available_sec_period()
 
 
 def test_cross_verified_period_distinct_from_available_sec(monkeypatch) -> None:
     monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2026-Q1")
     monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert get_latest_available_sec_period() == "2026-Q1"
+    with pytest.raises(RuntimeError, match="could not be discovered"):
+        get_latest_available_sec_period()
     report = get_period_authority_report()
     assert report["latest_available_sec"] is None
 

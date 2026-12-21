@@ -1548,8 +1548,27 @@ def test_unsupported_compression_orphan_zip_not_promoted_s3(tmp_path, monkeypatc
 
 @pytest.fixture(autouse=True)
 def _mock_sec_discovery(monkeypatch):
-    monkeypatch.setattr(
-        "data.acquisition_state._fetch_sec_dataset_index",
-        lambda *a, **k: "<a href=\"/x/2006q1_form345.zip\">x</a>",
-    )
+    """Scope SEC index discovery to the quarter requested by each acquisition test.
+
+    These tests exercise acquisition mechanics. The production path still calls
+    genuine discovery for both 'auto' and explicit inputs; the fake index simply
+    publishes the requested quarter as the latest available one.
+    """
+    import data.acquisition_state as acq
+
+    state = {}
+    original_validate = acq.validate_retention_reference_input
+
+    def tracking_validate(reference_period):
+        result = original_validate(reference_period)
+        state["requested"] = result
+        return result
+
+    monkeypatch.setattr(acq, "validate_retention_reference_input", tracking_validate)
+
+    def fake_discover(*args, **kwargs):
+        requested = state.get("requested", "2006-Q1")
+        return "2006-Q1" if requested in ("auto", None, "") else requested
+
+    monkeypatch.setattr(acq, "discover_latest_available_sec_period", fake_discover)
     monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)

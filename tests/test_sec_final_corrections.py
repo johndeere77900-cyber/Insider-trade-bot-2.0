@@ -86,17 +86,50 @@ def test_latest_available_sec_period_invalid_reference_raises() -> None:
         get_latest_available_sec_period(sec_coverage_reference="not-a-period")
 
 
-def test_latest_available_sec_period_unverifiable_raises(monkeypatch) -> None:
+def test_latest_available_sec_period_discovery_failure_rejects_env_value(monkeypatch) -> None:
+    """A legacy environment value must not replace a failed discovery."""
     monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2026-Q1")
-    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: False)
-    with pytest.raises(RuntimeError, match="could not be independently verified"):
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    with pytest.raises(RuntimeError, match="could not be discovered"):
         get_latest_available_sec_period()
 
 
-def test_latest_available_sec_period_valid_verified_returns(monkeypatch) -> None:
+def test_latest_available_sec_period_matching_env_returns_discovery(monkeypatch) -> None:
     monkeypatch.setenv("SEC_LATEST_AVAILABLE_PERIOD", "2026-Q1")
-    monkeypatch.setattr("data.acquisition_state._verify_sec_coverage_reference", lambda p: True)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2026-Q1"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
     assert get_latest_available_sec_period() == "2026-Q1"
+
+
+def test_latest_available_sec_period_mismatched_env_fails_closed(monkeypatch) -> None:
+    for key in (
+        "SEC_LATEST_AVAILABLE_PERIOD",
+        "SEC_COVERAGE_REFERENCE_PERIOD",
+        "SEC_COVERAGE_REFERENCE",
+        "SEC_LATEST_SEC_PERIOD",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: _fake_index("2026-Q2"),
+    )
+    monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
+    for key in (
+        "SEC_LATEST_AVAILABLE_PERIOD",
+        "SEC_COVERAGE_REFERENCE_PERIOD",
+        "SEC_COVERAGE_REFERENCE",
+        "SEC_LATEST_SEC_PERIOD",
+    ):
+        monkeypatch.setenv(key, "2026-Q1")
+        with pytest.raises(RuntimeError, match="does not match"):
+            get_latest_available_sec_period()
+        monkeypatch.delenv(key, raising=False)
 
 
 def test_auto_fails_closed_when_independent_verification_unavailable(tmp_path: Path, monkeypatch) -> None:
@@ -145,6 +178,7 @@ def test_local_coverage_newer_or_older_than_independent_reference(tmp_path: Path
 # ---------------------------------------------------------------------------
 # SEC coverage authority: genuine latest-period discovery
 # ---------------------------------------------------------------------------
+
 
 
 def _fake_index(*periods):
@@ -264,3 +298,270 @@ def test_production_auto_requires_independent_coverage(monkeypatch) -> None:
 
     with pytest.raises(ValueError, match="cannot be resolved"):
         resolve_retention_reference_period("auto")
+
+
+# ---------------------------------------------------------------------------
+# Explicit production quarter must equal discovered latest quarter
+# ---------------------------------------------------------------------------
+
+
+def _discover(monkeypatch, index_text: str, reachable: bool = True) -> None:
+    monkeypatch.setattr(
+        "data.acquisition_state._fetch_sec_dataset_index",
+        lambda *a, **k: index_text,
+    )
+    monkeypatch.setattr(
+        "data.acquisition_state._verify_sec_url_available",
+        lambda *a, **k: reachable,
+    )
+    for key in (
+        "SEC_LATEST_AVAILABLE_PERIOD",
+        "SEC_COVERAGE_REFERENCE_PERIOD",
+        "SEC_COVERAGE_REFERENCE",
+        "SEC_LATEST_SEC_PERIOD",
+        "LEAN_TEST_DATABASE_URL",
+        "LEAN_TEST_R2_BUCKET",
+        "PRODUCTION_DATABASE_URL",
+        "PRODUCTION_R2_BUCKET",
+        "DATABASE_URL",
+        "SEC_ARCHIVE_BUCKET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    # A concrete database URL marks a production context: no isolated bypass.
+    monkeypatch.setenv("DATABASE_URL", "postgresql://ci.example.neon.tech/authority")
+
+
+
+def test_explicit_quarter_older_than_discovered_fails(monkeypatch) -> None:
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="Stale reference_period"):
+        resolve_retention_reference_period("2026-Q1")
+
+
+def test_explicit_quarter_equal_to_discovered_accepted(monkeypatch) -> None:
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    from data.acquisition_state import resolve_retention_reference_period
+
+    assert resolve_retention_reference_period("2026-Q2") == "2026-Q2"
+
+
+def test_explicit_future_quarter_fails(monkeypatch) -> None:
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="Unpublished reference_period"):
+        resolve_retention_reference_period("2026-Q4")
+
+
+def test_future_quarter_rejected_even_when_zip_url_exists(monkeypatch) -> None:
+    """A reachable ZIP URL alone must never make a future quarter acceptable."""
+    _discover(monkeypatch, _fake_index("2026-Q2"), reachable=True)
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="Unpublished reference_period"):
+        resolve_retention_reference_period("2027-Q1")
+
+
+def test_unreachable_discovered_zip_fails_closed(monkeypatch) -> None:
+    _discover(monkeypatch, _fake_index("2026-Q2"), reachable=False)
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="discovery failed|could not be verified"):
+        resolve_retention_reference_period("auto")
+
+    with pytest.raises(ValueError, match="discovery failed|could not be verified"):
+        resolve_retention_reference_period("2026-Q2")
+
+
+def test_environment_cannot_override_discovery_for_explicit(monkeypatch) -> None:
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    for key in (
+        "SEC_LATEST_AVAILABLE_PERIOD",
+        "SEC_COVERAGE_REFERENCE_PERIOD",
+        "SEC_COVERAGE_REFERENCE",
+        "SEC_LATEST_SEC_PERIOD",
+    ):
+        monkeypatch.setenv(key, "2026-Q4")
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="Unpublished reference_period"):
+        resolve_retention_reference_period("2026-Q4")
+    assert resolve_retention_reference_period("auto") == "2026-Q2"
+
+
+def test_both_auto_and_explicit_use_discovery(monkeypatch) -> None:
+    calls = []
+
+    def _fetch(*a, **k):
+        calls.append(1)
+        return _fake_index("2026-Q2")
+
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    monkeypatch.setattr("data.acquisition_state._fetch_sec_dataset_index", _fetch)
+    from data.acquisition_state import resolve_retention_reference_period
+
+    assert resolve_retention_reference_period("auto") == "2026-Q2"
+    assert resolve_retention_reference_period("2026-Q2") == "2026-Q2"
+    assert len(calls) == 2
+
+
+def test_discovery_failure_stops_before_ingestion(monkeypatch, tmp_path: Path) -> None:
+    """Discovery failure must fail closed before any database or archive write."""
+    _discover(monkeypatch, "")
+    db_url = f"sqlite:///{tmp_path / 'no_write.db'}"
+    initialize_database(db_url)
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "no_write_archive"))
+    from data.acquisition_state import resolve_retention_reference_period
+
+    with pytest.raises(ValueError, match="could not be verified|could not be discovered"):
+        resolve_retention_reference_period(
+            "2026-Q2", database_url=db_url, archive_backend=archive
+        )
+
+    manager = AcquisitionStateManager(db_url)
+    assert manager.get_completed_periods() == []
+    assert archive.list() == []
+
+
+# ---------------------------------------------------------------------------
+# Isolated execution detection is fail closed
+# ---------------------------------------------------------------------------
+
+_TEST_DB = "postgresql://test.example.neon.tech/lean_test"
+_TEST_BUCKET = "lean-test-bucket"
+_PROD_DB = "postgresql://prod.example.neon.tech/neondb"
+_PROD_BUCKET = "prod-bucket"
+
+
+def _clear_isolation_env(monkeypatch) -> None:
+    for key in (
+        "PRODUCTION_DATABASE_URL",
+        "PRODUCTION_R2_BUCKET",
+        "DATABASE_URL",
+        "SEC_ARCHIVE_BUCKET",
+        "LEAN_TEST_DATABASE_URL",
+        "LEAN_TEST_R2_BUCKET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_isolated_requires_both_test_resources(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    assert _is_isolated_execution() is False
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+    assert _is_isolated_execution() is False
+
+
+def test_isolated_requires_matching_actual_resources(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+
+    assert _is_isolated_execution(database_url=_PROD_DB, archive_backend=None) is False
+
+    class _Archive:
+        bucket = _PROD_BUCKET
+
+    assert _is_isolated_execution(database_url=_TEST_DB, archive_backend=_Archive()) is False
+
+    class _TestArchive:
+        bucket = _TEST_BUCKET
+
+    assert _is_isolated_execution(database_url=_TEST_DB, archive_backend=_TestArchive()) is True
+
+
+def test_isolated_missing_actual_identity_fails_closed(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+
+    assert _is_isolated_execution(database_url=None, archive_backend=None) is False
+
+
+def test_production_indicators_beat_test_variables(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+    monkeypatch.setenv("PRODUCTION_DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("PRODUCTION_R2_BUCKET", _PROD_BUCKET)
+
+    class _TestArchive:
+        bucket = _TEST_BUCKET
+
+    assert _is_isolated_execution(database_url=_TEST_DB, archive_backend=_TestArchive()) is False
+
+
+def test_production_resources_take_precedence_over_lean_vars(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    # Production resources are identified by the production env names. The same
+    # values must never be accepted as test resources.
+    monkeypatch.setenv("PRODUCTION_DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("PRODUCTION_R2_BUCKET", _PROD_BUCKET)
+    monkeypatch.setenv("DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", _PROD_BUCKET)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _PROD_BUCKET)
+
+    class _ProdArchive:
+        bucket = _PROD_BUCKET
+
+    assert _is_isolated_execution(archive_backend=_ProdArchive()) is False
+    assert _is_isolated_execution(database_url=_PROD_DB, archive_backend=_ProdArchive()) is False
+
+
+def test_workflow_style_test_resources_are_isolated(monkeypatch) -> None:
+    """DATABASE_URL set to the dedicated test database is a valid isolated setup."""
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", _TEST_BUCKET)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+
+    class _TestArchive:
+        bucket = _TEST_BUCKET
+
+    assert _is_isolated_execution(database_url=_TEST_DB, archive_backend=_TestArchive()) is True
+
+
+def test_bare_flag_does_not_authorize_isolation_with_production(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("PRODUCTION_DATABASE_URL", _PROD_DB)
+    assert _is_isolated_execution(isolated_test=True) is False
+
+
+def test_production_context_cannot_use_historical_quarter(monkeypatch) -> None:
+    """Production resources must never enter the isolated bypass."""
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+    monkeypatch.setenv("DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", _PROD_BUCKET)
+    from data.acquisition_state import resolve_retention_reference_period
+
+    class _ProdArchive:
+        bucket = _PROD_BUCKET
+
+    with pytest.raises(ValueError, match="Stale reference_period"):
+        resolve_retention_reference_period(
+            "2024-Q1",
+            end_period="2006-Q1",
+            database_url=_PROD_DB,
+            archive_backend=_ProdArchive(),
+        )
