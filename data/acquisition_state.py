@@ -685,8 +685,10 @@ def _is_isolated_execution(
     absence of any resource or production environment is also treated as a pure
     unit-test context. A single test variable alone never authorizes isolation.
 
-    An explicit, safely scoped ``isolated_test=True`` (or ``isolated=True``) flag
-    is accepted only when no production indicator is present.
+    An explicit ``isolated_test=True`` (or ``isolated=True``) flag never
+    authorizes isolation on its own. It is only support for a genuinely
+    resource-free unit-test context, so a supplied database or archive resource
+    always denies isolation.
     """
     env = os.environ
     production_db = (env.get("PRODUCTION_DATABASE_URL") or "").strip()
@@ -726,9 +728,10 @@ def _is_isolated_execution(
             return False
         return actual_db == test_db and actual_bucket == test_bucket
 
-    # 3. Explicit, safely scoped test opt-in (no production indicator present).
+    # 3. Explicit test flags never authorize isolation while concrete resources
+    # are supplied. They are support for a resource-free unit-test context only.
     if kwargs.get("isolated_test") or kwargs.get("isolated"):
-        return True
+        return not (actual_db or actual_bucket)
 
     # 4. A pure unit-test context has no concrete resource at all.
     if actual_db or actual_bucket:
@@ -736,9 +739,112 @@ def _is_isolated_execution(
     return True
 
 
+def _check_reference_end_period(
+    requested: str, end_period: Optional[str]
+) -> None:
+    """Reject an explicit reference that is older than the backfill end period."""
+    if end_period is None or not str(end_period).strip():
+        return
+    try:
+        end_index = period_index(end_period)
+    except ValueError:
+        end_index = None
+    if end_index is not None and requested != "auto":
+        if period_index(requested) < end_index:
+            raise ValueError(
+                f"Invalid reference_period '{requested}': it is older than the "
+                f"requested end period '{end_period}'. A historical backfill must "
+                "not narrow the operational retention window."
+            )
+
+
+def _discover_sec_authority(
+    requested: str,
+    discovered_period: Optional[str] = None,
+) -> str:
+    """Return the SEC index authority period and verify the requested reference.
+
+    Runs genuine SEC index discovery unless a period already discovered by this
+    process is supplied. This touches no database and no archive, so it can run
+    before any initialization. Raises ValueError when discovery fails, or when
+    an explicit quarter is stale or unpublished.
+    """
+    if discovered_period is not None:
+        discovered_norm = AcquisitionStateManager.normalize_period(discovered_period)
+        if not _QUARTER_PERIOD_PATTERN.fullmatch(discovered_norm):
+            raise ValueError(
+                f"SEC index discovery returned an invalid period: "
+                f"{discovered_period!r}. Production acquisition stops before any "
+                "database or archive mutation."
+            )
+    else:
+        try:
+            discovered = discover_latest_available_sec_period()
+        except Exception as exc:
+            if requested == "auto":
+                raise ValueError(
+                    "reference_period 'auto' cannot be resolved: SEC index discovery "
+                    "failed; production acquisition stops before any database or "
+                    "archive mutation."
+                ) from exc
+            raise ValueError(
+                f"The explicit reference_period '{requested}' could not be verified "
+                f"against genuine SEC index discovery: {exc}"
+            ) from exc
+
+        discovered_norm = AcquisitionStateManager.normalize_period(discovered)
+        if not _QUARTER_PERIOD_PATTERN.fullmatch(discovered_norm):
+            raise ValueError(
+                f"SEC index discovery returned an invalid period: {discovered!r}. "
+                "Production acquisition stops before any database or archive mutation."
+            )
+
+    if requested == "auto":
+        return discovered_norm
+
+    # An explicit production quarter must equal the discovered latest quarter.
+    # A published ZIP URL alone is never proof, and neither older nor future /
+    # unpublished quarters are accepted.
+    if period_index(requested) < period_index(discovered_norm):
+        raise ValueError(
+            f"Stale reference_period '{requested}': the latest available SEC "
+            f"dataset period discovered from the SEC index is '{discovered_norm}'. "
+            "A stale explicit reference must not redefine the operational "
+            "retention window."
+        )
+    if period_index(requested) > period_index(discovered_norm):
+        raise ValueError(
+            f"Unpublished reference_period '{requested}': it is newer than the "
+            f"latest available SEC dataset period discovered from the SEC index "
+            f"('{discovered_norm}'). A future or unpublished quarter must not "
+            "define the operational retention window."
+        )
+
+    return discovered_norm
+
+
+def resolve_sec_index_authority(
+    reference_period: Optional[str],
+    *,
+    end_period: Optional[str] = None,
+) -> str:
+    """Resolve SEC index authority before any database or archive is initialized.
+
+    This is the production gate. It validates the requested reference, checks it
+    against the backfill end period, then resolves genuine SEC index discovery and
+    explicit-quarter equality. It performs no database schema creation, no
+    migration and no archive access, so a failure stops the run before any
+    mutation.
+    """
+    requested = validate_retention_reference_input(reference_period)
+    _check_reference_end_period(requested, end_period)
+    return _discover_sec_authority(requested)
+
+
 def resolve_retention_reference_period(
     reference_period: Optional[str],
     *,
+    discovered_period: Optional[str] = None,
     end_period: Optional[str] = None,
     database_url: Optional[str] = None,
     archive_backend: Any = None,
@@ -761,6 +867,7 @@ def resolve_retention_reference_period(
     global authority.
     """
     requested = validate_retention_reference_input(reference_period)
+    _check_reference_end_period(requested, end_period)
 
     isolated_context = _is_isolated_execution(
         database_url=database_url,
@@ -769,19 +876,6 @@ def resolve_retention_reference_period(
         isolated_test=isolated_test,
         **kwargs,
     )
-
-    if end_period is not None and str(end_period).strip():
-        try:
-            end_index = period_index(end_period)
-        except ValueError:
-            end_index = None
-        if end_index is not None and requested != "auto":
-            if period_index(requested) < end_index:
-                raise ValueError(
-                    f"Invalid reference_period '{requested}': it is older than the "
-                    f"requested end period '{end_period}'. A historical backfill must "
-                    "not narrow the operational retention window."
-                )
 
     # Isolated test context: allow selected historical quarters without
     # asserting global SEC authority. No discovery is required here.
@@ -817,48 +911,14 @@ def resolve_retention_reference_period(
             )
         return requested
 
-    # Production path: genuine SEC index discovery is mandatory.
-    try:
-        discovered = discover_latest_available_sec_period()
-    except (RuntimeError, ValueError, Exception) as exc:
-        if requested == "auto":
-            raise ValueError(
-                "reference_period 'auto' cannot be resolved: SEC index discovery "
-                "failed; production acquisition stops before any database or "
-                "archive mutation."
-            ) from exc
-        raise ValueError(
-            f"The explicit reference_period '{requested}' could not be verified "
-            f"against genuine SEC index discovery: {exc}"
-        ) from exc
-
-    discovered_norm = AcquisitionStateManager.normalize_period(discovered)
-    if not _QUARTER_PERIOD_PATTERN.fullmatch(discovered_norm):
-        raise ValueError(
-            f"SEC index discovery returned an invalid period: {discovered!r}. "
-            "Production acquisition stops before any database or archive mutation."
-        )
+    # Production path: genuine SEC index discovery is mandatory. A period
+    # already discovered by this process is reused instead of fetched twice.
+    discovered_norm = _discover_sec_authority(
+        requested, discovered_period=discovered_period
+    )
 
     if requested == "auto":
         return discovered_norm
-
-    # An explicit production quarter must equal the discovered latest quarter.
-    # A published ZIP URL alone is never proof, and neither older nor future/
-    # unpublished quarters are accepted.
-    if period_index(requested) < period_index(discovered_norm):
-        raise ValueError(
-            f"Stale reference_period '{requested}': the latest available SEC "
-            f"dataset period discovered from the SEC index is '{discovered_norm}'. "
-            "A stale explicit reference must not redefine the operational "
-            "retention window."
-        )
-    if period_index(requested) > period_index(discovered_norm):
-        raise ValueError(
-            f"Unpublished reference_period '{requested}': it is newer than the "
-            f"latest available SEC dataset period discovered from the SEC index "
-            f"('{discovered_norm}'). A future or unpublished quarter must not "
-            "define the operational retention window."
-        )
 
     if database_url and archive_backend is not None:
         try:

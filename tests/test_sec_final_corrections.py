@@ -565,3 +565,264 @@ def test_production_context_cannot_use_historical_quarter(monkeypatch) -> None:
             database_url=_PROD_DB,
             archive_backend=_ProdArchive(),
         )
+
+
+# ---------------------------------------------------------------------------
+# Explicit test flags never bypass resource verification
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_flags_reject_concrete_production_resources(monkeypatch) -> None:
+    """Flags alone must not authorize isolation while real resources are supplied."""
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+
+    class _ProdArchive:
+        bucket = _PROD_BUCKET
+
+    assert (
+        _is_isolated_execution(
+            database_url=_PROD_DB, archive_backend=_ProdArchive(), isolated=True
+        )
+        is False
+    )
+    assert (
+        _is_isolated_execution(
+            database_url=_PROD_DB, archive_backend=_ProdArchive(), isolated_test=True
+        )
+        is False
+    )
+    # A database alone, or an archive alone, is also a concrete resource.
+    assert _is_isolated_execution(database_url=_PROD_DB, isolated=True) is False
+    assert _is_isolated_execution(archive_backend=_ProdArchive(), isolated_test=True) is False
+
+
+def test_flags_and_resolve_reject_production_resources_without_indicators(
+    monkeypatch,
+) -> None:
+    """Production resources are denied even when PRODUCTION_* is not set."""
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    _discover(monkeypatch, _fake_index("2026-Q2"))
+
+    class _ProdArchive:
+        bucket = _PROD_BUCKET
+
+    assert (
+        _is_isolated_execution(database_url=_PROD_DB, archive_backend=_ProdArchive())
+        is False
+    )
+
+    # The production path must be taken: an older explicit quarter is stale.
+    with pytest.raises(ValueError, match="Stale reference_period"):
+        resolve_retention_reference_period(
+            "2024-Q1",
+            database_url=_PROD_DB,
+            archive_backend=_ProdArchive(),
+            isolated=True,
+            isolated_test=True,
+        )
+
+
+def test_flags_reject_partial_or_missing_test_identity(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+
+    class _TestArchive:
+        bucket = _TEST_BUCKET
+
+    # Partial test configuration: the bucket identity is missing.
+    assert (
+        _is_isolated_execution(
+            database_url=_TEST_DB, archive_backend=_TestArchive(), isolated=True
+        )
+        is False
+    )
+
+    # Both test identities configured, but the actual identity is missing.
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+    assert _is_isolated_execution(isolated=True) is False
+
+    # Both configured and both matching: isolation is verified.
+    assert (
+        _is_isolated_execution(
+            database_url=_TEST_DB, archive_backend=_TestArchive(), isolated=True
+        )
+        is True
+    )
+
+
+def test_flags_reject_mismatched_test_identity(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+
+    class _WrongArchive:
+        bucket = "some-other-bucket"
+
+    assert (
+        _is_isolated_execution(
+            database_url=_TEST_DB, archive_backend=_WrongArchive(), isolated_test=True
+        )
+        is False
+    )
+    assert (
+        _is_isolated_execution(
+            database_url=_PROD_DB,
+            archive_backend=None,
+            isolated=True,
+            isolated_test=True,
+        )
+        is False
+    )
+
+
+def test_flags_allow_resource_free_unit_context_only(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    assert _is_isolated_execution(isolated=True) is True
+    assert _is_isolated_execution(isolated_test=True) is True
+
+
+def test_production_indicators_beat_flags_and_resources(monkeypatch) -> None:
+    from data.acquisition_state import _is_isolated_execution
+
+    _clear_isolation_env(monkeypatch)
+    monkeypatch.setenv("PRODUCTION_DATABASE_URL", _PROD_DB)
+    monkeypatch.setenv("PRODUCTION_R2_BUCKET", _PROD_BUCKET)
+    monkeypatch.setenv("LEAN_TEST_DATABASE_URL", _TEST_DB)
+    monkeypatch.setenv("LEAN_TEST_R2_BUCKET", _TEST_BUCKET)
+
+    class _TestArchive:
+        bucket = _TEST_BUCKET
+
+    assert (
+        _is_isolated_execution(
+            database_url=_TEST_DB, archive_backend=_TestArchive(), isolated=True
+        )
+        is False
+    )
+
+
+# ---------------------------------------------------------------------------
+# SEC discovery runs before database initialization
+# ---------------------------------------------------------------------------
+
+
+def _prepare_env(monkeypatch, tmp_path: Path, name: str):
+    db_file = tmp_path / f"{name}.db"
+    archive_dir = tmp_path / f"{name}_archive"
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{db_file}")
+    monkeypatch.setenv("SEC_USER_AGENT", "TestBot/1.0 test@example.com")
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(archive_dir))
+    return db_file, archive_dir
+
+
+def test_discovery_failure_prevents_database_and_archive_initialization(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The real entry point must stop before schema, archive or ingestion work."""
+    import main
+    import data.acquisition_state as acq
+
+    db_file, archive_dir = _prepare_env(monkeypatch, tmp_path, "fail_closed")
+
+    manager = AcquisitionStateManager(f"sqlite:///{db_file}")
+    manager.record_period_completion("2025-Q1", 1, 1, 0, 0, 0)
+    rows_before = len(manager.get_completed_periods())
+
+    events: list[str] = []
+
+    def fail_discovery(*args, **kwargs):
+        events.append("discovery")
+        raise RuntimeError("SEC index page is unreachable")
+
+    monkeypatch.setattr(acq, "discover_latest_available_sec_period", fail_discovery)
+
+    def fail_init(*args, **kwargs):
+        events.append("initialize_database")
+        raise AssertionError("database initialization must not run before discovery")
+
+    monkeypatch.setattr(acq, "initialize_database", fail_init)
+
+    def fail_archive(*args, **kwargs):
+        events.append("archive")
+        raise AssertionError("the archive backend must not be created before discovery")
+
+    monkeypatch.setattr("archive.get_archive_backend", fail_archive)
+
+    def fail_download(*args, **kwargs):
+        events.append("download")
+        raise AssertionError("no ingestion may start before discovery succeeds")
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", fail_download
+    )
+
+    with pytest.raises(
+        ValueError, match="could not be verified|SEC index discovery failed"
+    ):
+        main.run_historical_acquisition(
+            "2006-Q1", "2006-Q1", reference_period="2006-Q1"
+        )
+
+    assert events == ["discovery"]
+    assert len(manager.get_completed_periods()) == rows_before
+    assert manager.get_completed_periods() == ["2025-Q1"]
+    assert not archive_dir.exists() or list(archive_dir.rglob("*")) == []
+
+
+def test_successful_discovery_initializes_database_and_ingests(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A verified SEC index proceeds through the intended initialization path."""
+    import main
+    import data.acquisition_state as acq
+
+    db_file, archive_dir = _prepare_env(monkeypatch, tmp_path, "success")
+
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        acq, "discover_latest_available_sec_period", lambda *a, **k: "2006-Q1"
+    )
+
+    original_init = acq.initialize_database
+
+    def tracking_init(url):
+        calls.append("initialize_database")
+        return original_init(url)
+
+    monkeypatch.setattr(acq, "initialize_database", tracking_init)
+
+    def mock_download(year, qtr, user_agent, target_path):
+        calls.append("download")
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("test.txt", "data")
+        return target_path
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download
+    )
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+
+    ret = main.run_historical_acquisition(
+        "2006-Q1", "2006-Q1", reference_period="2006-Q1", force=True
+    )
+
+    assert ret == 0
+    assert "initialize_database" in calls
+    assert "download" in calls
+    assert db_file.exists()
+    assert AcquisitionStateManager(f"sqlite:///{db_file}").get_completed_periods() == [
+        "2006-Q1"
+    ]
+    assert list(archive_dir.rglob("*"))

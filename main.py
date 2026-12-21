@@ -172,11 +172,19 @@ def run_historical_acquisition(
     """
     from data.acquisition_state import (
         resolve_retention_reference_period,
+        resolve_sec_index_authority,
         validate_retention_reference_input,
     )
 
     # Validate before any infrastructure, network, archive or database access.
     retention_request = validate_retention_reference_input(reference_period)
+
+    # Resolve genuine SEC index discovery and explicit-quarter equality before
+    # any database schema creation, migration, archive access or ingestion. A
+    # discovery failure stops the run here, before any mutation.
+    discovered_period = resolve_sec_index_authority(
+        retention_request, end_period=end_period
+    )
 
     import hashlib
     import os
@@ -228,6 +236,8 @@ def run_historical_acquisition(
         **archive_kwargs,
     )
 
+    # The database schema and migrations are initialized only after SEC index
+    # authority has been verified.
     state_mgr = AcquisitionStateManager(db_url)
     period_range = state_mgr.parse_period_range(start_period, end_period)
 
@@ -238,6 +248,7 @@ def run_historical_acquisition(
     # authoritative SEC dataset period.
     retention_ref = resolve_retention_reference_period(
         retention_request,
+        discovered_period=discovered_period,
         end_period=end_period,
         database_url=db_url,
         archive_backend=archive_backend,
