@@ -826,3 +826,158 @@ def test_successful_discovery_initializes_database_and_ingests(
         "2006-Q1"
     ]
     assert list(archive_dir.rglob("*"))
+
+
+# ---------------------------------------------------------------------------
+# Acquisition period input is validated before any infrastructure
+# ---------------------------------------------------------------------------
+
+
+def _db_state(db_file: Path):
+    with sqlite3.connect(str(db_file)) as conn:
+        return conn.execute(
+            "SELECT period, status FROM ingestion_state ORDER BY period"
+        ).fetchall()
+
+
+def _guard_infrastructure(monkeypatch, acq, events):
+    """Fail the test if any infrastructure, network or ingestion call is reached."""
+
+    def guard(name):
+        def _fail(*args, **kwargs):
+            events.append(name)
+            raise AssertionError(f"{name} must not run for invalid period input")
+
+        return _fail
+
+    monkeypatch.setattr(acq, "discover_latest_available_sec_period", guard("discovery"))
+    monkeypatch.setattr(acq, "initialize_database", guard("initialize_database"))
+    monkeypatch.setattr("archive.get_archive_backend", guard("archive_backend"))
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", guard("download")
+    )
+    monkeypatch.setattr(
+        "storage.repository.store_bulk_insider_transactions", guard("ingestion")
+    )
+    monkeypatch.setattr("storage.repository.store_provenance", guard("provenance"))
+
+
+@pytest.mark.parametrize(
+    "start_period,end_period,expected",
+    [
+        ("not-a-period", "2006-Q2", "Invalid start_period"),
+        ("2006", "2006-Q2", "Invalid start_period"),
+        ("2006-Q", "2006-Q2", "Invalid start_period"),
+        ("2006-Q0", "2006-Q2", "Invalid start_period"),
+        ("2006-Q5", "2006-Q6", "Invalid start_period"),
+        ("2006-Q1", "2006-Q", "Invalid end_period"),
+        ("2006-Q1", "abcd-Q2", "Invalid end_period"),
+        ("2006-Q1", "2006-Q9", "Invalid end_period"),
+        ("2006-Q1", "2006-Q0", "Invalid end_period"),
+        ("2006-Q3", "2006-Q2", "later than end_period"),
+        ("2026-Q2", "2006-Q1", "later than end_period"),
+        ("", "2006-Q1", "start_period is required"),
+        ("2006-Q1", "   ", "end_period is required"),
+    ],
+)
+def test_invalid_period_inputs_stop_before_infrastructure(
+    monkeypatch, tmp_path: Path, start_period, end_period, expected
+) -> None:
+    """The real entry point rejects bad periods before any side effect."""
+    import main
+    import data.acquisition_state as acq
+
+    db_file, archive_dir = _prepare_env(monkeypatch, tmp_path, "invalid_input")
+    db_url = f"sqlite:///{db_file}"
+    manager = AcquisitionStateManager(db_url)
+    manager.record_period_completion("2025-Q1", 1, 1, 0, 0, 0)
+    rows_before = _db_state(db_file)
+
+    events: list[str] = []
+    _guard_infrastructure(monkeypatch, acq, events)
+
+    with pytest.raises(ValueError, match=expected):
+        main.run_historical_acquisition(
+            start_period, end_period, reference_period="2026-Q2"
+        )
+
+    assert events == []
+    assert _db_state(db_file) == rows_before
+    assert not archive_dir.exists() or list(archive_dir.rglob("*")) == []
+
+
+@pytest.mark.parametrize(
+    "start_period,end_period",
+    [("not-a-period", "2006-Q2"), ("2006-Q3", "2006-Q2")],
+)
+def test_invalid_period_inputs_rejected_before_reference_validation(
+    monkeypatch, tmp_path: Path, start_period, end_period
+) -> None:
+    """Period validation does not depend on a valid reference or SEC discovery."""
+    import main
+
+    events: list[str] = []
+    import data.acquisition_state as acq
+
+    _prepare_env(monkeypatch, tmp_path, "invalid_before_ref")
+    _guard_infrastructure(monkeypatch, acq, events)
+
+    with pytest.raises(ValueError, match="Invalid|later than end_period"):
+        main.run_historical_acquisition(
+            start_period, end_period, reference_period=None
+        )
+
+    assert events == []
+
+
+def test_valid_period_range_still_acquires_every_quarter(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A valid inclusive range keeps working through the real entry point."""
+    import main
+    import data.acquisition_state as acq
+
+    db_file, archive_dir = _prepare_env(monkeypatch, tmp_path, "valid_range")
+    db_url = f"sqlite:///{db_file}"
+
+    calls: list[str] = []
+
+    monkeypatch.setattr(
+        acq, "discover_latest_available_sec_period", lambda *a, **k: "2026-Q2"
+    )
+    original_init = acq.initialize_database
+
+    def tracking_init(url):
+        calls.append("initialize_database")
+        return original_init(url)
+
+    monkeypatch.setattr(acq, "initialize_database", tracking_init)
+
+    def mock_download(year, qtr, user_agent, target_path):
+        calls.append(f"download-{year}-Q{qtr}")
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("test.txt", "data")
+        return target_path
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download
+    )
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+
+    ret = main.run_historical_acquisition(
+        "2006-Q1", "2006-Q3", reference_period="2026-Q2", force=True
+    )
+
+    assert ret == 0
+    assert "initialize_database" in calls
+    assert [c for c in calls if c.startswith("download-")] == [
+        "download-2006-Q1",
+        "download-2006-Q2",
+        "download-2006-Q3",
+    ]
+    assert AcquisitionStateManager(db_url).get_completed_periods() == [
+        "2006-Q1",
+        "2006-Q2",
+        "2006-Q3",
+    ]
+    assert list(archive_dir.rglob("*"))

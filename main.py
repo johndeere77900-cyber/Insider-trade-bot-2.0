@@ -173,10 +173,16 @@ def run_historical_acquisition(
     from data.acquisition_state import (
         resolve_retention_reference_period,
         resolve_sec_index_authority,
+        validate_acquisition_period_range,
         validate_retention_reference_input,
     )
 
-    # Validate before any infrastructure, network, archive or database access.
+    # Validate every acquisition input before any infrastructure, network,
+    # archive or database access. A malformed year, a quarter outside Q1-Q4, or
+    # a start later than the end stops the run here.
+    period_range = validate_acquisition_period_range(start_period, end_period)
+
+    # Validate the retention reference before the same boundaries are crossed.
     retention_request = validate_retention_reference_input(reference_period)
 
     # Resolve genuine SEC index discovery and explicit-quarter equality before
@@ -239,7 +245,6 @@ def run_historical_acquisition(
     # The database schema and migrations are initialized only after SEC index
     # authority has been verified.
     state_mgr = AcquisitionStateManager(db_url)
-    period_range = state_mgr.parse_period_range(start_period, end_period)
 
     retention_years = getattr(settings, "sec_operational_retention_years", 3)
 

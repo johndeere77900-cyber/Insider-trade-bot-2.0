@@ -627,6 +627,47 @@ def period_index(period: str) -> int:
     return int(norm[:4]) * 4 + (int(norm[-1]) - 1)
 
 
+def validate_acquisition_period(period: Optional[str], *, label: str = "period") -> str:
+    """Validate one acquisition period and return its normalized 'YYYY-QX' form.
+
+    This is the single canonical rule for acquisition period input. It rejects a
+    missing value, malformed years, and quarters outside Q1-Q4 before any
+    infrastructure, network, archive or database access.
+    """
+    if period is None or not str(period).strip():
+        raise ValueError(
+            f"{label} is required for historical acquisition. Expected format "
+            "YYYY-Q1, YYYY-Q2, YYYY-Q3, or YYYY-Q4."
+        )
+
+    norm = AcquisitionStateManager.normalize_period(period)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        raise ValueError(
+            f"Invalid {label} '{period}'. Expected format YYYY-Q1, YYYY-Q2, "
+            "YYYY-Q3, or YYYY-Q4."
+        )
+    return norm
+
+
+def validate_acquisition_period_range(
+    start_period: Optional[str], end_period: Optional[str]
+) -> List[Tuple[int, int, str]]:
+    """Validate an inclusive acquisition period range before any infrastructure work.
+
+    Both ends must be valid quarters and the start must not be later than the end.
+    Returns the inclusive list of (year, quarter, period_str) tuples so callers
+    never re-derive the range with a different rule.
+    """
+    start_norm = validate_acquisition_period(start_period, label="start_period")
+    end_norm = validate_acquisition_period(end_period, label="end_period")
+    if period_index(start_norm) > period_index(end_norm):
+        raise ValueError(
+            f"Invalid period range '{start_norm}' to '{end_norm}': start_period is "
+            "later than end_period."
+        )
+    return AcquisitionStateManager.parse_period_range(start_norm, end_norm)
+
+
 def validate_retention_reference_input(reference_period: Optional[str]) -> str:
     """
     Validate the requested retention reference before any infrastructure is touched.
@@ -1103,14 +1144,16 @@ class AcquisitionStateManager:
         Generate a list of (year, quarter, period_str) tuples from start_period to end_period inclusive.
         e.g. ('2006-Q1', '2006-Q3') -> [(2006, 1, '2006-Q1'), (2006, 2, '2006-Q2'), (2006, 3, '2006-Q3')]
         """
-        start_norm = AcquisitionStateManager.normalize_period(start_period)
-        end_norm = AcquisitionStateManager.normalize_period(end_period)
+        start_norm = validate_acquisition_period(start_period, label="start_period")
+        end_norm = validate_acquisition_period(end_period, label="end_period")
+        if period_index(start_norm) > period_index(end_norm):
+            raise ValueError(
+                f"Invalid period range '{start_norm}' to '{end_norm}': start_period "
+                "is later than end_period."
+            )
 
-        try:
-            start_year, start_qtr = int(start_norm[:4]), int(start_norm[-1])
-            end_year, end_qtr = int(end_norm[:4]), int(end_norm[-1])
-        except (ValueError, IndexError) as exc:
-            raise ValueError(f"Invalid period range format: '{start_period}' to '{end_period}'") from exc
+        start_year, start_qtr = int(start_norm[:4]), int(start_norm[-1])
+        end_year, end_qtr = int(end_norm[:4]), int(end_norm[-1])
 
         result = []
         curr_year, curr_qtr = start_year, start_qtr
