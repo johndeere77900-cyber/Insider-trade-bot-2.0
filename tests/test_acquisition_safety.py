@@ -1621,15 +1621,41 @@ def test_sec_provenance_checksum_mismatch_stops_before_r2_upload(tmp_path, monke
 
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+    original_checksum = "0" * 64
     store_provenance(
         db_url,
         record_type="dataset_period",
         record_id=period,
         source="SEC",
         source_reference="url",
-        checksum="0" * 64,
+        checksum=original_checksum,
         validation_status="validated",
     )
+
+    # An existing transaction proves the recovery path does not insert or
+    # modify rows when the recovered SEC ZIP fails the checksum guard.
+    store_bulk_insider_transactions(
+        db_url,
+        [_dummy_transaction("prov_mismatch_existing")],
+        store_raw_payload=False,
+    )
+    from database.connection import connect
+
+    with connect(db_url) as conn:
+        rows_before = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert len(rows_before) == 1
+
+    # Spy on the archive backend write so the test proves no R2 upload happens.
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append((period, content, metadata))
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
 
     downloads = []
     _install_download(monkeypatch, downloads)
@@ -1644,9 +1670,17 @@ def test_sec_provenance_checksum_mismatch_stops_before_r2_upload(tmp_path, monke
         run_historical_acquisition(period, period, reference_period="2026-Q2")
 
     assert len(downloads) == 1
+    assert put_calls == []
     assert archive.exists(period) is False
-    assert get_dataset_period_provenance_checksum(db_url, period) == "0" * 64
-    assert count_records(db_url, "insider_transactions") == 0
+    assert os.path.exists(archive._manifest_path(period)) is False
+    assert get_dataset_period_provenance_checksum(db_url, period) == original_checksum
+    assert state_mgr.get_period_status(period) == "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 1
+    with connect(db_url) as conn:
+        rows_after = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert rows_after == rows_before
 
 
 def test_sec_provenance_missing_checksum_fails_closed(tmp_path, monkeypatch):
