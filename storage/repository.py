@@ -26,6 +26,7 @@ from database.connection import (
     initialize_database,
     is_postgresql_url,
 )
+from archive.interface import ArchiveError
 
 try:
     import psycopg.errors
@@ -50,6 +51,18 @@ ALLOWED_PAYLOAD_TABLES = {
 
 class MarketDataConflictError(ValueError):
     """Raised when an insertion conflicts with an existing different record for the same symbol/date/source."""
+
+
+class ProvenanceChecksumError(ArchiveError, ValueError):
+    """Raised when a completed period's original provenance checksum cannot be protected."""
+
+
+class ProvenanceChecksumMismatchError(ProvenanceChecksumError):
+    """Raised when a newly downloaded SEC ZIP differs from the original Neon provenance checksum."""
+
+
+class ProvenanceChecksumMissingError(ProvenanceChecksumError):
+    """Raised when a completed period has no usable original provenance checksum."""
 
 
 def utc_now() -> str:
@@ -212,6 +225,100 @@ def store_provenance(
         )
 
         connection.commit()
+
+
+def _normalize_provenance_period(period: str) -> str:
+    return str(period).strip().upper()
+
+
+def get_dataset_period_provenance(
+    database_url: str,
+    period: str | None = None,
+    source: str = "SEC",
+    record_type: str = "dataset_period",
+    record_id: str | None = None,
+) -> dict[str, Any] | None:
+    """Return the stored dataset-period provenance row for a period, if any."""
+
+    initialize_database(database_url)
+
+    if record_id is None:
+        record_id = period
+    if record_id is None:
+        raise ValueError("period/record_id is required.")
+
+    norm_period = _normalize_provenance_period(record_id)
+    placeholder = _placeholder(database_url)
+
+    query = f"""
+        SELECT
+            record_type,
+            record_id,
+            source,
+            source_reference,
+            retrieved_at,
+            checksum,
+            validation_status
+        FROM provenance
+        WHERE record_type = {placeholder}
+          AND record_id = {placeholder}
+          AND source = {placeholder}
+    """
+
+    with connect(database_url) as connection:
+        cursor = connection.execute(
+            query,
+            (record_type, norm_period, source),
+        )
+        row = cursor.fetchone()
+
+    if row is None:
+        return None
+
+    return {
+        "record_type": _row_value(row, "record_type", 0),
+        "record_id": _row_value(row, "record_id", 1),
+        "source": _row_value(row, "source", 2),
+        "source_reference": _row_value(row, "source_reference", 3),
+        "retrieved_at": _row_value(row, "retrieved_at", 4),
+        "checksum": _row_value(row, "checksum", 5),
+        "validation_status": _row_value(row, "validation_status", 6),
+    }
+
+
+def get_dataset_period_provenance_checksum(
+    database_url: str,
+    period: str | None = None,
+    source: str = "SEC",
+    record_type: str = "dataset_period",
+    record_id: str | None = None,
+) -> str | None:
+    """Return the original dataset-period provenance checksum, if usable."""
+
+    record = get_dataset_period_provenance(
+        database_url,
+        period=period,
+        source=source,
+        record_type=record_type,
+        record_id=record_id,
+    )
+    if record is None:
+        return None
+
+    checksum = record.get("checksum")
+    if checksum is None:
+        return None
+
+    checksum = str(checksum).strip()
+    return checksum or None
+
+
+# Compatibility aliases for callers and tests that use other names.
+get_original_dataset_period_provenance_checksum = get_dataset_period_provenance_checksum
+get_original_provenance_checksum = get_dataset_period_provenance_checksum
+get_provenance_checksum = get_dataset_period_provenance_checksum
+get_provenance = get_dataset_period_provenance
+get_provenance_record = get_dataset_period_provenance
 
 
 def store_insider_transaction(
