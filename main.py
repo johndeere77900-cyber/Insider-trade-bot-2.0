@@ -166,23 +166,31 @@ def run_historical_acquisition(
     """
     Execute historical SEC dataset acquisition from start_period to end_period
     using temporary disk files and bounded streaming batches to prevent high memory usage.
+
+    The operational retention window is anchored to an explicit reference period.
+    The requested backfill end period never defines that window.
     """
-    import re
+    from data.acquisition_state import (
+        resolve_retention_reference_period,
+        resolve_sec_index_authority,
+        validate_acquisition_period_range,
+        validate_retention_reference_input,
+    )
 
-    if reference_period is None or not str(reference_period).strip():
-        raise ValueError(
-            "reference_period is required for historical acquisition. "
-            "Pass --reference-period using the authoritative SEC dataset "
-            "period that should anchor the operational retention window."
-        )
+    # Validate every acquisition input before any infrastructure, network,
+    # archive or database access. A malformed year, a quarter outside Q1-Q4, or
+    # a start later than the end stops the run here.
+    period_range = validate_acquisition_period_range(start_period, end_period)
 
-    retention_ref = str(reference_period).strip().upper()
+    # Validate the retention reference before the same boundaries are crossed.
+    retention_request = validate_retention_reference_input(reference_period)
 
-    if not re.fullmatch(r"\d{4}-Q[1-4]", retention_ref):
-        raise ValueError(
-            f"Invalid reference_period '{reference_period}'. "
-            "Expected format YYYY-Q1, YYYY-Q2, YYYY-Q3, or YYYY-Q4."
-        )
+    # Resolve genuine SEC index discovery and explicit-quarter equality before
+    # any database schema creation, migration, archive access or ingestion. A
+    # discovery failure stops the run here, before any mutation.
+    discovered_period = resolve_sec_index_authority(
+        retention_request, end_period=end_period
+    )
 
     import hashlib
     import os
@@ -196,7 +204,10 @@ def run_historical_acquisition(
         validate_zip_bytes_for_recovery,
     )
     from config.environment import load_environment
-    from data.acquisition_state import AcquisitionStateManager, get_latest_available_sec_period
+    from data.acquisition_state import (
+        AcquisitionStateManager,
+        get_period_authority_report,
+    )
     from data.sec_dataset_pipeline import (
         build_dataset_url,
         download_dataset_zip_to_file,
@@ -231,10 +242,49 @@ def run_historical_acquisition(
         **archive_kwargs,
     )
 
+    # The database schema and migrations are initialized only after SEC index
+    # authority has been verified.
     state_mgr = AcquisitionStateManager(db_url)
-    period_range = state_mgr.parse_period_range(start_period, end_period)
 
     retention_years = getattr(settings, "sec_operational_retention_years", 3)
+
+    # Resolve the retention reference against authoritative storage. This fails
+    # closed when the reference is missing, malformed, or older than the latest
+    # authoritative SEC dataset period.
+    retention_ref = resolve_retention_reference_period(
+        retention_request,
+        discovered_period=discovered_period,
+        end_period=end_period,
+        database_url=db_url,
+        archive_backend=archive_backend,
+    )
+    authority = get_period_authority_report(db_url, archive_backend)
+    print(
+        "Period authority: SEC dataset index discovery = "
+        f"{authority['latest_available_sec'] or 'none'}; "
+        "latest completed ingestion = "
+        f"{authority['latest_completed_ingestion'] or 'none'}; "
+        "latest archived = "
+        f"{authority['latest_archived'] or 'none'}; "
+        "latest cross-verified local = "
+        f"{authority['latest_cross_verified'] or 'none'}. "
+        "Local ingestion and archive state are evidence only."
+    )
+    print(
+        f"Operational retention reference period: {retention_ref} "
+        f"(retention_years={retention_years})."
+    )
+    if retention_request == "auto":
+        print(
+            "Retention reference source: genuine SEC dataset index discovery "
+            "(reference_period 'auto')."
+        )
+    else:
+        print(
+            "Retention reference source: genuine SEC dataset index discovery; "
+            f"the operator quarter '{retention_request}' matched the discovered "
+            f"latest SEC dataset period '{retention_ref}'."
+        )
 
 
     periods_processed = 0
@@ -600,7 +650,17 @@ def main() -> int:
             ),
         )
         args = parser.parse_args()
-        return run_historical_acquisition(args.start, args.end, batch_size=args.batch_size, force=args.force, reference_period=args.reference_period)
+        try:
+            return run_historical_acquisition(
+                args.start,
+                args.end,
+                batch_size=args.batch_size,
+                force=args.force,
+                reference_period=args.reference_period,
+            )
+        except ValueError as exc:
+            print(f"Historical acquisition configuration error: {exc}", file=sys.stderr)
+            return 2
 
     try:
         settings = load_environment()

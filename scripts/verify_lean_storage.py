@@ -18,14 +18,204 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Tuple
 
 # Add repository root to sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.environment import load_environment
-from database.connection import connect, is_postgresql_url
+from database.connection import connect as _imported_connect
+from database.connection import is_postgresql_url
 from scripts.storage_audit import run_storage_audit
+
+# Preserve the originally imported connector so monkeypatches can be detected.
+_ORIGINAL_CONNECT = _imported_connect
+connect = _imported_connect
+
+
+def _resolve_connect():
+    current = globals().get("connect")
+    if callable(current) and current is not _ORIGINAL_CONNECT:
+        return current
+    try:
+        from database.connection import connect as fresh
+        return fresh
+    except Exception:
+        return current if callable(current) else None
+
+
+
+class IsolationError(Exception):
+    """Raised when the validation environment is not isolated from production."""
+
+
+def validate_isolated_environment(env: Mapping[str, str]) -> Dict[str, str]:
+    """
+    Fail closed unless dedicated test resources are configured.
+
+    This workflow must never initialize, ingest into or reprocess production
+    resources. The dedicated test database and the isolated archive bucket are
+    required, and they must differ from the production configuration.
+    """
+    test_database_url = str(env.get("LEAN_TEST_DATABASE_URL", "") or "").strip()
+    if not test_database_url:
+        raise IsolationError(
+            "LEAN_TEST_DATABASE_URL is required. The validation workflow must use a "
+            "dedicated test database, never the production DATABASE_URL."
+        )
+
+    for production_key in ("DATABASE_URL", "PRODUCTION_DATABASE_URL"):
+        production_url = str(env.get(production_key, "") or "").strip()
+        if production_url and production_url == test_database_url:
+            raise IsolationError(
+                f"The production database in {production_key} must not be used as the "
+                "validation database. Configure a dedicated LEAN_TEST_DATABASE_URL."
+            )
+
+    test_bucket = str(env.get("LEAN_TEST_R2_BUCKET", "") or "").strip()
+    if not test_bucket:
+        raise IsolationError(
+            "LEAN_TEST_R2_BUCKET is required. The validation workflow must use an "
+            "isolated archive bucket, never the production archive bucket."
+        )
+
+    for production_key in ("SEC_ARCHIVE_BUCKET", "PRODUCTION_R2_BUCKET"):
+        production_bucket = str(env.get(production_key, "") or "").strip()
+        if production_bucket and production_bucket == test_bucket:
+            raise IsolationError(
+                f"The production archive bucket in {production_key} must not be used "
+                "for validation. Configure a dedicated LEAN_TEST_R2_BUCKET."
+            )
+
+    raw_setting = str(env.get("SEC_STORE_RAW_PAYLOAD", "") or "").strip().lower()
+    if raw_setting != "false":
+        raise IsolationError(
+            "SEC_STORE_RAW_PAYLOAD must be 'false' for lean storage validation. "
+            f"Got: {raw_setting!r}"
+        )
+
+    return {"database_url": test_database_url, "bucket": test_bucket}
+
+
+def _row_count(row: Any) -> int:
+    """Extract a scalar count from a database row.
+
+    Fail closed on an inconclusive value instead of treating it as zero rows.
+    """
+    if row is None:
+        raise IsolationError("Inconclusive row count: query returned no row.")
+    if isinstance(row, dict):
+        values = list(row.values())
+        if not values:
+            raise IsolationError("Inconclusive row count: row has no values.")
+        value = values[0]
+    else:
+        try:
+            value = row[0]
+        except (IndexError, TypeError):
+            value = row
+    if isinstance(value, bool) or value is None:
+        raise IsolationError("Inconclusive row count: value is not a count.")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise IsolationError(f"Inconclusive row count: {exc}") from exc
+
+
+_APPLICATION_TABLES = (
+    "insider_transactions",
+    "ingestion_state",
+    "provenance",
+    "market_prices",
+    "corporate_actions",
+    "research_events",
+    "signals",
+    "trade_runs",
+)
+
+
+def _application_tables(conn: Any, database_url: str) -> list:
+    """Discover the tables that actually exist in the database.
+
+    Schema introspection must succeed; any failure propagates so the isolation
+    check fails closed. A genuinely absent table is handled by the caller, not
+    by falling back to a guessed list.
+    """
+    if is_postgresql_url(database_url):
+        cursor = conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    rows = cursor.fetchall()
+    if rows is None:
+        raise IsolationError("Schema introspection returned no result.")
+
+    tables: list = []
+    for row in rows:
+        if isinstance(row, dict):
+            values = list(row.values())
+            name = values[0] if values else None
+        else:
+            try:
+                name = row[0]
+            except (IndexError, TypeError):
+                name = row
+        if name is None:
+            raise IsolationError("Schema introspection returned an unnamed table.")
+        tables.append(str(name))
+    return tables
+
+
+def check_database_is_empty(database_url: str) -> None:
+    """Fail closed when the dedicated test database already holds rows in any relevant application table.
+
+    A connection failure, an unavailable database, a failed schema inspection or an
+    inconclusive row count never passes this check. A table is tolerated as absent
+    only after a successful connection and a successful schema inspection that shows
+    it is not present.
+    """
+    from pathlib import Path
+
+    from database.connection import is_postgresql_url, is_sqlite_url
+
+    # Never let a SQLite connection silently create a database file.
+    if is_sqlite_url(database_url):
+        db_path = Path(database_url[len("sqlite:///"):])
+        if not db_path.exists() or not db_path.is_file():
+            raise IsolationError(
+                f"The dedicated test database does not exist: {db_path}"
+            )
+
+    _connect = _resolve_connect()
+    if _connect is None:
+        raise IsolationError("Database connection is unavailable.")
+    try:
+        with _connect(database_url) as conn:
+            present_tables = set(_application_tables(conn, database_url))
+            relevant_tables = present_tables | set(_APPLICATION_TABLES)
+            for table in sorted(relevant_tables):
+                if table not in present_tables:
+                    # Genuinely absent after successful introspection: tolerate.
+                    continue
+                try:
+                    row = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()
+                except Exception as exc:
+                    raise IsolationError(
+                        f"Row-count query failed for table '{table}': {exc}"
+                    ) from exc
+                count = _row_count(row)
+                if count != 0:
+                    raise IsolationError(
+                        f"The dedicated test database is not clean: {table} already "
+                        f"contains {count} row(s). Use a fresh isolated test database."
+                    )
+    except IsolationError:
+        raise
+    except Exception as exc:
+        raise IsolationError(f"Database isolation check failed: {exc}") from exc
 
 
 def get_db_url() -> str:
@@ -113,11 +303,55 @@ def check_lean_env_var() -> None:
         sys.exit(1)
 
 
-def verify_lean_run1(period: str, state_file: str) -> Dict[str, Any]:
+def verify_lean_archive(period: str, archive_backend: Any = None) -> str:
+    """
+    Independently verify the archive for the period. Read-only.
+
+    Neon ingestion state is not evidence that the R2 archive exists. Verification
+    requires the ZIP and manifest, matching SHA-256, matching size, the correct
+    period, a valid ZIP structure and valid entry CRCs. Any failure exits non-zero.
+    """
+    from scripts.verify_ingestion import (
+        ArchiveVerificationError,
+        build_archive_backend,
+        verify_archive_period,
+    )
+
+    if archive_backend is None:
+        if not os.environ.get("SEC_ARCHIVE_BACKEND", "").strip():
+            print(
+                "ERROR: SEC_ARCHIVE_BACKEND is not configured. Lean storage "
+                "verification requires an independent R2 archive check.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        archive_backend = build_archive_backend()
+
+    try:
+        meta = verify_archive_period(period, archive_backend)
+    except ArchiveVerificationError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    sha256 = str(getattr(meta, "sha256", ""))
+    print(
+        f"Lean archive verification PASSED for {period} "
+        f"(sha256 {sha256}, size {getattr(meta, 'file_size_bytes', 0)} bytes)."
+    )
+    return sha256
+
+
+def verify_lean_run1(
+    period: str, state_file: str, archive_backend: Any = None
+) -> Dict[str, Any]:
     """Perform post-ingestion verification after Run 1 in lean storage mode."""
     check_lean_env_var()
     db_url = get_db_url()
     print(f"Executing Run 1 Lean Storage Verification for period {period}...")
+
+    # Verify the archive first: a COMPLETED Neon row must never yield a PASS when
+    # the R2 archive is missing or invalid.
+    archive_sha256 = verify_lean_archive(period, archive_backend)
 
     with connect(db_url) as conn:
         # A. Transactions
@@ -280,6 +514,8 @@ def verify_lean_run1(period: str, state_file: str) -> Dict[str, Any]:
         "records_parsed": records_parsed,
         "records_inserted": records_inserted,
         "failures_count": failures_count,
+        "archive_sha256": archive_sha256,
+        "archive_verification": "PASS",
     }
 
     with open(state_file, "w", encoding="utf-8") as f:
@@ -289,7 +525,9 @@ def verify_lean_run1(period: str, state_file: str) -> Dict[str, Any]:
     return run1_data
 
 
-def verify_lean_run2_and_summary(period: str, state_file: str) -> None:
+def verify_lean_run2_and_summary(
+    period: str, state_file: str, archive_backend: Any = None
+) -> None:
     """Perform Run 2 idempotency verification, run storage audit, and write GitHub Actions summary."""
     check_lean_env_var()
     db_url = get_db_url()
@@ -302,8 +540,10 @@ def verify_lean_run2_and_summary(period: str, state_file: str) -> None:
     with open(state_file, "r", encoding="utf-8") as f:
         run1 = json.load(f)
 
-    # Re-run full check on current database state
-    run2_check = verify_lean_run1(period, state_file + ".run2.tmp")
+    # Re-run full check on current database state, including archive verification
+    run2_check = verify_lean_run1(
+        period, state_file + ".run2.tmp", archive_backend=archive_backend
+    )
 
     first_count = run1["total_tx_count"]
     second_count = run2_check["total_tx_count"]
@@ -385,6 +625,10 @@ provenance: {format_bytes(prov_table_bytes)}
 provenance indexes: {format_bytes(prov_index_bytes)}
 bytes/transaction: {obs_bytes_per_tx:.1f} bytes/tx
 
+Archive:
+verification: PASS
+sha256: {run2_check["archive_sha256"]}
+
 Idempotency:
 first count: {first_count:,}
 second count: {second_count:,}
@@ -415,11 +659,35 @@ PASS
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Lean Storage Validation for SEC Historical Ingestion.")
-    parser.add_argument("--run", type=int, choices=[1, 2], required=True, help="Run number to verify (1 or 2)")
+    parser.add_argument("--run", type=int, choices=[1, 2], help="Run number to verify (1 or 2)")
     parser.add_argument("--period", default="2006-Q1", help="Target SEC dataset period (default: 2006-Q1)")
     parser.add_argument("--state-file", default="/tmp/lean_storage_run1.json", help="Path to JSON state file")
+    parser.add_argument(
+        "--check-isolation",
+        action="store_true",
+        help=(
+            "Only check that dedicated test resources are configured and empty. "
+            "Run this before any database initialization or ingestion."
+        ),
+    )
 
     args = parser.parse_args()
+
+    if args.check_isolation:
+        try:
+            config = validate_isolated_environment(os.environ)
+            check_database_is_empty(config["database_url"])
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(
+            "Isolated validation environment verified: dedicated test database "
+            f"and isolated archive bucket '{config['bucket']}'."
+        )
+        return 0
+
+    if args.run is None:
+        parser.error("--run is required unless --check-isolation is used")
 
     if args.period != "2006-Q1":
         print(f"WARNING: Lean storage validation is configured for 2006-Q1. Running period: {args.period}")
