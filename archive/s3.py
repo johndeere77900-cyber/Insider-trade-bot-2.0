@@ -9,6 +9,7 @@ import json
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlsplit
 
 from archive.interface import (
     ArchiveError,
@@ -69,6 +70,58 @@ class S3SECArchive(SECArchiveInterface):
         self.prefix = p
 
         self._endpoint_url = endpoint_url or os.getenv("SEC_ARCHIVE_ENDPOINT_URL")
+
+        # A configured object-storage endpoint must identify only the service
+        # host. Bucket names or other object keys belong in ``bucket`` and
+        # ``prefix``, not in the endpoint URL. Reject malformed or suffixed
+        # endpoints here, before any client or network operation is created.
+        if self._endpoint_url is not None and self._endpoint_url != "":
+            if not isinstance(self._endpoint_url, str):
+                raise ArchiveError(
+                    "Invalid S3 archive endpoint URL: it must be a text URL "
+                    "containing only an HTTPS scheme and hostname, with no path, "
+                    "query string, or fragment."
+                )
+            # Reject empty/whitespace-only configuration explicitly instead of
+            # silently treating it as an absent endpoint.
+            if self._endpoint_url.strip() == "":
+                raise ArchiveError(
+                    "Invalid S3 archive endpoint URL: it must not be empty or "
+                    "whitespace-only; provide an HTTPS endpoint URL with a "
+                    "hostname, or leave it unset for the AWS S3 default. "
+                    "Received " + repr(self._endpoint_url) + "."
+                )
+            try:
+                parsed_endpoint = urlsplit(self._endpoint_url)
+            except Exception as exc:  # malformed URL parsing (e.g. bad IPv6)
+                raise ArchiveError(
+                    "Invalid S3 archive endpoint URL: could not parse the "
+                    "endpoint URL (malformed URL, possibly an invalid IPv6 "
+                    "authority). It must contain only an HTTPS scheme and "
+                    "hostname, with no path, query string, or fragment. "
+                    "Received " + repr(self._endpoint_url) + f": {exc}"
+                ) from exc
+            if (
+                parsed_endpoint.scheme.lower() != "https"
+                or not parsed_endpoint.hostname
+                or parsed_endpoint.path != ""
+                or parsed_endpoint.query != ""
+                or parsed_endpoint.fragment != ""
+                or parsed_endpoint.username is not None
+                or parsed_endpoint.password is not None
+            ):
+                raise ArchiveError(
+                    "Invalid S3 archive endpoint URL: it must contain only an "
+                    "HTTPS scheme and hostname, with no path, query string, or "
+                    "fragment (for example, "
+                    "'https://<account>.r2.cloudflarestorage.com'). Received "
+                    f"scheme={parsed_endpoint.scheme!r}, "
+                    f"hostname={parsed_endpoint.hostname!r}, "
+                    f"path={parsed_endpoint.path!r}, "
+                    f"query={parsed_endpoint.query!r}, "
+                    f"fragment={parsed_endpoint.fragment!r}."
+                )
+
         self._region_name = region_name or os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULTREGION") or "auto"
         self._aws_access_key_id = aws_access_key_id or os.getenv("AWS_ACCESS_KEY_ID")
         self._aws_secret_access_key = aws_secret_access_key or os.getenv("AWS_SECRET_ACCESS_KEY")

@@ -1147,3 +1147,185 @@ def test_s3_concurrent_zip_race_valid_same_content_recovers(tmp_path) -> None:
     assert f"sec-archives/{period}.json" in store
     assert deletes == []
     assert backend.exists(period) is True
+
+
+def test_s3_endpoint_url_valid_host_only_accepted() -> None:
+    backend = S3SECArchive(
+        bucket="bucket",
+        endpoint_url="https://account.r2.cloudflarestorage.com",
+    )
+
+    assert backend._endpoint_url == "https://account.r2.cloudflarestorage.com"
+
+
+def test_s3_endpoint_url_rejects_bucket_name_path_suffix() -> None:
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/bucket-name",
+        )
+
+
+def test_s3_endpoint_url_rejects_other_non_empty_paths() -> None:
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/sec-archives/",
+        )
+
+
+def test_s3_endpoint_url_rejects_query_strings() -> None:
+    with pytest.raises(ArchiveError, match="query"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com?bucket=bucket",
+        )
+
+
+def test_s3_endpoint_url_rejects_fragments() -> None:
+    with pytest.raises(ArchiveError, match="fragment"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com#fragment",
+        )
+
+
+def test_s3_endpoint_url_rejects_missing_hostname() -> None:
+    with pytest.raises(ArchiveError, match="hostname"):
+        S3SECArchive(bucket="bucket", endpoint_url="https:///bucket-name")
+
+
+def test_s3_endpoint_url_rejects_invalid_format() -> None:
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url="not-a-url")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url="http://account.r2.cloudflarestorage.com")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url=123)  # type: ignore[arg-type]
+
+
+def test_s3_endpoint_url_invalid_fails_before_network_request() -> None:
+    class NoNetworkS3Client:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"unexpected S3 client call: {name}")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/bucket-name",
+            s3_client=NoNetworkS3Client(),
+        )
+
+
+def test_s3_endpoint_url_environment_value_is_validated(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "SEC_ARCHIVE_ENDPOINT_URL",
+        "https://account.r2.cloudflarestorage.com/bucket-name",
+    )
+
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(bucket="bucket")
+
+
+def test_s3_backend_initialization_without_endpoint_remains_compatible() -> None:
+    backend = S3SECArchive(bucket="bucket", s3_client=object())
+
+    assert backend._endpoint_url is None
+    assert backend.bucket == "bucket"
+
+
+def test_s3_list_propagates_listing_failures() -> None:
+    class FailingPaginator:
+        def paginate(self, Bucket: str, Prefix: str):
+            raise Exception("NoSuchKey The specified key does not exist.")
+
+    class FailingS3Client:
+        def get_paginator(self, operation_name: str) -> FailingPaginator:
+            return FailingPaginator()
+
+    backend = S3SECArchive(bucket="bucket", s3_client=FailingS3Client())
+
+    with pytest.raises(ArchiveError, match="NoSuchKey"):
+        backend.list()
+
+
+def test_s3_endpoint_url_rejects_whitespace_only_strings() -> None:
+    for endpoint in ("   ", "\t", "  \t  ", "\n"):
+        with pytest.raises(ArchiveError):
+            S3SECArchive(bucket="bucket", endpoint_url=endpoint)
+
+
+def test_s3_endpoint_url_rejects_whitespace_only_environment_value(monkeypatch) -> None:
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", "   ")
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket")
+
+
+def test_s3_endpoint_url_rejects_malformed_ipv6_authority() -> None:
+    for endpoint in ("https://[::1", "https://[::g]", "https://[", "https://[]"):
+        with pytest.raises(ArchiveError):
+            S3SECArchive(bucket="bucket", endpoint_url=endpoint)
+
+
+def test_s3_endpoint_url_valid_host_only_https_accepted() -> None:
+    for endpoint in (
+        "https://account.r2.cloudflarestorage.com",
+        "https://s3.amazonaws.com",
+        "https://my-bucket.s3.us-east-1.amazonaws.com",
+    ):
+        backend = S3SECArchive(bucket="bucket", endpoint_url=endpoint)
+        assert backend._endpoint_url == endpoint
+
+
+def test_s3_endpoint_url_missing_preserves_aws_default_behavior() -> None:
+    backend = S3SECArchive(bucket="bucket")
+    assert not backend._endpoint_url
+    backend2 = S3SECArchive(bucket="bucket", endpoint_url="")
+    assert not backend2._endpoint_url
+
+
+def test_s3_endpoint_url_missing_preserves_aws_default_environment(monkeypatch) -> None:
+    monkeypatch.delenv("SEC_ARCHIVE_ENDPOINT_URL", raising=False)
+    backend = S3SECArchive(bucket="bucket")
+    assert not backend._endpoint_url
+
+
+def test_s3_endpoint_url_invalid_fails_before_s3_client_creation(monkeypatch) -> None:
+    import boto3
+
+    calls = {"count": 0}
+
+    def fake_client(*args: object, **kwargs: object) -> object:
+        calls["count"] += 1
+        raise AssertionError(
+            "boto3.client must not be invoked for invalid endpoint configuration"
+        )
+
+    # Spy on the actual factory used by archive.s3 (boto3.client). If endpoint
+    # validation were moved after client creation, this spy would be invoked and
+    # the assertions below would fail.
+    monkeypatch.setattr(boto3, "client", fake_client)
+
+    invalid_endpoints = ("   ", "\t", "https://[::1", "https://example.com/bucket", "http://example.com", "not-a-url", 123)
+    for endpoint in invalid_endpoints:
+        with pytest.raises(ArchiveError) as exc_info:
+            S3SECArchive(
+                bucket="bucket",
+                endpoint_url=endpoint,  # type: ignore[arg-type]
+            )
+        assert exc_info.type is ArchiveError
+
+    assert calls["count"] == 0
+
+
+def test_s3_endpoint_url_whitespace_and_ipv6_fail_before_network(monkeypatch) -> None:
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", "https://[::1")
+
+    class NoNetworkS3Client:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"unexpected S3 client call: {name}")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", s3_client=NoNetworkS3Client())
