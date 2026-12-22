@@ -1147,3 +1147,105 @@ def test_s3_concurrent_zip_race_valid_same_content_recovers(tmp_path) -> None:
     assert f"sec-archives/{period}.json" in store
     assert deletes == []
     assert backend.exists(period) is True
+
+
+def test_s3_endpoint_url_valid_host_only_accepted() -> None:
+    backend = S3SECArchive(
+        bucket="bucket",
+        endpoint_url="https://account.r2.cloudflarestorage.com",
+    )
+
+    assert backend._endpoint_url == "https://account.r2.cloudflarestorage.com"
+
+
+def test_s3_endpoint_url_rejects_bucket_name_path_suffix() -> None:
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/bucket-name",
+        )
+
+
+def test_s3_endpoint_url_rejects_other_non_empty_paths() -> None:
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/sec-archives/",
+        )
+
+
+def test_s3_endpoint_url_rejects_query_strings() -> None:
+    with pytest.raises(ArchiveError, match="query"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com?bucket=bucket",
+        )
+
+
+def test_s3_endpoint_url_rejects_fragments() -> None:
+    with pytest.raises(ArchiveError, match="fragment"):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com#fragment",
+        )
+
+
+def test_s3_endpoint_url_rejects_missing_hostname() -> None:
+    with pytest.raises(ArchiveError, match="hostname"):
+        S3SECArchive(bucket="bucket", endpoint_url="https:///bucket-name")
+
+
+def test_s3_endpoint_url_rejects_invalid_format() -> None:
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url="not-a-url")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url="http://account.r2.cloudflarestorage.com")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(bucket="bucket", endpoint_url=123)  # type: ignore[arg-type]
+
+
+def test_s3_endpoint_url_invalid_fails_before_network_request() -> None:
+    class NoNetworkS3Client:
+        def __getattr__(self, name: str) -> object:
+            raise AssertionError(f"unexpected S3 client call: {name}")
+
+    with pytest.raises(ArchiveError):
+        S3SECArchive(
+            bucket="bucket",
+            endpoint_url="https://account.r2.cloudflarestorage.com/bucket-name",
+            s3_client=NoNetworkS3Client(),
+        )
+
+
+def test_s3_endpoint_url_environment_value_is_validated(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "SEC_ARCHIVE_ENDPOINT_URL",
+        "https://account.r2.cloudflarestorage.com/bucket-name",
+    )
+
+    with pytest.raises(ArchiveError, match="path"):
+        S3SECArchive(bucket="bucket")
+
+
+def test_s3_backend_initialization_without_endpoint_remains_compatible() -> None:
+    backend = S3SECArchive(bucket="bucket", s3_client=object())
+
+    assert backend._endpoint_url is None
+    assert backend.bucket == "bucket"
+
+
+def test_s3_list_propagates_listing_failures() -> None:
+    class FailingPaginator:
+        def paginate(self, Bucket: str, Prefix: str):
+            raise Exception("NoSuchKey The specified key does not exist.")
+
+    class FailingS3Client:
+        def get_paginator(self, operation_name: str) -> FailingPaginator:
+            return FailingPaginator()
+
+    backend = S3SECArchive(bucket="bucket", s3_client=FailingS3Client())
+
+    with pytest.raises(ArchiveError, match="NoSuchKey"):
+        backend.list()
