@@ -207,6 +207,7 @@ def run_historical_acquisition(
         ArchiveNotFoundError,
         get_archive_backend,
         validate_zip_bytes_for_recovery,
+        validate_zip_file_for_acquisition,
     )
     from config.environment import load_environment
     from data.acquisition_state import (
@@ -359,27 +360,30 @@ def run_historical_acquisition(
 
         print(f"Processing period {period_str}...")
 
-        # Create temporary file for working ZIP archive
-        temp_fd, temp_zip_path = tempfile.mkstemp(suffix=".zip", prefix=f"sec_{period_str}_")
-        os.close(temp_fd)
-
-        # For a completed period whose archive must be recovered, protect the
-        # original Neon provenance checksum before any replacement archive is
-        # processed. A missing checksum fails closed and requires manual
-        # reconciliation; a checksum is compared with the newly downloaded SEC
-        # ZIP before any R2 upload or provenance mutation.
-        original_provenance_checksum = None
-        if archive_reacquire_only:
-            original_provenance_checksum = (
-                get_dataset_period_provenance_checksum(db_url, period_str)
-            )
-            if not original_provenance_checksum:
-                raise ProvenanceChecksumMissingError(
-                    f"Period {period_str}: no usable original provenance "
-                    "checksum found in Neon; manual reconciliation is required."
-                )
-
+        # The temporary ZIP is created inside the guarded block so that every exit
+        # path, including a missing or mismatching provenance checksum, removes it.
+        temp_zip_path = None
         try:
+            # Create temporary file for working ZIP archive
+            temp_fd, temp_zip_path = tempfile.mkstemp(suffix=".zip", prefix=f"sec_{period_str}_")
+            os.close(temp_fd)
+
+            # For a completed period whose archive must be recovered, protect the
+            # original Neon provenance checksum before any replacement archive is
+            # processed. A missing checksum fails closed and requires manual
+            # reconciliation; a checksum is compared with the newly downloaded SEC
+            # ZIP before any R2 upload or provenance mutation.
+            original_provenance_checksum = None
+            if archive_reacquire_only:
+                original_provenance_checksum = (
+                    get_dataset_period_provenance_checksum(db_url, period_str)
+                )
+                if not original_provenance_checksum:
+                    raise ProvenanceChecksumMissingError(
+                        f"Period {period_str}: no usable original provenance "
+                        "checksum found in Neon; manual reconciliation is required."
+                    )
+
             dataset_url = build_dataset_url(year, qtr)
 
             # Step 1: Reuse existing intact archive or recover incomplete archive or download anew
@@ -477,9 +481,12 @@ def run_historical_acquisition(
                     download_dataset_zip_to_file(year, qtr, user_agent=user_agent, target_path=temp_zip_path)
                     periods_downloaded += 1
 
-                # ZIP Validation
-                if not zipfile.is_zipfile(temp_zip_path):
-                    raise ValueError(f"Downloaded file for period {period_str} is not a valid ZIP archive.")
+                # ZIP Validation must happen before the first immutable archive
+                # write. is_zipfile() only proves that a ZIP structure exists, so
+                # the ZIP is opened, required to be non-empty, and every entry CRC
+                # is tested here. A corrupt download never reaches R2, the archive
+                # manifest, provenance or ingestion.
+                validate_zip_file_for_acquisition(temp_zip_path, period_str)
 
                 # SHA-256 calculation
                 hasher = hashlib.sha256()
@@ -621,7 +628,11 @@ def run_historical_acquisition(
             )
 
         except (SECDatasetDownloadError, SECDatasetError, zipfile.BadZipFile, ValueError) as exc:
-            if isinstance(exc, ProvenanceChecksumMismatchError):
+            if isinstance(
+                exc, (ProvenanceChecksumMismatchError, ProvenanceChecksumMissingError)
+            ):
+                # Provenance failures are fatal for the run and must never be
+                # downgraded to a recoverable FAILED period.
                 raise
             total_failures += 1
             if archive_reacquire_only:
@@ -646,7 +657,7 @@ def run_historical_acquisition(
 
         finally:
             # Always clean up temporary ZIP file from disk
-            if os.path.exists(temp_zip_path):
+            if temp_zip_path is not None and os.path.exists(temp_zip_path):
                 try:
                     os.remove(temp_zip_path)
                 except OSError:

@@ -18,6 +18,8 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Union
 
+from os import PathLike
+
 _SHA256_PATTERN = re.compile(r"[0-9a-f]{64}")
 
 
@@ -192,6 +194,33 @@ def validate_manifest_for_recovery(
         )
 
 
+_ZIP_READ_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    zlib.error,
+    EOFError,
+    OSError,
+    ValueError,
+    RuntimeError,
+    NotImplementedError,
+)
+
+
+def _zip_entry_defect(zf: zipfile.ZipFile) -> Optional[str]:
+    """
+    Return why an open ZIP is not fully usable, or None when every entry is valid.
+
+    The single shared contract for both recovery and fresh-download validation: the
+    ZIP must contain at least one entry and every entry must pass the CRC test.
+    """
+    if not zf.namelist():
+        return "the archive contains no entries"
+    bad_entry = zf.testzip()
+    if bad_entry is not None:
+        return f"CRC check failed for entry {bad_entry!r}"
+    return None
+
+
 def validate_zip_bytes_for_recovery(raw: bytes, period: str) -> None:
     """
     Validate an orphan ZIP's structure and every entry CRC before recovery.
@@ -216,23 +245,46 @@ def validate_zip_bytes_for_recovery(raw: bytes, period: str) -> None:
 
     try:
         with zipfile.ZipFile(io.BytesIO(bytes(raw))) as zf:
-            if not zf.namelist():
-                _fail("the archive contains no entries")
-            bad_entry = zf.testzip()
-            if bad_entry is not None:
-                _fail(f"CRC check failed for entry {bad_entry!r}")
+            defect = _zip_entry_defect(zf)
+            if defect is not None:
+                _fail(defect)
     except ArchiveIntegrityError:
         raise
-    except (
-        zipfile.BadZipFile,
-        zipfile.LargeZipFile,
-        zlib.error,
-        EOFError,
-        OSError,
-        ValueError,
-        RuntimeError,
-        NotImplementedError,
-    ) as exc:
+    except _ZIP_READ_ERRORS as exc:
+        _fail(str(exc), exc)
+
+
+def validate_zip_file_for_acquisition(path: Union[str, PathLike[str]], period: str) -> None:
+    """
+    Validate a freshly downloaded SEC ZIP file before any immutable persistence.
+
+    Applies the same contract as validate_zip_bytes_for_recovery(): the ZIP must
+    open, contain at least one entry, and pass ZipFile.testzip() for every entry so
+    CRC failures, decompression errors and unreadable entries are caught. Any
+    failure raises ArchiveIntegrityError. The caller must stop before uploading to
+    R2 and before writing a manifest or provenance.
+    """
+    norm_period = str(period).strip().upper()
+
+    def _fail(detail: str, exc: Optional[BaseException] = None) -> None:
+        error = ArchiveIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': the "
+            f"downloaded ZIP is an invalid or unreadable ZIP ({detail}). Nothing was "
+            "uploaded, no manifest or provenance was written, and no ingestion state "
+            "was changed. Operator action is required."
+        )
+        if exc is not None:
+            raise error from exc
+        raise error
+
+    try:
+        with zipfile.ZipFile(path) as zf:
+            defect = _zip_entry_defect(zf)
+            if defect is not None:
+                _fail(defect)
+    except ArchiveIntegrityError:
+        raise
+    except _ZIP_READ_ERRORS as exc:
         _fail(str(exc), exc)
 
 

@@ -1896,3 +1896,140 @@ def test_sec_provenance_matching_checksum_preserves_original_provenance(tmp_path
     assert archive.exists(period) is True
     assert get_dataset_period_provenance_checksum(db_url, period) == expected_hash
     assert count_records(db_url, "insider_transactions") == 0
+
+
+def _spy_mkstemp(monkeypatch):
+    """Record every temporary file the acquisition creates."""
+    import tempfile as tempfile_module
+
+    created = []
+    original_mkstemp = tempfile_module.mkstemp
+
+    def spy_mkstemp(*args, **kwargs):
+        fd, path = original_mkstemp(*args, **kwargs)
+        created.append(path)
+        return fd, path
+
+    monkeypatch.setattr(tempfile_module, "mkstemp", spy_mkstemp)
+    return created
+
+
+def _run_fresh_download_with_payload(tmp_path, monkeypatch, name, payload):
+    """Run a forced fresh download of the given bytes and prove nothing was persisted."""
+    from database.connection import connect
+
+    db_url, archive = _env(tmp_path, monkeypatch, name)
+    period = "2024-Q1"
+
+    store_bulk_insider_transactions(
+        db_url,
+        [_dummy_transaction(f"{name}_existing")],
+        store_raw_payload=False,
+    )
+    with connect(db_url) as conn:
+        rows_before = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert len(rows_before) == 1
+
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append((period, content, metadata))
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
+
+    downloads = []
+
+    def mock_download(year, qtr, user_agent, target_path):
+        downloads.append((year, qtr))
+        with open(target_path, "wb") as f:
+            f.write(payload)
+        return target_path
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download
+    )
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run")),
+    )
+
+    temp_files = _spy_mkstemp(monkeypatch)
+
+    with pytest.raises(ArchiveIntegrityError, match="invalid or unreadable ZIP"):
+        run_historical_acquisition(
+            period, period, reference_period="2026-Q2", force=True
+        )
+
+    assert downloads == [(2024, 1)]
+    assert put_calls == []
+    assert archive.exists(period) is False
+    assert archive.is_incomplete(period) is False
+    assert os.path.exists(archive._manifest_path(period)) is False
+    assert get_dataset_period_provenance_checksum(db_url, period) is None
+    assert AcquisitionStateManager(db_url).get_period_status(period) != "COMPLETED"
+    assert count_records(db_url, "insider_transactions") == 1
+    with connect(db_url) as conn:
+        rows_after = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert rows_after == rows_before
+    assert temp_files
+    assert all(not os.path.exists(path) for path in temp_files)
+
+
+def test_fresh_download_crc_corrupt_zip_fails_before_r2_upload(tmp_path, monkeypatch):
+    """A downloaded ZIP that fails entry CRC validation never reaches R2 or ingestion."""
+    payload = _corrupt_crc_zip_bytes()
+    assert zipfile.is_zipfile(io.BytesIO(payload)) is True
+
+    _run_fresh_download_with_payload(tmp_path, monkeypatch, "fresh_crc", payload)
+
+
+def test_fresh_download_empty_zip_fails_before_r2_upload(tmp_path, monkeypatch):
+    """An empty downloaded ZIP is rejected before any immutable write."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w"):
+        pass
+    payload = buf.getvalue()
+
+    _run_fresh_download_with_payload(tmp_path, monkeypatch, "fresh_empty", payload)
+
+
+def test_fresh_download_malformed_zip_fails_before_r2_upload(tmp_path, monkeypatch):
+    """Bytes that are not a ZIP are rejected before any immutable write."""
+    _run_fresh_download_with_payload(
+        tmp_path, monkeypatch, "fresh_malformed", b"NOT A ZIP FILE"
+    )
+
+
+def test_missing_provenance_checksum_cleans_up_temp_zip(tmp_path, monkeypatch):
+    """The temporary ZIP is removed when the original provenance checksum is missing."""
+    db_url, archive = _env(tmp_path, monkeypatch, "prov_missing_cleanup")
+    period = "2024-Q1"
+
+    AcquisitionStateManager(db_url).record_period_completion(
+        period, 1, 1, 0, 0, 0, status="COMPLETED"
+    )
+
+    downloads = []
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file",
+        lambda *a, **k: downloads.append(1),
+    )
+
+    temp_files = _spy_mkstemp(monkeypatch)
+
+    from main import ProvenanceChecksumMissingError
+
+    with pytest.raises(ProvenanceChecksumMissingError, match="manual reconciliation"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert downloads == []
+    assert archive.exists(period) is False
+    assert count_records(db_url, "insider_transactions") == 0
+    assert temp_files
+    assert all(not os.path.exists(path) for path in temp_files)
