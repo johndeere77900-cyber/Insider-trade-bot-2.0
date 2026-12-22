@@ -809,7 +809,7 @@ def test_completed_neon_period_with_missing_r2_archive_reacquires_without_reinse
 
 
 def test_completed_neon_period_with_valid_r2_archive_skips(tmp_path, monkeypatch):
-    """Neon is COMPLETED and a valid archive exists: skip with no download and no insert."""
+    """Complete archive plus matching provenance checksum: skip with no mutation."""
     db_url, archive = _env(tmp_path, monkeypatch, "valid_r2")
     period = "2024-Q1"
 
@@ -818,9 +818,27 @@ def test_completed_neon_period_with_valid_r2_archive_skips(tmp_path, monkeypatch
         zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
     archive.put(period, str(zip_file))
     meta = archive.metadata(period)
+    store_provenance(
+        db_url,
+        record_type="dataset_period",
+        record_id=period,
+        source="SEC",
+        source_reference="url",
+        checksum=meta.sha256,
+        validation_status="validated",
+    )
 
     state_mgr = AcquisitionStateManager(db_url)
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append(period)
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
 
     downloads = []
     _install_download(monkeypatch, downloads)
@@ -832,9 +850,146 @@ def test_completed_neon_period_with_valid_r2_archive_skips(tmp_path, monkeypatch
     assert run_historical_acquisition(period, period, reference_period="2026-Q2") == 0
 
     assert len(downloads) == 0
+    assert put_calls == []
     assert archive.checksum(period) == meta.sha256
+    assert get_dataset_period_provenance_checksum(db_url, period) == meta.sha256
     assert state_mgr.get_period_status(period) == "COMPLETED"
     assert count_records(db_url, "insider_transactions") == 0
+
+
+def _seed_completed_period_with_archive(tmp_path, monkeypatch, name, checksum):
+    """Create a complete verified archive for a COMPLETED period and optional provenance."""
+    db_url, archive = _env(tmp_path, monkeypatch, name)
+    period = "2024-Q1"
+
+    zip_file = tmp_path / f"{name}.zip"
+    with zipfile.ZipFile(zip_file, "w") as zf:
+        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+    archive.put(period, str(zip_file))
+    meta = archive.metadata(period)
+
+    state_mgr = AcquisitionStateManager(db_url)
+    state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
+
+    if checksum is not None:
+        store_provenance(
+            db_url,
+            record_type="dataset_period",
+            record_id=period,
+            source="SEC",
+            source_reference="url",
+            checksum=checksum,
+            validation_status="validated",
+        )
+
+    store_bulk_insider_transactions(
+        db_url,
+        [_dummy_transaction(f"{name}_existing")],
+        store_raw_payload=False,
+    )
+    return db_url, archive, period, meta
+
+
+def test_completed_period_archive_mismatching_provenance_fails_closed(tmp_path, monkeypatch):
+    """A complete archive that does not match Neon provenance must not be skipped."""
+    db_url, archive, period, meta = _seed_completed_period_with_archive(
+        tmp_path, monkeypatch, "skip_mismatch", "f" * 64
+    )
+    other_checksum = "f" * 64
+    assert other_checksum != meta.sha256
+
+    from database.connection import connect
+
+    with connect(db_url) as conn:
+        rows_before = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    archive_bytes_before = archive.get(period)
+    manifest_before = archive.metadata(period)
+
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append(period)
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
+
+    downloads = []
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file",
+        lambda *a, **k: downloads.append(1) or (_ for _ in ()).throw(AssertionError("download must not run")),
+    )
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.parse_dataset_zip",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("parse must not run")),
+    )
+
+    from main import ProvenanceChecksumMismatchError
+
+    with pytest.raises(ProvenanceChecksumMismatchError, match="checksum mismatch"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert put_calls == []
+    assert archive.get(period) == archive_bytes_before
+    assert archive.metadata(period) == manifest_before
+    assert get_dataset_period_provenance_checksum(db_url, period) == other_checksum
+    assert AcquisitionStateManager(db_url).get_period_status(period) == "COMPLETED"
+    with connect(db_url) as conn:
+        rows_after = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert rows_after == rows_before
+
+
+def test_completed_period_archive_missing_provenance_fails_closed(tmp_path, monkeypatch):
+    """A complete archive with no original Neon checksum must not be skipped."""
+    db_url, archive, period, meta = _seed_completed_period_with_archive(
+        tmp_path, monkeypatch, "skip_missing", None
+    )
+
+    from database.connection import connect
+
+    with connect(db_url) as conn:
+        rows_before = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    archive_bytes_before = archive.get(period)
+    manifest_before = archive.metadata(period)
+
+    put_calls = []
+    original_put = FilesystemSECArchive.put
+
+    def spy_put(self, period, content, metadata=None, **kwargs):
+        put_calls.append(period)
+        return original_put(self, period, content, metadata, **kwargs)
+
+    monkeypatch.setattr(FilesystemSECArchive, "put", spy_put)
+
+    downloads = []
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file",
+        lambda *a, **k: downloads.append(1) or (_ for _ in ()).throw(AssertionError("download must not run")),
+    )
+
+    from main import ProvenanceChecksumMissingError
+
+    with pytest.raises(ProvenanceChecksumMissingError, match="manual reconciliation"):
+        run_historical_acquisition(period, period, reference_period="2026-Q2")
+
+    assert len(downloads) == 0
+    assert put_calls == []
+    assert archive.get(period) == archive_bytes_before
+    assert archive.metadata(period) == manifest_before
+    assert get_dataset_period_provenance_checksum(db_url, period) is None
+    assert AcquisitionStateManager(db_url).get_period_status(period) == "COMPLETED"
+    with connect(db_url) as conn:
+        rows_after = conn.execute(
+            "SELECT * FROM insider_transactions ORDER BY record_hash"
+        ).fetchall()
+    assert rows_after == rows_before
 
 
 def test_completed_neon_period_with_zip_but_missing_manifest_recovers(tmp_path, monkeypatch):
