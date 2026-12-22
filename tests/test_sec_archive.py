@@ -1310,11 +1310,12 @@ def test_s3_endpoint_url_invalid_fails_before_s3_client_creation(monkeypatch) ->
 
     invalid_endpoints = ("   ", "\t", "https://[::1", "https://example.com/bucket", "http://example.com", "not-a-url", 123)
     for endpoint in invalid_endpoints:
-        with pytest.raises(ArchiveError):
+        with pytest.raises(ArchiveError) as exc_info:
             S3SECArchive(
                 bucket="bucket",
                 endpoint_url=endpoint,  # type: ignore[arg-type]
             )
+        assert exc_info.type is ArchiveError
 
     assert calls["count"] == 0
 
