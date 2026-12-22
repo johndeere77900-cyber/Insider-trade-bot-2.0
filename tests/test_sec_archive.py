@@ -1292,10 +1292,21 @@ def test_s3_endpoint_url_missing_preserves_aws_default_environment(monkeypatch) 
     assert not backend._endpoint_url
 
 
-def test_s3_endpoint_url_invalid_fails_before_s3_client_creation() -> None:
-    class NoNetworkS3Client:
-        def __getattr__(self, name: str) -> object:
-            raise AssertionError(f"unexpected S3 client call: {name}")
+def test_s3_endpoint_url_invalid_fails_before_s3_client_creation(monkeypatch) -> None:
+    import boto3
+
+    calls = {"count": 0}
+
+    def fake_client(*args: object, **kwargs: object) -> object:
+        calls["count"] += 1
+        raise AssertionError(
+            "boto3.client must not be invoked for invalid endpoint configuration"
+        )
+
+    # Spy on the actual factory used by archive.s3 (boto3.client). If endpoint
+    # validation were moved after client creation, this spy would be invoked and
+    # the assertions below would fail.
+    monkeypatch.setattr(boto3, "client", fake_client)
 
     invalid_endpoints = ("   ", "\t", "https://[::1", "https://example.com/bucket", "http://example.com", "not-a-url", 123)
     for endpoint in invalid_endpoints:
@@ -1303,8 +1314,9 @@ def test_s3_endpoint_url_invalid_fails_before_s3_client_creation() -> None:
             S3SECArchive(
                 bucket="bucket",
                 endpoint_url=endpoint,  # type: ignore[arg-type]
-                s3_client=NoNetworkS3Client(),
             )
+
+    assert calls["count"] == 0
 
 
 def test_s3_endpoint_url_whitespace_and_ipv6_fail_before_network(monkeypatch) -> None:
