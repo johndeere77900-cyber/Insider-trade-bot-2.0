@@ -316,9 +316,37 @@ def run_historical_acquisition(
         if not force and state_mgr.should_skip_period(period_str):
             verified_meta = _verify_archive_integrity(archive_backend, period_str)
             if verified_meta is not None:
+                # A complete, internally consistent archive is not enough to
+                # authorize a skip. It must also match the original SEC ZIP
+                # checksum recorded in Neon provenance. Fail closed before any
+                # R2 or Neon mutation when that evidence is missing or differs.
+                original_skip_checksum = (
+                    get_dataset_period_provenance_checksum(db_url, period_str)
+                )
+                if not original_skip_checksum:
+                    raise ProvenanceChecksumMissingError(
+                        f"Period {period_str}: no usable original provenance "
+                        "checksum found in Neon; manual reconciliation is required."
+                    )
+                verified_archive_checksum = str(
+                    getattr(verified_meta, "sha256", "") or ""
+                ).strip().lower()
+                if (
+                    not verified_archive_checksum
+                    or verified_archive_checksum
+                    != str(original_skip_checksum).strip().lower()
+                ):
+                    raise ProvenanceChecksumMismatchError(
+                        f"Period {period_str}: provenance checksum mismatch: "
+                        f"original Neon checksum {original_skip_checksum!r} does "
+                        f"not match verified R2 archive checksum "
+                        f"{verified_archive_checksum!r}. Skip stopped; the "
+                        "existing R2 archive was not changed."
+                    )
                 print(
-                    f"Period {period_str}: Neon ingestion COMPLETED and R2 archive verified. "
-                    "Skipping."
+                    f"Period {period_str}: Neon ingestion COMPLETED, R2 archive "
+                    "verified, and archive checksum matches original Neon "
+                    "provenance. Skipping."
                 )
                 continue
 
