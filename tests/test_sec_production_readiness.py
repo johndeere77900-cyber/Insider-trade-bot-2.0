@@ -272,6 +272,25 @@ def test_backfill_workflow_keeps_s3_backend_and_auto_region() -> None:
     assert 'AWS_REGION: "auto"' in text
 
 
+def test_backfill_workflow_verification_step_receives_sec_user_agent() -> None:
+    """The range verifier calls load_environment(), which requires SEC_USER_AGENT."""
+    import yaml
+
+    text = _workflow_text("historical-sec-backfill.yml")
+    workflow = yaml.safe_load(text)
+    steps = workflow["jobs"]["historical-sec-backfill"]["steps"]
+    verify_step = next(
+        step
+        for step in steps
+        if step.get("name")
+        == "Verify Range Ingestion, Archive Integrity & Output Final Report"
+    )
+    env = verify_step.get("env") or {}
+    assert env.get("SEC_USER_AGENT") == "${{ secrets.SEC_USER_AGENT }}"
+    assert env.get("DATABASE_URL") == "${{ secrets.DATABASE_URL }}"
+    assert "SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}" in text
+
+
 # ---------------------------------------------------------------------------
 # 3. Independent archive verification
 # ---------------------------------------------------------------------------
