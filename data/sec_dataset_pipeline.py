@@ -65,6 +65,7 @@ class NormalizedBulkTransaction:
     source: str = "SEC"
     record_hash: Optional[str] = None
     form_type: Optional[str] = "4"
+    source_period: Optional[str] = None
 
 
 @dataclass

@@ -344,6 +344,7 @@ def store_insider_transaction(
     source_url: str | None = None,
     raw_payload: dict[str, Any],
     store_raw_payload: bool | None = None,
+    source_period: str | None = None,
 ) -> str:
     """Store an insider transaction and return its record hash."""
 
@@ -376,7 +377,8 @@ def store_insider_transaction(
         date_of_orig_submission,
         raw_payload,
         record_hash,
-        created_at
+        created_at,
+        source_period
     """
 
     raw_payload_str = (
@@ -414,6 +416,7 @@ def store_insider_transaction(
         raw_payload_str,
         record_hash,
         utc_now(),
+        source_period,
     )
 
     placeholders = ", ".join(
@@ -430,25 +433,39 @@ def store_insider_transaction(
                 )
                 VALUES (
                     {placeholders}
+                            )
+            ON CONFLICT (
+                source,
+                accession_number,
+                record_hash
+            )
+            DO UPDATE SET
+                source_period = COALESCE(
+                    insider_transactions.source_period,
+                    EXCLUDED.source_period
                 )
-                ON CONFLICT (
-                    source,
-                    accession_number,
-                    record_hash
-                )
-                DO NOTHING
                 """,
                 values,
             )
         else:
             connection.execute(
                 f"""
-                INSERT OR IGNORE INTO insider_transactions (
+                INSERT INTO insider_transactions (
                     {columns}
                 )
                 VALUES (
                     {placeholders}
                 )
+                ON CONFLICT (
+                    source,
+                    accession_number,
+                    record_hash
+                )
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        excluded.source_period
+                    )
                 """,
                 values,
             )
@@ -463,6 +480,7 @@ def store_bulk_insider_transactions(
     records: list[Any],
     *,
     store_raw_payload: bool | None = None,
+    source_period: str | None = None,
 ) -> tuple[int, int]:
     """
     Batch store normalized insider transactions with deduplication.
@@ -483,7 +501,7 @@ def store_bulk_insider_transactions(
         form_type, transaction_code, security_title, shares, price,
         transaction_type, acquired_disposed, ownership_type, ownership_nature, source_url,
         is_amendment, date_of_orig_submission,
-        raw_payload, record_hash, created_at
+        raw_payload, record_hash, created_at, source_period
     """
 
     now = utc_now()
@@ -517,6 +535,9 @@ def store_bulk_insider_transactions(
         # (boolean column, smallint expression). SQLite accepts bool as 0/1.
         is_amend = bool(getattr(r, "is_amendment", False))
         orig_sub_date = getattr(r, "date_of_orig_submission", None)
+        record_source_period = getattr(r, "source_period", None)
+        if record_source_period is None:
+            record_source_period = source_period
 
         val_tuple = (
             r.source,
@@ -543,6 +564,7 @@ def store_bulk_insider_transactions(
             raw_json,
             r_hash,
             now,
+            record_source_period,
         )
         rows_to_insert.append(val_tuple)
 
@@ -555,12 +577,23 @@ def store_bulk_insider_transactions(
             insert_sql = f"""
                 INSERT INTO insider_transactions ({columns})
                 VALUES ({placeholder_str})
-                ON CONFLICT (source, accession_number, record_hash) DO NOTHING
+                ON CONFLICT (source, accession_number, record_hash)
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        EXCLUDED.source_period
+                    )
             """
         else:
             insert_sql = f"""
-                INSERT OR IGNORE INTO insider_transactions ({columns})
+                INSERT INTO insider_transactions ({columns})
                 VALUES ({placeholder_str})
+                ON CONFLICT (source, accession_number, record_hash)
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        excluded.source_period
+                    )
             """
 
         if is_postgresql_url(database_url):

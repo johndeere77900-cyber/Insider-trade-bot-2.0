@@ -681,16 +681,17 @@ def _insert_neon_null_filing_row(
     ticker: str,
     transaction_date: str,
     record_hash: str | None = None,
+    source_period: str = "2006-Q1",
 ) -> None:
     with connect(db_url) as connection:
         connection.execute(
             """
             INSERT INTO insider_transactions
             (source, accession_number, issuer_cik, ticker, filing_date,
-             transaction_date, record_hash, created_at)
-            VALUES ('sec', ?, 'cik1', ?, NULL, ?, ?, 'now')
+             transaction_date, record_hash, created_at, source_period)
+            VALUES ('sec', ?, 'cik1', ?, NULL, ?, ?, 'now', ?)
             """,
-            (accession, ticker, transaction_date, record_hash or f"hash-{accession}"),
+            (accession, ticker, transaction_date, record_hash or f"hash-{accession}", source_period),
         )
         connection.commit()
 
@@ -781,6 +782,7 @@ def test_cross_quarter_null_filing_date_is_matched_by_transaction_window(
         accession="null-q2",
         ticker="AAPL",
         transaction_date="2006-03-15",
+        source_period="2006-Q2",
     )
     _insert_neon_row(
         db_url,
@@ -961,6 +963,7 @@ def test_null_filing_record_present_in_r2_and_neon_is_counted_once(tmp_path) -> 
         ticker="AAPL",
         transaction_date="2006-03-15",
         record_hash=record_hash,
+        source_period="2006-Q2",
     )
     _insert_neon_row(
         db_url,

@@ -587,6 +587,7 @@ def run_historical_acquisition(
                         db_url,
                         batch,
                         store_raw_payload=settings.sec_store_raw_payload,
+                        source_period=period_str,
                     )
                     p_inserted += b_ins
                     p_duplicates += b_dup

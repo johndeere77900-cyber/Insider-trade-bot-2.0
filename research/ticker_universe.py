@@ -204,14 +204,16 @@ def _query_neon_null_filing_date_rows(
     placeholder = "%s" if is_postgresql_url(database_url) else "?"
 
     query = f"""
-        SELECT ticker, filing_date, transaction_date, record_hash
-        FROM insider_transactions
-        WHERE ticker IS NOT NULL
-          AND ticker != ''
-          AND filing_date IS NULL
-          AND transaction_date IS NOT NULL
-          AND transaction_date >= {placeholder}
-          AND transaction_date <= {placeholder}
+        SELECT t.ticker, t.filing_date, t.transaction_date, t.record_hash
+        FROM insider_transactions t
+        JOIN ingestion_state i ON i.period = t.source_period
+        WHERE t.ticker IS NOT NULL
+          AND t.ticker != ''
+          AND t.filing_date IS NULL
+          AND t.transaction_date IS NOT NULL
+          AND t.transaction_date >= {placeholder}
+          AND t.transaction_date <= {placeholder}
+          AND i.status = 'COMPLETED'
     """
 
     with connect(database_url) as connection:

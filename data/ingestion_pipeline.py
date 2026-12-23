@@ -74,6 +74,7 @@ def ingest_insider_transaction(
     *,
     source: str,
     source_reference: str | None = None,
+    source_period: str | None = None,
 ) -> str:
     """
     Normalize, validate, store, and provenance-track one insider record.
@@ -123,6 +124,7 @@ def ingest_insider_transaction(
         price=record.price,
         ownership_type=record.ownership_type,
         raw_payload=raw_payload,
+        source_period=source_period,
     )
 
     store_provenance(
@@ -321,6 +323,7 @@ def ingest_batch(
     *,
     record_type: str,
     source: str,
+    source_period: str | None = None,
 ) -> list[str]:
     """
     Ingest a homogeneous collection of records.
@@ -357,6 +360,7 @@ def ingest_batch(
                     database_url,
                     payload,
                     source=source,
+                    source_period=source_period,
                 )
 
             elif normalized_type == "market_price":

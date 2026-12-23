@@ -158,6 +158,7 @@ def _postgres_schema() -> str:
         raw_payload TEXT,
         record_hash TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        source_period TEXT,
         UNIQUE (
             source,
             accession_number,
@@ -297,6 +298,7 @@ def _sqlite_schema() -> str:
         raw_payload TEXT,
         record_hash TEXT NOT NULL,
         created_at TEXT NOT NULL,
+        source_period TEXT,
         UNIQUE (
             source,
             accession_number,
@@ -434,6 +436,7 @@ def initialize_database(database_url: str) -> Any:
                 ("source_url", "TEXT"),
                 ("is_amendment", "INTEGER"),
                 ("date_of_orig_submission", "TEXT"),
+                ("source_period", "TEXT"),
             ]
 
             for col_name, col_type in new_columns:
@@ -445,6 +448,9 @@ def initialize_database(database_url: str) -> Any:
             # Ensure indexes exist for query optimization and identity enforcement
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_insider_tx_dates ON insider_transactions (transaction_date, filing_date);"
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_insider_tx_source_period ON insider_transactions (source_period, transaction_date);"
             )
             connection.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_corp_actions_identity ON corporate_actions (symbol, action_type, action_date, source);"
@@ -471,6 +477,7 @@ def initialize_database(database_url: str) -> Any:
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS source_url TEXT;",
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS is_amendment BOOLEAN DEFAULT FALSE;",
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS date_of_orig_submission TEXT;",
+                    "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS source_period TEXT;",
                 ]
 
                 for query in alter_queries:
@@ -479,6 +486,9 @@ def initialize_database(database_url: str) -> Any:
                 # Ensure PostgreSQL indexes exist
                 cursor.execute(
                     "CREATE INDEX IF NOT EXISTS idx_insider_tx_dates ON insider_transactions (transaction_date, filing_date);"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_insider_tx_source_period ON insider_transactions (source_period, transaction_date);"
                 )
 
                 # Migration for corporate_actions constraint canonicalization:
