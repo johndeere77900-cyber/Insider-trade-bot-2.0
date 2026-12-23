@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import zipfile
+
+import pytest
 
 from archive import ArchiveMetadata, FilesystemSECArchive
 from database.connection import connect, initialize_database
+from research.research_data_access import DatasetIntegrityError, PeriodNotFoundError
 from research.ticker_universe import get_ticker_universe
 
 _SOURCE_URL = "https://www.sec.gov/files/test_form345.zip"
@@ -271,3 +275,342 @@ def test_mixed_neon_and_r2_routing_counts_each_record_once(tmp_path) -> None:
     assert result.tickers == ("AAPL", "MSFT")
     assert result.unique_ticker_count == 2
     assert result.source_transaction_count == 2
+
+
+def _insert_neon_row(
+    db_url: str,
+    *,
+    accession: str,
+    ticker: str,
+    filing_date: str,
+    transaction_date: str,
+) -> None:
+    with connect(db_url) as connection:
+        connection.execute(
+            """
+            INSERT INTO insider_transactions
+            (source, accession_number, issuer_cik, ticker, filing_date,
+             transaction_date, record_hash, created_at)
+            VALUES ('sec', ?, 'cik1', ?, ?, ?, ?, 'now')
+            """,
+            (accession, ticker, filing_date, transaction_date, f"hash-{accession}"),
+        )
+        connection.commit()
+
+
+def _mark_completed(db_url: str, period: str) -> None:
+    with connect(db_url) as connection:
+        connection.execute(
+            "INSERT INTO ingestion_state (period, status, completed_at) VALUES (?, ?, ?)",
+            (period, "COMPLETED", "2006-12-31T00:00:00Z"),
+        )
+        connection.commit()
+
+
+class _PhantomListingArchive:
+    """Archive wrapper that lists a quarter it cannot actually provide."""
+
+    def __init__(self, inner, phantom_period: str) -> None:
+        self._inner = inner
+        self._phantom = phantom_period
+
+    def list(self):
+        return sorted(set(self._inner.list()) | {self._phantom})
+
+    def exists(self, period: str) -> bool:
+        return self._inner.exists(period)
+
+    def get(self, period: str):
+        return self._inner.get(period)
+
+    def metadata(self, period: str):
+        return self._inner.metadata(period)
+
+
+def test_q1_window_finds_q2_record_when_q2_exists_only_in_neon(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'neon_only_q2.db'}"
+    initialize_database(db_url)
+    _insert_neon_row(
+        db_url,
+        accession="q2-neon-1",
+        ticker="MSFT",
+        filing_date="2006-04-10",
+        transaction_date="2006-03-20",
+    )
+    _mark_completed(db_url, "2006-Q2")
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2006-Q1",
+        [
+            {
+                "accession": "q1-1",
+                "ticker": "AAPL",
+                "filing_date": "2006-01-05",
+                "transaction_date": "2006-01-04",
+            }
+        ],
+    )
+
+    result = get_ticker_universe(
+        db_url,
+        start_date="2006-01-01",
+        end_date="2006-03-31",
+        archive_backend=archive,
+        reference_period="2006-Q4",
+        retention_years=1,
+    )
+
+    assert result.tickers == ("AAPL", "MSFT")
+    assert result.source_transaction_count == 2
+
+
+def test_q2_window_finds_q1_record_when_q1_exists_only_in_neon(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'neon_only_q1.db'}"
+    initialize_database(db_url)
+    _insert_neon_row(
+        db_url,
+        accession="q1-neon-1",
+        ticker="GOOG",
+        filing_date="2006-02-10",
+        transaction_date="2006-04-15",
+    )
+    _mark_completed(db_url, "2006-Q1")
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2006-Q2",
+        [
+            {
+                "accession": "q2-1",
+                "ticker": "NVDA",
+                "filing_date": "2006-05-10",
+                "transaction_date": "2006-05-08",
+            }
+        ],
+    )
+
+    result = get_ticker_universe(
+        db_url,
+        start_date="2006-04-01",
+        end_date="2006-06-30",
+        archive_backend=archive,
+        reference_period="2006-Q4",
+        retention_years=1,
+    )
+
+    assert result.tickers == ("GOOG", "NVDA")
+    assert result.source_transaction_count == 2
+
+
+def test_quarter_in_both_sources_is_read_from_archive_only(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'both_sources.db'}"
+    initialize_database(db_url)
+    # Same quarter, same dates, different ticker in Neon. If Neon were also read
+    # for this cross-quarter, ZZZ would appear and the count would be 3.
+    _insert_neon_row(
+        db_url,
+        accession="q2-neon-1",
+        ticker="ZZZ",
+        filing_date="2006-04-10",
+        transaction_date="2006-03-20",
+    )
+    _mark_completed(db_url, "2006-Q2")
+
+    archive_dir = tmp_path / "archive"
+    archive = _put_archive(
+        archive_dir,
+        "2006-Q1",
+        [
+            {
+                "accession": "q1-1",
+                "ticker": "AAPL",
+                "filing_date": "2006-01-05",
+                "transaction_date": "2006-01-04",
+            }
+        ],
+    )
+    _put_archive(
+        archive_dir,
+        "2006-Q2",
+        [
+            {
+                "accession": "q2-1",
+                "ticker": "MSFT",
+                "filing_date": "2006-04-10",
+                "transaction_date": "2006-03-20",
+            }
+        ],
+    )
+
+    result = get_ticker_universe(
+        db_url,
+        start_date="2006-01-01",
+        end_date="2006-03-31",
+        archive_backend=archive,
+        reference_period="2006-Q4",
+        retention_years=1,
+    )
+
+    assert result.tickers == ("AAPL", "MSFT")
+    assert result.source_transaction_count == 2
+
+
+def test_mixed_neon_and_r2_cross_quarters_do_not_double_count(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'mixed_cross.db'}"
+    initialize_database(db_url)
+    # Q1 exists only in Neon and is found by the Q2 window through the
+    # transaction date.
+    _insert_neon_row(
+        db_url,
+        accession="q1-neon-1",
+        ticker="GOOG",
+        filing_date="2006-02-10",
+        transaction_date="2006-04-15",
+    )
+    _mark_completed(db_url, "2006-Q1")
+
+    archive_dir = tmp_path / "archive"
+    archive = _put_archive(
+        archive_dir,
+        "2006-Q2",
+        [
+            {
+                "accession": "q2-1",
+                "ticker": "NVDA",
+                "filing_date": "2006-05-10",
+                "transaction_date": "2006-05-08",
+            }
+        ],
+    )
+    # Q3 exists only in the archive and is found by the Q2 window through the
+    # transaction date.
+    _put_archive(
+        archive_dir,
+        "2006-Q3",
+        [
+            {
+                "accession": "q3-1",
+                "ticker": "TSLA",
+                "filing_date": "2006-07-10",
+                "transaction_date": "2006-05-15",
+            }
+        ],
+    )
+
+    result = get_ticker_universe(
+        db_url,
+        start_date="2006-04-01",
+        end_date="2006-06-30",
+        archive_backend=archive,
+        reference_period="2006-Q4",
+        retention_years=1,
+    )
+
+    assert result.tickers == ("GOOG", "NVDA", "TSLA")
+    assert result.source_transaction_count == 3
+
+
+def test_window_quarter_missing_from_both_sources_fails_closed(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'missing.db'}"
+    initialize_database(db_url)
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2006-Q1",
+        [
+            {
+                "accession": "q1-1",
+                "ticker": "AAPL",
+                "filing_date": "2006-01-05",
+                "transaction_date": "2006-01-04",
+            }
+        ],
+    )
+
+    with pytest.raises(PeriodNotFoundError):
+        get_ticker_universe(
+            db_url,
+            start_date="2006-07-01",
+            end_date="2006-09-30",
+            archive_backend=archive,
+            reference_period="2006-Q4",
+            retention_years=1,
+        )
+
+
+def test_cross_quarter_archive_integrity_failure_fails_closed(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'integrity.db'}"
+    initialize_database(db_url)
+
+    archive_dir = tmp_path / "archive"
+    archive = _put_archive(
+        archive_dir,
+        "2006-Q1",
+        [
+            {
+                "accession": "q1-1",
+                "ticker": "AAPL",
+                "filing_date": "2006-01-05",
+                "transaction_date": "2006-01-04",
+            }
+        ],
+    )
+    _put_archive(
+        archive_dir,
+        "2006-Q2",
+        [
+            {
+                "accession": "q2-1",
+                "ticker": "MSFT",
+                "filing_date": "2006-04-10",
+                "transaction_date": "2006-03-20",
+            }
+        ],
+    )
+    # Corrupt the cross-quarter manifest so its checksum no longer matches.
+    manifest_path = archive_dir / "2006-Q2.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["sha256"] = "0" * 64
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(DatasetIntegrityError):
+        get_ticker_universe(
+            db_url,
+            start_date="2006-01-01",
+            end_date="2006-03-31",
+            archive_backend=archive,
+            reference_period="2006-Q4",
+            retention_years=1,
+        )
+
+
+def test_listed_archive_quarter_that_cannot_be_read_fails_closed(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'phantom.db'}"
+    initialize_database(db_url)
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2006-Q1",
+        [
+            {
+                "accession": "q1-1",
+                "ticker": "AAPL",
+                "filing_date": "2006-01-05",
+                "transaction_date": "2006-01-04",
+            }
+        ],
+    )
+    # 2005-Q4 is listed but is neither readable in the archive nor inside the
+    # 2006 retention window, so it must fail closed instead of reading as empty.
+    listed_archive = _PhantomListingArchive(archive, "2005-Q4")
+
+    with pytest.raises(DatasetIntegrityError):
+        get_ticker_universe(
+            db_url,
+            start_date="2006-01-01",
+            end_date="2006-03-31",
+            archive_backend=listed_archive,
+            reference_period="2006-Q4",
+            retention_years=1,
+        )

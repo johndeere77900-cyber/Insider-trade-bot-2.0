@@ -12,13 +12,19 @@ universe stays complete after operational transaction rows are removed.
 from __future__ import annotations
 
 import datetime
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
 from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import normalize_bulk_record, parse_dataset_zip
-from database.connection import connect, is_postgresql_url
+from database.connection import (
+    connect,
+    get_database_path,
+    is_postgresql_url,
+    is_sqlite_url,
+)
 from research.research_data_access import (
     DatasetIntegrityError,
     PeriodNotFoundError,
@@ -221,22 +227,80 @@ def _archive_periods(archive_backend: Any) -> list[str]:
     return sorted(periods)
 
 
+def _neon_cross_quarter_periods(
+    database_url: str,
+    reference_period: str,
+    retention_years: int,
+) -> list[str]:
+    """Return COMPLETED Neon quarters inside the operational retention window.
+
+    Only the ``ingestion_state`` metadata is read, and only quarters inside the
+    retention window are kept, so no full-history transaction scan happens. A
+    quarter marked COMPLETED is the marker of usable Neon data.
+
+    The read is strictly read-only and never creates the database schema. An
+    absent SQLite file holds no completed periods, so it is not created here.
+    """
+    if retention_years <= 0:
+        return []
+
+    if is_sqlite_url(database_url) and not os.path.exists(
+        get_database_path(database_url)
+    ):
+        return []
+
+    with connect(database_url) as connection:
+        cursor = connection.execute(
+            "SELECT period FROM ingestion_state WHERE status = 'COMPLETED'"
+        )
+        rows = cursor.fetchall()
+
+    periods: set[str] = set()
+    for row in rows:
+        raw_period = _row_value(row, "period", 0)
+        if raw_period is None:
+            continue
+        try:
+            norm_period = AcquisitionStateManager.normalize_period(raw_period)
+        except Exception:
+            continue
+        if not _QUARTER_PERIOD_PATTERN.fullmatch(norm_period):
+            continue
+        if AcquisitionStateManager.is_within_operational_retention(
+            norm_period,
+            reference_period=reference_period,
+            retention_years=retention_years,
+        ):
+            periods.add(norm_period)
+    return sorted(periods)
+
+
 def _cross_quarter_periods(
+    database_url: str,
     window_periods: list[str],
     start_date: str,
     end_date: str,
     reference_period: str,
+    retention_years: int,
     archive_backend: Any,
 ) -> list[str]:
     """
-    Return archived quarters outside the requested window that may still hold
+    Return the quarters outside the requested window that may still hold
     records for it.
 
     SEC quarterly datasets are filed by ``filing_date``, but the universe query
     matches on ``filing_date`` OR ``transaction_date``. A record can therefore
     be filed in a later quarter than its transaction (late filing) or, in
-    anomalous data, in an earlier quarter. Every other archived quarter up to
+    anomalous data, in an earlier quarter. Every other candidate quarter up to
     the newest operational period is scanned so both directions are covered.
+
+    Candidates come from both sources, because not every retained quarter has an
+    R2 archive and not every archived quarter is retained in Neon:
+
+    - complete, listed R2 archive quarters, and
+    - COMPLETED Neon quarters inside the operational retention window.
+
+    Source selection happens once per candidate in ``get_ticker_universe()``.
     """
     window_set = set(window_periods)
     upper_period = max(
@@ -244,11 +308,47 @@ def _cross_quarter_periods(
         AcquisitionStateManager.normalize_period(reference_period),
     )
 
-    return [
+    candidates = set(_archive_periods(archive_backend))
+    candidates.update(
+        _neon_cross_quarter_periods(
+            database_url, reference_period, retention_years
+        )
+    )
+
+    return sorted(
         period
-        for period in _archive_periods(archive_backend)
+        for period in candidates
         if period not in window_set and period <= upper_period
-    ]
+    )
+
+
+def _select_quarter_source(
+    period: str,
+    archive_backend: Any,
+    reference_period: str,
+    retention_years: int,
+) -> str:
+    """Select exactly one source for a cross-quarter candidate.
+
+    A complete R2 archive wins. Otherwise a quarter inside the operational
+    retention window is read from Neon. A quarter that neither source can
+    provide fails closed instead of being treated as empty.
+    """
+    if archive_backend.exists(period):
+        return "R2"
+
+    if AcquisitionStateManager.is_within_operational_retention(
+        period,
+        reference_period=reference_period,
+        retention_years=retention_years,
+    ):
+        return "NEON"
+
+    raise DatasetIntegrityError(
+        f"Cross-quarter SEC period '{period}' cannot be read from a complete "
+        "R2 archive or from the operational retention window. It is not "
+        "treated as empty; operator investigation is required."
+    )
 
 
 def get_ticker_universe(
@@ -284,13 +384,15 @@ def get_ticker_universe(
           A window quarter missing from both sources fails closed with
           ``PeriodNotFoundError``; an invalid archive fails closed with
           ``DatasetIntegrityError``.
-        - Archive mode also scans every other archived quarter up to the newest
-          operational period, because a record's filing quarter can differ from
-          its transaction quarter in either direction. Those quarters are read
-          from the archive only, and are never read again as window quarters, so
-          each record is counted once. Archive mode therefore performs one
-          verified archive read per archived quarter; the window is narrow, but
-          the scan is intentionally complete.
+        - Archive mode also scans every quarter outside the window that can hold
+          a matching record, because a record's filing quarter can differ from
+          its transaction quarter in either direction. Candidates are the listed
+          complete archive quarters plus the COMPLETED Neon quarters inside the
+          operational retention window. Each candidate is read from exactly one
+          source: the verified archive when it exists, otherwise Neon.
+          A candidate that neither source can provide fails closed with
+          ``DatasetIntegrityError``. Cross-quarter candidates are never read
+          again as window quarters, so each record is counted once.
     """
     use_archive = archive_backend is not None
 
@@ -332,10 +434,12 @@ def get_ticker_universe(
             )
 
         cross_periods = _cross_quarter_periods(
+            database_url,
             window_periods,
             start_date,
             end_date,
             reference_period,
+            retention_years,
             archive_backend,
         )
 
@@ -349,14 +453,17 @@ def get_ticker_universe(
                 continue
 
             # A quarter outside the requested window can still hold a matching
-            # record through the other date column. It is read exactly once.
-            if archive_backend.exists(period):
-                rows.extend(_query_archive_period_rows(archive_backend, period))
-            elif AcquisitionStateManager.is_within_operational_retention(
+            # record through the other date column. Exactly one source is used,
+            # so a record that exists in both Neon and R2 is counted once.
+            source = _select_quarter_source(
                 period,
-                reference_period=reference_period,
-                retention_years=retention_years,
-            ):
+                archive_backend,
+                reference_period,
+                retention_years,
+            )
+            if source == "R2":
+                rows.extend(_query_archive_period_rows(archive_backend, period))
+            else:
                 rows.extend(_query_neon_period_rows(database_url, period))
     else:
         rows = _query_neon_rows(database_url, start_date, end_date)
