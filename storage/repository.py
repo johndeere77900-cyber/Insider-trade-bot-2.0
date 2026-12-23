@@ -535,9 +535,10 @@ def store_bulk_insider_transactions(
         # (boolean column, smallint expression). SQLite accepts bool as 0/1.
         is_amend = bool(getattr(r, "is_amendment", False))
         orig_sub_date = getattr(r, "date_of_orig_submission", None)
-        record_source_period = getattr(r, "source_period", None)
-        if record_source_period is None:
-            record_source_period = source_period
+        # The explicit acquisition period supplied by the orchestrator is the
+        # sole authoritative provenance source for bulk ingestion. Record-level
+        # metadata is unrelated and must never override or substitute for it.
+        record_source_period = source_period
 
         val_tuple = (
             r.source,

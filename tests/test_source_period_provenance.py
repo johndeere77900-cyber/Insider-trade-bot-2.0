@@ -119,7 +119,7 @@ def test_bulk_ingestion_assigns_source_period(tmp_path) -> None:
     assert row["source_period"] == "2006-Q1"
 
 
-def test_bulk_record_source_period_is_preserved(tmp_path) -> None:
+def test_bulk_record_source_period_does_not_override_explicit(tmp_path) -> None:
     db_url = f"sqlite:///{tmp_path / 'bulk_record.db'}"
     initialize_database(db_url)
 
@@ -133,7 +133,24 @@ def test_bulk_record_source_period_is_preserved(tmp_path) -> None:
         row = connection.execute(
             "SELECT source_period FROM insider_transactions WHERE record_hash = 'hash-1'"
         ).fetchone()
-    assert row["source_period"] == "2006-Q2"
+    assert row["source_period"] == "2006-Q1"
+
+
+def test_bulk_record_source_period_ignored_without_trusted_context(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'bulk_record_null.db'}"
+    initialize_database(db_url)
+
+    store_bulk_insider_transactions(
+        db_url,
+        [_record(source_period_attr="2006-Q2")],
+        source_period=None,
+    )
+
+    with connect(db_url) as connection:
+        row = connection.execute(
+            "SELECT source_period FROM insider_transactions WHERE record_hash = 'hash-1'"
+        ).fetchone()
+    assert row["source_period"] is None
 
 
 def test_bulk_duplicate_enriches_null_source_period(tmp_path) -> None:
@@ -194,6 +211,29 @@ def test_single_store_source_period_and_enrichment(tmp_path) -> None:
             "SELECT source_period FROM insider_transactions WHERE accession_number = 'acc-1'"
         ).fetchone()
     assert row["source_period"] == "2006-Q3"
+
+
+def test_bulk_known_provenance_not_reassigned_on_conflicting_input(tmp_path) -> None:
+    db_url = f"sqlite:///{tmp_path / 'conflict.db'}"
+    initialize_database(db_url)
+
+    store_bulk_insider_transactions(
+        db_url, [_record(source_period_attr="2006-Q2")], source_period="2006-Q1"
+    )
+    # Conflicting explicit period and record metadata must not reassign known provenance.
+    store_bulk_insider_transactions(
+        db_url, [_record(source_period_attr="2006-Q9")], source_period="2006-Q9"
+    )
+    store_bulk_insider_transactions(
+        db_url, [_record(source_period_attr="2006-Q3")], source_period=None
+    )
+
+    with connect(db_url) as connection:
+        row = connection.execute(
+            "SELECT source_period FROM insider_transactions WHERE record_hash = 'hash-1'"
+        ).fetchone()
+    assert row["source_period"] == "2006-Q1"
+    assert count_records(db_url, "insider_transactions") == 1
 
 
 def test_unknown_source_context_remains_null(tmp_path) -> None:

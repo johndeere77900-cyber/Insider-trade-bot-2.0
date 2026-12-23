@@ -161,6 +161,30 @@ def _verify_archive_integrity(archive_backend, period: str):
     return meta
 
 
+def _flush_bulk_insider_batch(
+    database_url: str,
+    batch: list,
+    *,
+    store_raw_payload: bool | None = None,
+    source_period: str | None = None,
+) -> tuple[int, int]:
+    """Shared flush for one normalized SEC insider-transaction batch.
+
+    Both the full-batch and final-partial-batch paths in
+    ``run_historical_acquisition`` use this helper so the authoritative
+    ``source_period`` cannot drift between call sites. The explicit
+    acquisition period is forwarded as the sole provenance source.
+    """
+    from storage.repository import store_bulk_insider_transactions
+
+    return store_bulk_insider_transactions(
+        database_url,
+        batch,
+        store_raw_payload=store_raw_payload,
+        source_period=source_period,
+    )
+
+
 def run_historical_acquisition(
     start_period: str,
     end_period: str,
@@ -583,7 +607,7 @@ def run_historical_acquisition(
                     p_invalid += 1
 
                 if within_retention and len(batch) >= batch_size:
-                    b_ins, b_dup = store_bulk_insider_transactions(
+                    b_ins, b_dup = _flush_bulk_insider_batch(
                         db_url,
                         batch,
                         store_raw_payload=settings.sec_store_raw_payload,
@@ -595,10 +619,11 @@ def run_historical_acquisition(
 
             # Process final remaining batch for period if within retention window
             if within_retention and batch:
-                b_ins, b_dup = store_bulk_insider_transactions(
+                b_ins, b_dup = _flush_bulk_insider_batch(
                     db_url,
                     batch,
                     store_raw_payload=settings.sec_store_raw_payload,
+                    source_period=period_str,
                 )
                 p_inserted += b_ins
                 p_duplicates += b_dup
