@@ -5,10 +5,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
 
 import pytest
 
+import research.ticker_universe as ticker_universe_module
 from archive import ArchiveMetadata, FilesystemSECArchive
 from database.connection import connect, initialize_database
 from research.research_data_access import DatasetIntegrityError, PeriodNotFoundError
@@ -579,6 +581,92 @@ def test_cross_quarter_archive_integrity_failure_fails_closed(tmp_path) -> None:
             db_url,
             start_date="2006-01-01",
             end_date="2006-03-31",
+            archive_backend=archive,
+            reference_period="2006-Q4",
+            retention_years=1,
+        )
+
+
+def test_neon_metadata_connection_failure_fails_closed(tmp_path, monkeypatch) -> None:
+    """A Neon metadata connection failure must not return an R2-only universe."""
+    db_url = f"sqlite:///{tmp_path / 'meta_connect.db'}"
+    initialize_database(db_url)
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2005-Q3",
+        [
+            {
+                "accession": "q3-1",
+                "ticker": "AAPL",
+                "filing_date": "2005-08-05",
+                "transaction_date": "2005-08-04",
+            }
+        ],
+    )
+
+    scanned_transactions: list[tuple] = []
+
+    def _fail_connect(_database_url):
+        raise sqlite3.OperationalError("could not connect to Neon metadata")
+
+    def _record_full_scan(*args, **kwargs):
+        scanned_transactions.append(args)
+        return []
+
+    # Archive mode must fail closed on the metadata read instead of falling
+    # back to a full-history transaction scan or an R2-only result.
+    monkeypatch.setattr(ticker_universe_module, "connect", _fail_connect)
+    monkeypatch.setattr(
+        ticker_universe_module, "_query_neon_rows", _record_full_scan
+    )
+
+    with pytest.raises(
+        sqlite3.OperationalError, match="could not connect to Neon metadata"
+    ):
+        get_ticker_universe(
+            db_url,
+            start_date="2005-07-01",
+            end_date="2005-09-30",
+            archive_backend=archive,
+            reference_period="2006-Q4",
+            retention_years=1,
+        )
+
+    assert scanned_transactions == []
+
+
+def test_neon_metadata_query_failure_stays_on_metadata_only(tmp_path) -> None:
+    """A metadata query failure fails closed without reading transaction rows."""
+    db_url = f"sqlite:///{tmp_path / 'meta_query.db'}"
+    initialize_database(db_url)
+
+    # Both tables are dropped. The error names ingestion_state only if the
+    # discovery query stays on the metadata table and never scans the full
+    # historical transaction table.
+    with connect(db_url) as connection:
+        connection.execute("DROP TABLE ingestion_state")
+        connection.execute("DROP TABLE insider_transactions")
+        connection.commit()
+
+    archive = _put_archive(
+        tmp_path / "archive",
+        "2005-Q3",
+        [
+            {
+                "accession": "q3-1",
+                "ticker": "AAPL",
+                "filing_date": "2005-08-05",
+                "transaction_date": "2005-08-04",
+            }
+        ],
+    )
+
+    with pytest.raises(sqlite3.OperationalError, match="ingestion_state"):
+        get_ticker_universe(
+            db_url,
+            start_date="2005-07-01",
+            end_date="2005-09-30",
             archive_backend=archive,
             reference_period="2006-Q4",
             retention_years=1,

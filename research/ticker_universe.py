@@ -7,6 +7,13 @@ The operational Neon database remains the source for retained periods. When an
 archive backend is supplied, quarters outside the operational retention window
 are read from the verified R2 historical archive instead, so the historical
 universe stays complete after operational transaction rows are removed.
+
+Archive mode therefore depends on Neon connectivity even when the requested
+range is fully archived: the retained Neon quarters are discovered from the
+``ingestion_state`` metadata table. Only that metadata is read, never the
+historical transaction table. A Neon metadata connection or query failure is
+not caught, so the operation fails closed instead of returning an R2-only
+universe that could omit records held in Neon.
 """
 
 from __future__ import annotations
@@ -240,6 +247,10 @@ def _neon_cross_quarter_periods(
 
     The read is strictly read-only and never creates the database schema. An
     absent SQLite file holds no completed periods, so it is not created here.
+
+    The metadata connection and query are not caught. A failure here raises the
+    underlying database exception, so archive-mode research fails closed rather
+    than silently returning an R2-only universe.
     """
     if retention_years <= 0:
         return []
@@ -393,6 +404,13 @@ def get_ticker_universe(
           A candidate that neither source can provide fails closed with
           ``DatasetIntegrityError``. Cross-quarter candidates are never read
           again as window quarters, so each record is counted once.
+        - Archive mode requires readable Neon ``ingestion_state`` metadata, even
+          for a fully archived range, because retained Neon quarters are
+          discovered from that table. Only completed-period metadata is read; no
+          full-history transaction scan is used for discovery. If the metadata
+          connection or query fails, the database exception propagates and no
+          R2-only ticker universe is returned, because that could omit records
+          held in Neon.
     """
     use_archive = archive_backend is not None
 
