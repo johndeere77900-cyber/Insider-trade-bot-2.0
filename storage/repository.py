@@ -491,8 +491,10 @@ def store_bulk_insider_transactions(
     When no trusted period is supplied, the persisted ``source_period``
     remains NULL.
 
-    Note: Provenance is tracked at the dataset level (dataset_period) rather
-    than per-transaction to prevent massive database index/storage bloat.
+    Provenance is recorded at two levels: dataset-level ``dataset_period``
+    provenance records describe the downloaded SEC dataset, and each stored
+    transaction row also carries its per-transaction ``source_period``. These
+    are complementary and are not mutually exclusive.
 
     Returns:
         (inserted_count, duplicates_count)

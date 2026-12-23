@@ -518,12 +518,15 @@ def get_ticker_universe(
           connection or query fails, the database exception propagates and no
           R2-only ticker universe is returned, because that could omit records
           held in Neon.
-        - A record with a NULL ``filing_date`` matches through its
-          ``transaction_date`` only. Its originating SEC dataset period is not
-          stored on the row, so it is not inferred from the transaction date.
+        - A record with a NULL ``filing_date`` is matched using its
+          ``transaction_date``. Its originating period is obtained from the
+          stored transaction-level ``source_period``, not inferred from
+          ``transaction_date``. Only rows whose ``source_period`` matches an
+          ``ingestion_state`` entry with status ``COMPLETED`` are eligible;
+          failed, incomplete, unknown and NULL source periods are excluded.
           Such rows are read from Neon with a bounded transaction-date window
-          query. Rows from all sources are deduplicated by ``record_hash``, so a
-          record present more than once is counted once.
+          query. Eligible rows from all sources are deduplicated by
+          ``record_hash``, so a record present more than once is counted once.
     """
     use_archive = archive_backend is not None
 
