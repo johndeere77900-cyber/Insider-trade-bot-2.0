@@ -7,10 +7,17 @@ from operational storage without duplicating data or embedding SQL in research l
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
+from archive.interface import (
+    ArchiveError,
+    ArchiveMetadata,
+    validate_manifest_for_recovery,
+    validate_zip_bytes_for_recovery,
+)
 from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,
@@ -26,7 +33,7 @@ class PeriodNotFoundError(Exception):
 
 
 class DatasetIntegrityError(Exception):
-    """Raised when a dataset's stored records fail completeness verification."""
+    """Raised when a dataset's stored records fail completeness or archive verification."""
 
 
 @dataclass(frozen=True)
@@ -194,6 +201,8 @@ def resolve_period_storage_location(
     period: str,
     reference_period: Optional[str] = None,
     retention_years: int = 3,
+    *,
+    initialize_state: bool = True,
 ) -> str:
     """
     Determine whether a requested SEC quarter is:
@@ -211,7 +220,9 @@ def resolve_period_storage_location(
 
     is_neon_completed = False
     if within_retention:
-        state_mgr = AcquisitionStateManager(database_url)
+        state_mgr = AcquisitionStateManager(
+            database_url, initialize_schema=initialize_state
+        )
         status = state_mgr.get_period_status(norm_period)
         if status == "COMPLETED":
             is_neon_completed = True
@@ -397,6 +408,62 @@ def query_insider_transactions(
     return records
 
 
+def load_verified_archive_payload(
+    archive_backend: Any,
+    period: str,
+) -> Tuple[ArchiveMetadata, bytes]:
+    """
+    Retrieve a historical SEC period archive and verify it before parsing.
+
+    The archive manifest is validated against the retrieved ZIP bytes with the
+    same published contract used for acquisition and recovery: period identity,
+    ``source == SEC``, ``validation_status == validated``, a 64-character hex
+    SHA-256, a valid ISO-8601 ``retrieved_at``, a non-empty ``archive_path``, and a
+    positive ``file_size_bytes`` that equals the retrieved ZIP size. The ZIP
+    structure and every entry CRC are then validated.
+
+    Returns ``(manifest, zip_bytes)`` only after every check passes. A missing,
+    malformed or inconsistent manifest, or a corrupt ZIP, raises
+    :class:`DatasetIntegrityError`. No partially trusted bytes are returned.
+    """
+    norm_period = AcquisitionStateManager.normalize_period(period)
+
+    try:
+        manifest = archive_backend.metadata(norm_period)
+        zip_bytes = archive_backend.get(norm_period)
+    except DatasetIntegrityError:
+        raise
+    except Exception as exc:
+        raise DatasetIntegrityError(
+            f"Archive retrieval failed for period '{norm_period}': {exc}. "
+            "A readable manifest and ZIP are required before historical data "
+            "may be parsed."
+        ) from exc
+
+    if not isinstance(zip_bytes, (bytes, bytearray)):
+        raise DatasetIntegrityError(
+            f"Archive retrieval failed for period '{norm_period}': the archive "
+            f"backend returned {type(zip_bytes).__name__} instead of ZIP bytes."
+        )
+
+    zip_bytes = bytes(zip_bytes)
+    actual_sha256 = hashlib.sha256(zip_bytes).hexdigest()
+
+    try:
+        # Reuses the published acquisition/recovery contract instead of a second,
+        # potentially weaker copy of the manifest and ZIP rules.
+        validate_manifest_for_recovery(
+            manifest, norm_period, actual_sha256, len(zip_bytes)
+        )
+        validate_zip_bytes_for_recovery(zip_bytes, norm_period)
+    except ArchiveError as exc:
+        raise DatasetIntegrityError(
+            f"Archive integrity check failed for period '{norm_period}': {exc}"
+        ) from exc
+
+    return manifest, zip_bytes
+
+
 def get_historical_transactions(
     database_url: str,
     archive_backend: Any,
@@ -460,8 +527,10 @@ def get_historical_transactions(
             all_records.extend(period_records)
 
         elif loc == "R2":
-            zip_bytes = archive_backend.get(period)
-            for raw_rec in parse_dataset_zip(zip_bytes):
+            manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
+            for raw_rec in parse_dataset_zip(
+                zip_bytes, source_url=manifest.source_url
+            ):
                 norm_tx = normalize_bulk_record(raw_rec)
                 val_res = validate_bulk_record(norm_tx)
                 if not val_res.is_valid:

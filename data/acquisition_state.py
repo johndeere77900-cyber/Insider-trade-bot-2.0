@@ -994,9 +994,10 @@ class PeriodStats:
 class AcquisitionStateManager:
     """Manages acquisition state in the ingestion_state database table."""
 
-    def __init__(self, database_url: str) -> None:
+    def __init__(self, database_url: str, *, initialize_schema: bool = True) -> None:
         self.database_url = database_url
-        initialize_database(self.database_url)
+        if initialize_schema:
+            initialize_database(self.database_url)
 
     def get_period_status(self, period: str) -> Optional[str]:
         """Return the status of a given period (e.g. COMPLETED, FAILED, PARTIAL, None)."""
