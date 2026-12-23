@@ -185,13 +185,17 @@ def _query_neon_null_filing_date_rows(
 ) -> list[tuple[Any, Any, Any, Any]]:
     """Read Neon rows with a NULL filing date that match the transaction window.
 
-    The stored transaction row has no SEC dataset period column, and a row with
-    a NULL ``filing_date`` gives no filing-quarter evidence. Its originating
-    period is therefore not recoverable and must not be assumed equal to the
-    transaction-date quarter. Instead, the row is matched directly against the
-    requested ``transaction_date`` window. The read is bounded by that window
-    and uses the existing (transaction_date, filing_date) index, so no
-    full-history scan happens.
+    Source-period provenance is now available on each stored transaction row
+    (``source_period``). A row with a NULL ``filing_date`` gives no
+    filing-quarter evidence, so its originating period is not inferred from
+    the transaction date. Instead, the row is matched directly against the
+    requested ``transaction_date`` window, and only rows whose
+    ``source_period`` is associated with ``ingestion_state`` and belongs to a
+    ``COMPLETED`` period are eligible. Failed, incomplete, unknown and NULL
+    source periods are excluded.
+
+    The read is bounded by the transaction-date window and uses the existing
+    (transaction_date, filing_date) index, so no full-history scan happens.
 
     The read is strictly read-only and never creates the database. An absent
     SQLite file holds no rows, so it is not created here.

@@ -484,6 +484,13 @@ def store_bulk_insider_transactions(
 ) -> tuple[int, int]:
     """
     Batch store normalized insider transactions with deduplication.
+
+    The bulk acquisition caller supplies the authoritative dataset
+    ``source_period`` for every record in the batch. That explicit period is
+    the sole provenance source; record-level metadata never overrides it.
+    When no trusted period is supplied, the persisted ``source_period``
+    remains NULL.
+
     Note: Provenance is tracked at the dataset level (dataset_period) rather
     than per-transaction to prevent massive database index/storage bloat.
 
