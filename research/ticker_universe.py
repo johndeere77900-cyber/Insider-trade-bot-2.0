@@ -12,6 +12,7 @@ universe stays complete after operational transaction rows are removed.
 from __future__ import annotations
 
 import datetime
+import re
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -19,6 +20,7 @@ from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import normalize_bulk_record, parse_dataset_zip
 from database.connection import connect, is_postgresql_url
 from research.research_data_access import (
+    DatasetIntegrityError,
     PeriodNotFoundError,
     _quarter_date_range,
     load_verified_archive_payload,
@@ -36,6 +38,8 @@ class TickerUniverseResult:
 
 
 _SOURCE_URL_DEFAULT = ""
+
+_QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
 
 
 def _within_date_window(
@@ -190,6 +194,63 @@ def _periods_for_date_window(
     ]
 
 
+def _quarter_period_for_date(value: str) -> str:
+    """Return the 'YYYY-QX' quarter that contains an ISO date."""
+    date = datetime.date.fromisoformat(str(value).strip())
+    return f"{date.year}-Q{(date.month - 1) // 3 + 1}"
+
+
+def _archive_periods(archive_backend: Any) -> list[str]:
+    """Return the archived quarters in sorted order."""
+    try:
+        listed = archive_backend.list()
+    except Exception as exc:
+        raise DatasetIntegrityError(
+            f"Archive period listing failed: {exc}. The set of archived "
+            "quarters is required before cross-quarter records can be found."
+        ) from exc
+
+    periods: set[str] = set()
+    for raw_period in listed:
+        try:
+            norm_period = AcquisitionStateManager.normalize_period(raw_period)
+        except Exception:
+            continue
+        if _QUARTER_PERIOD_PATTERN.fullmatch(norm_period):
+            periods.add(norm_period)
+    return sorted(periods)
+
+
+def _cross_quarter_periods(
+    window_periods: list[str],
+    start_date: str,
+    end_date: str,
+    reference_period: str,
+    archive_backend: Any,
+) -> list[str]:
+    """
+    Return archived quarters outside the requested window that may still hold
+    records for it.
+
+    SEC quarterly datasets are filed by ``filing_date``, but the universe query
+    matches on ``filing_date`` OR ``transaction_date``. A record can therefore
+    be filed in a later quarter than its transaction (late filing) or, in
+    anomalous data, in an earlier quarter. Every other archived quarter up to
+    the newest operational period is scanned so both directions are covered.
+    """
+    window_set = set(window_periods)
+    upper_period = max(
+        _quarter_period_for_date(end_date),
+        AcquisitionStateManager.normalize_period(reference_period),
+    )
+
+    return [
+        period
+        for period in _archive_periods(archive_backend)
+        if period not in window_set and period <= upper_period
+    ]
+
+
 def get_ticker_universe(
     database_url: str,
     start_date: str | None = None,
@@ -219,11 +280,17 @@ def get_ticker_universe(
         - With ``archive_backend`` and an explicit ``reference_period``, each
           quarter in the requested date window is routed once. Quarters inside
           the operational retention window and marked COMPLETED are read from
-          Neon. All other quarters are read from the verified R2 archive. A
-          quarter missing from both sources fails closed with
+          Neon. All other window quarters are read from the verified R2 archive.
+          A window quarter missing from both sources fails closed with
           ``PeriodNotFoundError``; an invalid archive fails closed with
-          ``DatasetIntegrityError``. Each quarter is read from exactly one
-          source, so records are never counted twice.
+          ``DatasetIntegrityError``.
+        - Archive mode also scans every other archived quarter up to the newest
+          operational period, because a record's filing quarter can differ from
+          its transaction quarter in either direction. Those quarters are read
+          from the archive only, and are never read again as window quarters, so
+          each record is counted once. Archive mode therefore performs one
+          verified archive read per archived quarter; the window is narrow, but
+          the scan is intentionally complete.
     """
     use_archive = archive_backend is not None
 
@@ -239,10 +306,12 @@ def get_ticker_universe(
                 "so the operational retention window can be evaluated."
             )
 
-        periods = _periods_for_date_window(start_date, end_date)
+        window_periods = _periods_for_date_window(start_date, end_date)
+        window_set = set(window_periods)
+
         location_map: dict[str, str] = {}
         missing_periods: list[str] = []
-        for period in periods:
+        for period in window_periods:
             location = resolve_period_storage_location(
                 database_url,
                 archive_backend,
@@ -251,9 +320,10 @@ def get_ticker_universe(
                 retention_years=retention_years,
                 initialize_state=False,
             )
-            location_map[period] = location
             if location == "MISSING":
                 missing_periods.append(period)
+            else:
+                location_map[period] = location
 
         if missing_periods:
             raise PeriodNotFoundError(
@@ -261,12 +331,33 @@ def get_ticker_universe(
                 "Neon database and R2 archive."
             )
 
+        cross_periods = _cross_quarter_periods(
+            window_periods,
+            start_date,
+            end_date,
+            reference_period,
+            archive_backend,
+        )
+
         rows: list[tuple[Any, Any, Any]] = []
-        for period in periods:
-            if location_map[period] == "NEON":
-                rows.extend(_query_neon_period_rows(database_url, period))
-            else:
+        for period in sorted(window_set | set(cross_periods)):
+            if period in window_set:
+                if location_map[period] == "NEON":
+                    rows.extend(_query_neon_period_rows(database_url, period))
+                else:
+                    rows.extend(_query_archive_period_rows(archive_backend, period))
+                continue
+
+            # A quarter outside the requested window can still hold a matching
+            # record through the other date column. It is read exactly once.
+            if archive_backend.exists(period):
                 rows.extend(_query_archive_period_rows(archive_backend, period))
+            elif AcquisitionStateManager.is_within_operational_retention(
+                period,
+                reference_period=reference_period,
+                retention_years=retention_years,
+            ):
+                rows.extend(_query_neon_period_rows(database_url, period))
     else:
         rows = _query_neon_rows(database_url, start_date, end_date)
 

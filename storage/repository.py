@@ -409,7 +409,7 @@ def store_insider_transaction(
         ownership_type,
         ownership_nature,
         source_url,
-        0,  # is_amendment
+        False,  # is_amendment
         None,  # date_of_orig_submission
         raw_payload_str,
         record_hash,
@@ -512,7 +512,10 @@ def store_bulk_insider_transactions(
 
         form_t = getattr(r, "form_type", None) or getattr(r, "form", None) or "4"
         acq_disp = getattr(r, "acquired_disposed", None)
-        is_amend = int(bool(getattr(r, "is_amendment", False)))
+        # PostgreSQL stores is_amendment as BOOLEAN, so the application must
+        # send a genuine bool. An integer value raises DatatypeMismatch
+        # (boolean column, smallint expression). SQLite accepts bool as 0/1.
+        is_amend = bool(getattr(r, "is_amendment", False))
         orig_sub_date = getattr(r, "date_of_orig_submission", None)
 
         val_tuple = (
