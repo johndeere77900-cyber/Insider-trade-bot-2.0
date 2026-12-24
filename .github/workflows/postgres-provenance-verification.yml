@@ -1,0 +1,95 @@
+name: PostgreSQL Provenance Verification
+
+on:
+  pull_request:
+    paths:
+      - "database/**"
+      - "storage/**"
+      - "tests/test_database.py"
+      - "tests/test_storage.py"
+      - "tests/test_source_period_provenance.py"
+      - "tests/test_sec_published_url_catalog.py"
+      - "tests/test_postgres_provenance_migration.py"
+      - ".github/workflows/postgres-provenance-verification.yml"
+  push:
+    branches:
+      - fix/sec-published-url-and-r2-catalog
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-provenance:
+    name: PostgreSQL 16 provenance migration and persistence
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Create disposable test database
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h localhost -U postgres -c "CREATE DATABASE pr30_test;"
+
+      - name: Verify PostgreSQL health before tests
+        env:
+          PGPASSWORD: postgres
+        run: |
+          pg_isready -h localhost -p 5432 -U postgres
+          psql -h localhost -U postgres -d pr30_test -c "SELECT version();"
+
+      - name: Compile Python files
+        run: python -m compileall -q main.py research archive tests database storage
+
+      - name: Run focused PostgreSQL provenance integration test
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
+        run: pytest -q tests/test_postgres_provenance_migration.py
+
+      - name: Run tests/test_database.py
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
+        run: pytest -q tests/test_database.py
+
+      - name: Run tests/test_storage.py
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
+        run: pytest -q tests/test_storage.py
+
+      - name: Run tests/test_source_period_provenance.py
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
+        run: pytest -q tests/test_source_period_provenance.py
+
+      - name: Run tests/test_sec_published_url_catalog.py
+        env:
+          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
+        run: pytest -q tests/test_sec_published_url_catalog.py
