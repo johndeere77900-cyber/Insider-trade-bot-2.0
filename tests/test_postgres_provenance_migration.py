@@ -1,8 +1,10 @@
 """Focused PostgreSQL integration test for PR #30 provenance migration.
 
 This test exercises the real PostgreSQL migration and ``store_provenance()``
-upsert behavior against a disposable PostgreSQL database. It is skipped when
-``POSTGRES_TEST_URL`` (or ``DATABASE_URL``) does not target PostgreSQL.
+upsert behavior against the dedicated disposable PostgreSQL test database
+``pr30_test``. It is skipped when ``POSTGRES_TEST_URL`` is missing or does
+not target PostgreSQL, and it fails closed unless the live PostgreSQL
+connection reports ``current_database() == 'pr30_test'``.
 """
 
 from __future__ import annotations
@@ -17,9 +19,42 @@ from storage.repository import (
     store_provenance,
 )
 
+DESIGNATED_TEST_DATABASE = "pr30_test"
+
 
 def _pg_url() -> str:
-    return os.getenv("POSTGRES_TEST_URL") or os.getenv("DATABASE_URL", "")
+    # Require the dedicated disposable PostgreSQL test database URL.
+    # Never fall back to DATABASE_URL, which may target production.
+    return (os.getenv("POSTGRES_TEST_URL") or "").strip()
+
+
+def _verify_designated_test_database(pg_url: str) -> None:
+    """Fail closed unless the live PostgreSQL connection is ``pr30_test``.
+
+    This check runs before any destructive SQL and verifies the database
+    identity against PostgreSQL itself rather than trusting the URL.
+    """
+    with connect(pg_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database()")
+            row = cur.fetchone()
+
+    if isinstance(row, dict):
+        actual_database = row.get("current_database")
+    elif hasattr(row, "keys"):
+        try:
+            actual_database = row["current_database"]
+        except (KeyError, IndexError, TypeError):
+            actual_database = row[0] if len(row) else None
+    else:
+        actual_database = row[0] if row is not None and len(row) else None
+
+    if actual_database != DESIGNATED_TEST_DATABASE:
+        raise RuntimeError(
+            "Refusing to run destructive provenance migration test: connected "
+            f"database is {actual_database!r}, expected "
+            f"{DESIGNATED_TEST_DATABASE!r}."
+        )
 
 
 def _column_info(pg_url: str) -> dict[str, tuple[str, str]]:
@@ -40,8 +75,12 @@ def _column_info(pg_url: str) -> dict[str, tuple[str, str]]:
 
 def test_postgres_provenance_migration_contract() -> None:
     pg_url = _pg_url()
-    if not is_postgresql_url(pg_url):
+    if not pg_url or not is_postgresql_url(pg_url):
         pytest.skip("PostgreSQL test database not available.")
+
+    # Fail closed unless the live connection is the designated disposable
+    # test database. This runs before any destructive SQL.
+    _verify_designated_test_database(pg_url)
 
     # 1. Recreate the original pre-PR provenance schema (no archive columns).
     with connect(pg_url) as conn:
