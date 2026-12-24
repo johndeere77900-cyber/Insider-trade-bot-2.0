@@ -31,6 +31,9 @@ from database.connection import _postgres_schema, initialize_database
 from storage.repository import get_dataset_period_provenance, store_provenance
 
 CURRENT_SEC_PATH = (
+    "https://www.sec.gov/files/datastandardsinnovation/data/insider-transactions-data-sets"
+)
+LEGACY_SEC_PATH = (
     "https://www.sec.gov/files/structureddata/data/insider-transactions-data-sets"
 )
 CATALOG_COLUMNS = {
@@ -136,9 +139,11 @@ def test_index_links_under_current_published_path_are_parsed() -> None:
 
     assert mapping == {"2026-Q2": q2, "2026-Q3": q3}
     assert mapping["2026-Q2"] == (
-        "https://www.sec.gov/files/structureddata/data/"
+        "https://www.sec.gov/files/datastandardsinnovation/data/"
         "insider-transactions-data-sets/2026q2_form345.zip"
     )
+    assert "datastandardsinnovation" in mapping["2026-Q2"]
+    assert "structureddata" not in mapping["2026-Q2"]
 
 
 def test_2026_q2_and_q3_use_exact_published_urls(monkeypatch) -> None:
@@ -169,6 +174,13 @@ def test_availability_verification_fails_closed_without_published_url(monkeypatc
     _patch_index(monkeypatch, [("2026-Q3", _published("2026-Q3"))])
 
     assert _default_verify_sec_coverage_reference("2026-Q2") is False
+
+
+def test_current_published_path_differs_from_legacy_path() -> None:
+    """The current published path is not the obsolete legacy path."""
+    assert CURRENT_SEC_PATH != LEGACY_SEC_PATH
+    assert "datastandardsinnovation" in CURRENT_SEC_PATH
+    assert "structureddata" in LEGACY_SEC_PATH
 
 
 def test_missing_period_url_fails_closed() -> None:
@@ -293,6 +305,95 @@ def test_production_acquisition_fails_closed_when_period_url_missing(
             "2006-Q1", "2006-Q1", reference_period="2006-Q2", force=True
         )
     assert downloads == []
+
+
+def test_verified_archive_reusable_when_period_absent_from_index(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import main
+
+    db_url, _ = _acquisition_env(monkeypatch, tmp_path, "reuse_absent")
+    first_url = "https://www.sec.gov/published-copy/2006q1_form345.zip"
+
+    downloads: list[str] = []
+
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
+        downloads.append(url)
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+        return target_path
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download
+    )
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+
+    # First run: period is published and gets archived.
+    _patch_index(monkeypatch, [("2006-Q1", first_url), ("2006-Q2", _published("2006-Q2"))])
+    assert (
+        main.run_historical_acquisition(
+            "2006-Q1", "2006-Q1", reference_period="2006-Q2", force=True
+        )
+        == 0
+    )
+    original = get_dataset_period_provenance(db_url, "2006-Q1")
+    assert original is not None
+    assert original["source_reference"] == first_url
+    assert len(downloads) == 1
+
+    # Second run: period is absent from the current SEC URL mapping, but the
+    # verified archive still exists and must be reused without a download.
+    _patch_index(monkeypatch, [("2006-Q2", _published("2006-Q2"))])
+    assert (
+        main.run_historical_acquisition(
+            "2006-Q1", "2006-Q1", reference_period="2006-Q2", force=True
+        )
+        == 0
+    )
+    assert len(downloads) == 1
+
+    reused = get_dataset_period_provenance(db_url, "2006-Q1")
+    assert reused is not None
+    assert reused["source_reference"] == first_url
+    assert reused["archive_object_key"] is not None
+
+
+def test_invalid_archive_is_not_silently_reused(
+    monkeypatch, tmp_path: Path
+) -> None:
+    import main
+    from archive import ArchiveError
+
+    db_url, archive_dir = _acquisition_env(monkeypatch, tmp_path, "invalid_reuse")
+    url = "https://www.sec.gov/published-copy/2006q1_form345.zip"
+
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n1\n")
+        return target_path
+
+    monkeypatch.setattr(
+        "data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download
+    )
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", lambda *a, **k: [])
+    _patch_index(monkeypatch, [("2006-Q1", url), ("2006-Q2", _published("2006-Q2"))])
+
+    assert (
+        main.run_historical_acquisition(
+            "2006-Q1", "2006-Q1", reference_period="2006-Q2", force=True
+        )
+        == 0
+    )
+
+    # Corrupt the immutable archive bytes in place.
+    zip_path = archive_dir / "2006-Q1.zip"
+    with open(zip_path, "wb") as f:
+        f.write(b"not a zip")
+
+    with pytest.raises(ArchiveError):
+        main.run_historical_acquisition(
+            "2006-Q1", "2006-Q1", reference_period="2006-Q2", force=True
+        )
 
 
 def test_existing_archive_reuse_preserves_original_provenance(

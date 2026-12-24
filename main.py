@@ -447,10 +447,11 @@ def run_historical_acquisition(
                         "checksum found in Neon; manual reconciliation is required."
                     )
 
-            # Exact URL authority: the URL published on the SEC index for this
-            # period. A period without a published URL fails closed here instead
-            # of rebuilding the obsolete URL pattern.
-            dataset_url = sec_index.url_for(period_str)
+            # A verified immutable archive is reusable without requiring its period to
+            # appear in the current SEC index. Resolve the exact published URL only
+            # when an archive must actually be (re)acquired; a missing URL then
+            # fails closed and never falls back to build_dataset_url().
+            dataset_url = None
 
             # Step 1: Reuse existing intact archive or recover incomplete archive or download anew
             archive_reused = False
@@ -462,6 +463,11 @@ def run_historical_acquisition(
                     f.write(zip_bytes)
                 saved_meta = archive_backend.metadata(period_str)
             else:
+                # An archive must actually be (re)acquired here, so the exact
+                # published SEC URL is required and fails closed when absent.
+                if dataset_url is None:
+                    dataset_url = sec_index.url_for(period_str)
+
                 # Check for partial / incomplete archive recovery.
                 #
                 # Storage errors MUST propagate. They must never be interpreted as
@@ -620,10 +626,16 @@ def run_historical_acquisition(
                     db_url, period_str, source="SEC", record_type="dataset_period"
                 )
                 original_reference = dataset_url
+                if not original_reference:
+                    original_reference = str(
+                        getattr(saved_meta, "source_url", "") or ""
+                    )
                 original_checksum = saved_meta.sha256
                 if existing_provenance is not None and archive_reused:
                     original_reference = str(
-                        existing_provenance.get("source_reference") or dataset_url
+                        existing_provenance.get("source_reference")
+                        or original_reference
+                        or ""
                     )
                     original_checksum = str(
                         existing_provenance.get("checksum") or saved_meta.sha256
@@ -675,7 +687,10 @@ def run_historical_acquisition(
             p_duplicates = 0
             batch = []
 
-            for raw_record in parse_dataset_zip(temp_zip_path, source_url=dataset_url):
+            parse_source_url = dataset_url or str(
+                getattr(saved_meta, "source_url", "") or ""
+            )
+            for raw_record in parse_dataset_zip(temp_zip_path, source_url=parse_source_url):
                 p_parsed += 1
                 norm_rec = normalize_bulk_record(raw_record)
                 val_res = validate_bulk_record(norm_rec)
