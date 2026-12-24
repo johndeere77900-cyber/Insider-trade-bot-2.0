@@ -295,7 +295,22 @@ def test_local_periods_cannot_override_global_authority(monkeypatch, tmp_path: P
     assert resolve_retention_reference_period("auto", database_url=db_url) == "2026-Q3"
 
 
-def test_isolated_historical_period_not_global_authority(tmp_path: Path) -> None:
+def test_isolated_historical_period_not_global_authority(monkeypatch, tmp_path: Path) -> None:
+    # This test asserts isolated-context behavior, which is only valid when no
+    # concrete database/R2/production resource is configured. When the suite is
+    # run with PostgreSQL enabled (DATABASE_URL set), unset those variables so
+    # the resource-free unit context is preserved without weakening safety.
+    for key in (
+        "DATABASE_URL",
+        "POSTGRES_TEST_URL",
+        "PRODUCTION_DATABASE_URL",
+        "PRODUCTION_R2_BUCKET",
+        "SEC_ARCHIVE_BUCKET",
+        "LEAN_TEST_DATABASE_URL",
+        "LEAN_TEST_R2_BUCKET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
     from data.acquisition_state import resolve_retention_reference_period
 
     assert (
