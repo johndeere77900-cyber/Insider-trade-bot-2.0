@@ -173,6 +173,14 @@ class S3SECArchive(SECArchiveInterface):
         norm_p = self._normalize_period(period)
         return f"{self.prefix}{norm_p}.json"
 
+    def zip_object_key(self, period: str) -> Optional[str]:
+        """Return the exact object key of the archived ZIP (for example sec-archives/2026-Q1.zip)."""
+        return self._zip_key(period)
+
+    def manifest_object_key(self, period: str) -> Optional[str]:
+        """Return the exact object key of the archive manifest (for example sec-archives/2026-Q1.json)."""
+        return self._manifest_key(period)
+
     def _object_exists(self, key: str) -> bool:
         client = self._get_client()
         try:

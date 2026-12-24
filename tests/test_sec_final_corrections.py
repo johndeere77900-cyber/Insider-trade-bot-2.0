@@ -192,6 +192,22 @@ def _fake_index(*periods):
     return "\n".join(lines)
 
 
+def _fake_index_snapshot(*periods):
+    """Return a SecDatasetIndex snapshot publishing the given periods."""
+    from data.acquisition_state import SecDatasetIndex
+
+    published = {}
+    for p in periods:
+        y = p[:4]
+        q = p[-1]
+        published[p] = (
+            "https://www.sec.gov/files/structureddata/data/"
+            f"insider-transactions-data-sets/{y}q{q}_form345.zip"
+        )
+    latest = max(published, key=lambda p: (int(p[:4]), int(p[-1])))
+    return SecDatasetIndex(published_urls=published, latest_period=latest)
+
+
 def test_discover_latest_rejects_older_reachable_quarter(monkeypatch) -> None:
     monkeypatch.setattr(
         "data.acquisition_state._fetch_sec_dataset_index",
@@ -745,7 +761,7 @@ def test_discovery_failure_prevents_database_and_archive_initialization(
         events.append("discovery")
         raise RuntimeError("SEC index page is unreachable")
 
-    monkeypatch.setattr(acq, "discover_latest_available_sec_period", fail_discovery)
+    monkeypatch.setattr(acq, "discover_sec_dataset_index", fail_discovery)
 
     def fail_init(*args, **kwargs):
         events.append("initialize_database")
@@ -792,7 +808,7 @@ def test_successful_discovery_initializes_database_and_ingests(
     calls: list[str] = []
 
     monkeypatch.setattr(
-        acq, "discover_latest_available_sec_period", lambda *a, **k: "2006-Q1"
+        acq, "discover_sec_dataset_index", lambda *a, **k: _fake_index_snapshot("2006-Q1")
     )
 
     original_init = acq.initialize_database
@@ -803,7 +819,7 @@ def test_successful_discovery_initializes_database_and_ingests(
 
     monkeypatch.setattr(acq, "initialize_database", tracking_init)
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=""):
         calls.append("download")
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
@@ -850,7 +866,7 @@ def _guard_infrastructure(monkeypatch, acq, events):
 
         return _fail
 
-    monkeypatch.setattr(acq, "discover_latest_available_sec_period", guard("discovery"))
+    monkeypatch.setattr(acq, "discover_sec_dataset_index", guard("discovery"))
     monkeypatch.setattr(acq, "initialize_database", guard("initialize_database"))
     monkeypatch.setattr("archive.get_archive_backend", guard("archive_backend"))
     monkeypatch.setattr(
@@ -943,7 +959,9 @@ def test_valid_period_range_still_acquires_every_quarter(
     calls: list[str] = []
 
     monkeypatch.setattr(
-        acq, "discover_latest_available_sec_period", lambda *a, **k: "2026-Q2"
+        acq,
+        "discover_sec_dataset_index",
+        lambda *a, **k: _fake_index_snapshot("2006-Q1", "2006-Q2", "2006-Q3", "2026-Q2"),
     )
     original_init = acq.initialize_database
 
@@ -953,7 +971,7 @@ def test_valid_period_range_still_acquires_every_quarter(
 
     monkeypatch.setattr(acq, "initialize_database", tracking_init)
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=""):
         calls.append(f"download-{year}-Q{qtr}")
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
