@@ -154,6 +154,12 @@ def run_acquisition(args: argparse.Namespace) -> tuple[MarketDataAcquisitionRepo
         requested_symbols = tuple(dict.fromkeys(raw_syms))
         unique_ticker_count = len(requested_symbols)
     else:
+        # This CLI reads only the operational Neon retention window. To resolve
+        # historical tickers after operational rows are removed, the caller must
+        # also pass archive_backend=<configured R2 backend> and
+        # reference_period=<latest authoritative SEC period>, and the intended
+        # retention_years. That integration needs an archive backend plus an
+        # SEC coverage reference, so it is not enabled here by default.
         universe_res = get_ticker_universe(
             database_url=db_url,
             start_date=start_date,
