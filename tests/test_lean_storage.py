@@ -299,8 +299,8 @@ def test_historical_acquisition_configuration_propagation(tmp_path, monkeypatch)
 
     captured_calls = []
 
-    def mock_store_bulk(database_url: str, records: list[Any], *, store_raw_payload: bool | None = None):
-        captured_calls.append((database_url, store_raw_payload))
+    def mock_store_bulk(database_url: str, records: list[Any], *, store_raw_payload: bool | None = None, source_period: str | None = None):
+        captured_calls.append((database_url, store_raw_payload, source_period))
         return len(records), 0
 
     monkeypatch.setattr("storage.repository.store_bulk_insider_transactions", mock_store_bulk)
@@ -341,8 +341,67 @@ def test_historical_acquisition_configuration_propagation(tmp_path, monkeypatch)
     main.run_historical_acquisition("2006-Q1", "2006-Q1", batch_size=5000, force=True, reference_period="2006-Q1")
 
     assert len(captured_calls) > 0
-    for _, passed_store_raw in captured_calls:
+    for _, passed_store_raw, passed_source_period in captured_calls:
         assert passed_store_raw is False
+        assert passed_source_period == "2006-Q1"
+
+
+def test_historical_acquisition_full_and_partial_batches_share_source_period(tmp_path, monkeypatch) -> None:
+    """Both full and final-partial batches forward the same acquisition period."""
+    monkeypatch.setenv("SEC_STORE_RAW_PAYLOAD", "false")
+    db_file = tmp_path / "batch_sp.db"
+    db_url = f"sqlite:///{db_file}"
+    initialize_database(db_url)
+
+    captured_calls = []
+
+    def mock_store_bulk(database_url, records, *, store_raw_payload=None, source_period=None):
+        captured_calls.append((database_url, len(records), store_raw_payload, source_period))
+        return len(records), 0
+
+    monkeypatch.setattr("storage.repository.store_bulk_insider_transactions", mock_store_bulk)
+
+    import zipfile
+    def mock_download(year, qtr, user_agent, target_path, **kwargs):
+        with zipfile.ZipFile(target_path, "w") as zf:
+            zf.writestr("test.txt", "dummy content")
+        return target_path
+
+    monkeypatch.setattr("data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download)
+    monkeypatch.setattr("storage.repository.store_provenance", lambda *a, **kw: None)
+
+    fake_raw = {
+        "accession_number": "0000000001-24-000001",
+        "issuer_cik": "0000000001",
+        "reporting_owner_name": "JOHN DOE",
+        "reporting_owner_cik": "0000000002",
+        "source": "SEC",
+        "source_url": "https://sec.gov",
+        "form_type": "4",
+        "record_hash": "hash_proc",
+        "raw": {"data": "test"},
+    }
+
+    def mock_parse(*args, **kwargs):
+        yield fake_raw
+        yield fake_raw
+        yield fake_raw
+
+    monkeypatch.setattr("data.sec_dataset_pipeline.parse_dataset_zip", mock_parse)
+
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("SEC_USER_AGENT", "TestAgent/1.0")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(tmp_path / "archive"))
+
+    import main
+    main.run_historical_acquisition("2006-Q1", "2006-Q1", batch_size=2, force=True, reference_period="2006-Q1")
+
+    assert len(captured_calls) == 2
+    assert captured_calls[0][1] == 2
+    assert captured_calls[1][1] == 1
+    for _, _, passed_store_raw, passed_source_period in captured_calls:
+        assert passed_store_raw is False
+        assert passed_source_period == "2006-Q1"
 
 
 @pytest.fixture(autouse=True)

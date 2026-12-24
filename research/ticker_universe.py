@@ -185,13 +185,17 @@ def _query_neon_null_filing_date_rows(
 ) -> list[tuple[Any, Any, Any, Any]]:
     """Read Neon rows with a NULL filing date that match the transaction window.
 
-    The stored transaction row has no SEC dataset period column, and a row with
-    a NULL ``filing_date`` gives no filing-quarter evidence. Its originating
-    period is therefore not recoverable and must not be assumed equal to the
-    transaction-date quarter. Instead, the row is matched directly against the
-    requested ``transaction_date`` window. The read is bounded by that window
-    and uses the existing (transaction_date, filing_date) index, so no
-    full-history scan happens.
+    Source-period provenance is now available on each stored transaction row
+    (``source_period``). A row with a NULL ``filing_date`` gives no
+    filing-quarter evidence, so its originating period is not inferred from
+    the transaction date. Instead, the row is matched directly against the
+    requested ``transaction_date`` window, and only rows whose
+    ``source_period`` is associated with ``ingestion_state`` and belongs to a
+    ``COMPLETED`` period are eligible. Failed, incomplete, unknown and NULL
+    source periods are excluded.
+
+    The read is bounded by the transaction-date window and uses the existing
+    (transaction_date, filing_date) index, so no full-history scan happens.
 
     The read is strictly read-only and never creates the database. An absent
     SQLite file holds no rows, so it is not created here.
@@ -204,14 +208,16 @@ def _query_neon_null_filing_date_rows(
     placeholder = "%s" if is_postgresql_url(database_url) else "?"
 
     query = f"""
-        SELECT ticker, filing_date, transaction_date, record_hash
-        FROM insider_transactions
-        WHERE ticker IS NOT NULL
-          AND ticker != ''
-          AND filing_date IS NULL
-          AND transaction_date IS NOT NULL
-          AND transaction_date >= {placeholder}
-          AND transaction_date <= {placeholder}
+        SELECT t.ticker, t.filing_date, t.transaction_date, t.record_hash
+        FROM insider_transactions t
+        JOIN ingestion_state i ON i.period = t.source_period
+        WHERE t.ticker IS NOT NULL
+          AND t.ticker != ''
+          AND t.filing_date IS NULL
+          AND t.transaction_date IS NOT NULL
+          AND t.transaction_date >= {placeholder}
+          AND t.transaction_date <= {placeholder}
+          AND i.status = 'COMPLETED'
     """
 
     with connect(database_url) as connection:
@@ -512,12 +518,15 @@ def get_ticker_universe(
           connection or query fails, the database exception propagates and no
           R2-only ticker universe is returned, because that could omit records
           held in Neon.
-        - A record with a NULL ``filing_date`` matches through its
-          ``transaction_date`` only. Its originating SEC dataset period is not
-          stored on the row, so it is not inferred from the transaction date.
+        - A record with a NULL ``filing_date`` is matched using its
+          ``transaction_date``. Its originating period is obtained from the
+          stored transaction-level ``source_period``, not inferred from
+          ``transaction_date``. Only rows whose ``source_period`` matches an
+          ``ingestion_state`` entry with status ``COMPLETED`` are eligible;
+          failed, incomplete, unknown and NULL source periods are excluded.
           Such rows are read from Neon with a bounded transaction-date window
-          query. Rows from all sources are deduplicated by ``record_hash``, so a
-          record present more than once is counted once.
+          query. Eligible rows from all sources are deduplicated by
+          ``record_hash``, so a record present more than once is counted once.
     """
     use_archive = archive_backend is not None
 

@@ -344,6 +344,7 @@ def store_insider_transaction(
     source_url: str | None = None,
     raw_payload: dict[str, Any],
     store_raw_payload: bool | None = None,
+    source_period: str | None = None,
 ) -> str:
     """Store an insider transaction and return its record hash."""
 
@@ -376,7 +377,8 @@ def store_insider_transaction(
         date_of_orig_submission,
         raw_payload,
         record_hash,
-        created_at
+        created_at,
+        source_period
     """
 
     raw_payload_str = (
@@ -414,6 +416,7 @@ def store_insider_transaction(
         raw_payload_str,
         record_hash,
         utc_now(),
+        source_period,
     )
 
     placeholders = ", ".join(
@@ -430,25 +433,39 @@ def store_insider_transaction(
                 )
                 VALUES (
                     {placeholders}
+                            )
+            ON CONFLICT (
+                source,
+                accession_number,
+                record_hash
+            )
+            DO UPDATE SET
+                source_period = COALESCE(
+                    insider_transactions.source_period,
+                    EXCLUDED.source_period
                 )
-                ON CONFLICT (
-                    source,
-                    accession_number,
-                    record_hash
-                )
-                DO NOTHING
                 """,
                 values,
             )
         else:
             connection.execute(
                 f"""
-                INSERT OR IGNORE INTO insider_transactions (
+                INSERT INTO insider_transactions (
                     {columns}
                 )
                 VALUES (
                     {placeholders}
                 )
+                ON CONFLICT (
+                    source,
+                    accession_number,
+                    record_hash
+                )
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        excluded.source_period
+                    )
                 """,
                 values,
             )
@@ -463,11 +480,21 @@ def store_bulk_insider_transactions(
     records: list[Any],
     *,
     store_raw_payload: bool | None = None,
+    source_period: str | None = None,
 ) -> tuple[int, int]:
     """
     Batch store normalized insider transactions with deduplication.
-    Note: Provenance is tracked at the dataset level (dataset_period) rather
-    than per-transaction to prevent massive database index/storage bloat.
+
+    The bulk acquisition caller supplies the authoritative dataset
+    ``source_period`` for every record in the batch. That explicit period is
+    the sole provenance source; record-level metadata never overrides it.
+    When no trusted period is supplied, the persisted ``source_period``
+    remains NULL.
+
+    Provenance is recorded at two levels: dataset-level ``dataset_period``
+    provenance records describe the downloaded SEC dataset, and each stored
+    transaction row also carries its per-transaction ``source_period``. These
+    are complementary and are not mutually exclusive.
 
     Returns:
         (inserted_count, duplicates_count)
@@ -483,7 +510,7 @@ def store_bulk_insider_transactions(
         form_type, transaction_code, security_title, shares, price,
         transaction_type, acquired_disposed, ownership_type, ownership_nature, source_url,
         is_amendment, date_of_orig_submission,
-        raw_payload, record_hash, created_at
+        raw_payload, record_hash, created_at, source_period
     """
 
     now = utc_now()
@@ -517,6 +544,10 @@ def store_bulk_insider_transactions(
         # (boolean column, smallint expression). SQLite accepts bool as 0/1.
         is_amend = bool(getattr(r, "is_amendment", False))
         orig_sub_date = getattr(r, "date_of_orig_submission", None)
+        # The explicit acquisition period supplied by the orchestrator is the
+        # sole authoritative provenance source for bulk ingestion. Record-level
+        # metadata is unrelated and must never override or substitute for it.
+        record_source_period = source_period
 
         val_tuple = (
             r.source,
@@ -543,6 +574,7 @@ def store_bulk_insider_transactions(
             raw_json,
             r_hash,
             now,
+            record_source_period,
         )
         rows_to_insert.append(val_tuple)
 
@@ -555,12 +587,23 @@ def store_bulk_insider_transactions(
             insert_sql = f"""
                 INSERT INTO insider_transactions ({columns})
                 VALUES ({placeholder_str})
-                ON CONFLICT (source, accession_number, record_hash) DO NOTHING
+                ON CONFLICT (source, accession_number, record_hash)
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        EXCLUDED.source_period
+                    )
             """
         else:
             insert_sql = f"""
-                INSERT OR IGNORE INTO insider_transactions ({columns})
+                INSERT INTO insider_transactions ({columns})
                 VALUES ({placeholder_str})
+                ON CONFLICT (source, accession_number, record_hash)
+                DO UPDATE SET
+                    source_period = COALESCE(
+                        insider_transactions.source_period,
+                        excluded.source_period
+                    )
             """
 
         if is_postgresql_url(database_url):
