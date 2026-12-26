@@ -202,6 +202,149 @@ def test_conflicting_period_urls_fail_closed() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Published SEC URL validation (security)
+# ---------------------------------------------------------------------------
+
+
+def test_parser_accepts_official_absolute_url() -> None:
+    published = _published("2026-Q3")
+    mapping = _parse_sec_dataset_index(_index_html([("2026-Q3", published)]))
+
+    assert mapping["2026-Q3"] == published
+
+
+def test_parser_accepts_genuine_sec_subdomain() -> None:
+    published = "https://data.sec.gov/files/2026q3_form345.zip"
+    mapping = _parse_sec_dataset_index(_index_html([("2026-Q3", published)]))
+
+    assert mapping["2026-Q3"] == published
+
+
+def test_parser_resolves_relative_link_against_official_host() -> None:
+    mapping = _parse_sec_dataset_index(
+        _index_html([("2026-Q3", "/files/2026q3_form345.zip")])
+    )
+
+    assert mapping["2026-Q3"] == "https://www.sec.gov/files/2026q3_form345.zip"
+
+
+@pytest.mark.parametrize(
+    "published",
+    [
+        "https://evil.example/files/2026q3_form345.zip",
+        "https://sec.gov.example.com/files/2026q3_form345.zip",
+        "https://www.sec.gov.attacker.test/files/2026q3_form345.zip",
+        "http://www.sec.gov/files/2026q3_form345.zip",
+        "https://user:secret@www.sec.gov/files/2026q3_form345.zip",
+        "https://www.sec.gov:8443/files/2026q3_form345.zip",
+        "https://www.sec.gov:bad/files/2026q3_form345.zip",
+        "https:///files/2026q3_form345.zip",
+        "https://www.sec.gov:/files/2026q3_form345.zip",
+        "https://[::1/files/2026q3_form345.zip",
+    ],
+)
+def test_parser_rejects_invalid_published_url(published: str) -> None:
+    """External, lookalike, insecure, credential, port and malformed URLs fail."""
+    with pytest.raises(ValueError):
+        _parse_sec_dataset_index(_index_html([("2026-Q3", published)]))
+
+
+def test_parser_accepts_explicit_port_443() -> None:
+    published = "https://www.sec.gov:443/files/2026q3_form345.zip"
+    mapping = _parse_sec_dataset_index(_index_html([("2026-Q3", published)]))
+
+    assert mapping["2026-Q3"] == published
+
+
+def test_parser_never_rebuilds_a_rejected_url() -> None:
+    """A rejected link fails the whole parse instead of being replaced."""
+    html = _index_html(
+        [
+            ("2026-Q2", _published("2026-Q2")),
+            ("2026-Q3", "https://evil.example/files/2026q3_form345.zip"),
+        ]
+    )
+    with pytest.raises(ValueError):
+        _parse_sec_dataset_index(html)
+
+
+def test_parsed_mapping_cannot_be_mutated() -> None:
+    mapping = _parse_sec_dataset_index(
+        _index_html([("2026-Q3", _published("2026-Q3"))])
+    )
+
+    with pytest.raises(TypeError):
+        mapping["2026-Q4"] = _published("2026-Q4")  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del mapping["2026-Q3"]  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        mapping.clear()  # type: ignore[attr-defined]
+
+
+def test_resolver_rejects_injected_invalid_mapping() -> None:
+    """Callers cannot bypass parser validation by supplying their own mapping."""
+    with pytest.raises(ValueError):
+        resolve_published_sec_dataset_url(
+            "2026-Q3",
+            published_urls={"2026-Q3": "https://evil.example/2026q3_form345.zip"},
+        )
+    with pytest.raises(ValueError):
+        resolve_published_sec_dataset_url(
+            "2026-Q3",
+            published_urls={"2026-Q3": "http://www.sec.gov/2026q3_form345.zip"},
+        )
+
+
+def test_snapshot_copies_and_freezes_source_mapping() -> None:
+    published = _published("2026-Q3")
+    source = {"2026-Q3": published}
+    index = SecDatasetIndex(published_urls=source, latest_period="2026-Q3")
+
+    source["2026-Q3"] = "https://evil.example/2026q3_form345.zip"
+    source["2026-Q4"] = _published("2026-Q4")
+
+    assert index.published_urls == {"2026-Q3": published}
+    assert index.url_for("2026-Q3") == published
+
+
+def test_snapshot_mapping_rejects_every_mutation() -> None:
+    index = SecDatasetIndex(
+        published_urls={"2026-Q3": _published("2026-Q3")}, latest_period="2026-Q3"
+    )
+
+    with pytest.raises(TypeError):
+        index.published_urls["2026-Q4"] = _published("2026-Q4")  # type: ignore[index]
+    with pytest.raises(TypeError):
+        del index.published_urls["2026-Q3"]  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        index.published_urls.clear()  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        index.published_urls.update(  # type: ignore[attr-defined]
+            {"2026-Q4": _published("2026-Q4")}
+        )
+    with pytest.raises(AttributeError):
+        index.published_urls.pop("2026-Q3")  # type: ignore[attr-defined]
+    with pytest.raises(AttributeError):
+        index.published_urls.setdefault(  # type: ignore[attr-defined]
+            "2026-Q4", _published("2026-Q4")
+        )
+    with pytest.raises(
+        (AttributeError, TypeError)
+    ):
+        SecDatasetIndex(  # frozen dataclass
+            published_urls={}, latest_period="2026-Q3"
+        ).published_urls = {}
+
+
+def test_snapshot_rejects_non_mapping_urls() -> None:
+    with pytest.raises(ValueError):
+        SecDatasetIndex(  # type: ignore[arg-type]
+            published_urls=[("2026-Q3", _published("2026-Q3"))],
+            latest_period="2026-Q3",
+        )
+
+
+# ---------------------------------------------------------------------------
 # Download functions honor the supplied URL
 # ---------------------------------------------------------------------------
 

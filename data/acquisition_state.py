@@ -35,9 +35,12 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from database.connection import connect, initialize_database, is_postgresql_url
 from storage.repository import _placeholder, _row_value, utc_now
@@ -61,6 +64,73 @@ _SEC_DATASET_LINK_PATTERN = re.compile(
     r'href\s*=\s*["\']([^"\']*?(\d{4})[qQ]([1-4])_form345\.zip)["\']',
     re.IGNORECASE,
 )
+
+# The only host that may publish a Form 345 dataset URL.
+_OFFICIAL_SEC_HOST = "sec.gov"
+
+# A hostname is a dot-separated list of DNS labels. This rejects empty labels,
+# trailing dots, embedded credentials and stray characters.
+_SEC_HOSTNAME_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+)
+
+
+def _validate_published_sec_url(url: Any) -> str:
+    """Validate one published SEC dataset URL and return it unchanged.
+
+    Only absolute HTTPS URLs on ``sec.gov`` or a genuine ``*.sec.gov``
+    subdomain are accepted. HTTP, external domains, lookalike domains such as
+    ``sec.gov.example.com``, embedded credentials, unexpected ports, whitespace
+    and malformed URLs are rejected with ValueError. The exact published URL is
+    returned, never a rebuilt replacement.
+    """
+    if not isinstance(url, str):
+        raise ValueError(f"Published SEC dataset URL is not text: {url!r}")
+    if not url or url != url.strip():
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+    if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in url):
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}") from exc
+
+    if parts.scheme.lower() != "https":
+        raise ValueError(
+            f"Published SEC dataset URL must use HTTPS: {url!r}"
+        )
+    if not parts.netloc:
+        raise ValueError(f"Published SEC dataset URL has no host: {url!r}")
+    if (
+        "@" in parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError(
+            f"Published SEC dataset URL must not contain credentials: {url!r}"
+        )
+    if port is not None and port != 443:
+        raise ValueError(
+            f"Published SEC dataset URL uses an unexpected port: {url!r}"
+        )
+    if parts.netloc.endswith(":"):
+        raise ValueError(
+            f"Published SEC dataset URL has an invalid port: {url!r}"
+        )
+
+    host = parts.hostname or ""
+    if not host or not _SEC_HOSTNAME_PATTERN.fullmatch(host.lower()):
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+    host_lower = host.lower()
+    if host_lower != _OFFICIAL_SEC_HOST and not host_lower.endswith(
+        "." + _OFFICIAL_SEC_HOST
+    ):
+        raise ValueError(
+            f"Published SEC dataset URL is not on the official SEC domain: {url!r}"
+        )
+    return url
 
 
 def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
@@ -356,12 +426,14 @@ def _fetch_sec_dataset_index(
     raise RuntimeError(f"Failed to fetch SEC index: {last_exc}") from last_exc
 
 
-def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
+def _parse_sec_dataset_index(text: Any) -> Mapping[str, str]:
     """Parse the SEC index page into a mapping of period -> published ZIP URL.
 
-    Returns a dict keyed by 'YYYY-QX'. Raises ValueError when the response is
-    missing, malformed, incomplete or inconsistent. A period with more than one
-    distinct published URL is treated as inconsistent and fails closed.
+    Returns an immutable mapping keyed by 'YYYY-QX'. Raises ValueError when the
+    response is missing, malformed, incomplete or inconsistent. Every published
+    URL is validated as an official SEC HTTPS URL before it is kept. A period
+    with more than one distinct published URL is treated as inconsistent and
+    fails closed.
     """
     if text is None:
         raise ValueError("SEC index response is missing")
@@ -378,6 +450,7 @@ def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
         url = match.group(1).strip()
         if url.startswith("/"):
             url = "https://www.sec.gov" + url
+        url = _validate_published_sec_url(url)
         try:
             year = int(match.group(2))
             quarter = int(match.group(3))
@@ -395,7 +468,7 @@ def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
 
     if not mapping:
         raise ValueError("No quarterly Form 345 datasets discovered on SEC index")
-    return mapping
+    return MappingProxyType(mapping)
 
 
 def _verify_sec_url_available(
@@ -461,7 +534,7 @@ def fetch_sec_dataset_index_mapping(
     timeout: int = 15,
     max_retries: int = 3,
     user_agent: Optional[str] = None,
-) -> Dict[str, str]:
+) -> Mapping[str, str]:
     """Fetch and parse the SEC index into one validated period -> exact URL map.
 
     The values are the exact links published on the official SEC index page.
@@ -477,10 +550,23 @@ def fetch_sec_dataset_index_mapping(
 
 @dataclass(frozen=True)
 class SecDatasetIndex:
-    """One validated SEC index snapshot: published URLs and latest period."""
+    """One validated SEC index snapshot: published URLs and latest period.
 
-    published_urls: Dict[str, str]
+    ``published_urls`` is stored as a read-only mapping proxy, so the snapshot
+    cannot be changed after it is created, even though the source was a plain
+    dict.
+    """
+
+    published_urls: Mapping[str, str]
     latest_period: str
+
+    def __post_init__(self) -> None:
+        urls = self.published_urls
+        if not isinstance(urls, MappingABC):
+            raise ValueError("Published SEC dataset URL mapping is malformed.")
+        object.__setattr__(
+            self, "published_urls", MappingProxyType(dict(urls))
+        )
 
     def url_for(self, period: str) -> str:
         """Return the exact published URL for period, or fail closed."""
@@ -518,7 +604,7 @@ def resolve_published_sec_dataset_url(
             max_retries=max_retries,
             user_agent=user_agent,
         )
-    if not isinstance(mapping, dict):
+    if not isinstance(mapping, MappingABC):
         raise ValueError("Published SEC dataset URL mapping is malformed.")
 
     url = str(mapping.get(norm) or "").strip()
@@ -528,7 +614,7 @@ def resolve_published_sec_dataset_url(
             f"period '{norm}'. The run fails closed instead of rebuilding the "
             "obsolete URL pattern."
         )
-    return url
+    return _validate_published_sec_url(url)
 
 
 def discover_sec_dataset_index(
