@@ -23,6 +23,8 @@ jobs:
     name: PostgreSQL 16 provenance migration and persistence
     runs-on: ubuntu-latest
 
+    # Disposable PostgreSQL instance. It lives only for this job and uses
+    # isolated, non-production credentials.
     services:
       postgres:
         image: postgres:16
@@ -37,6 +39,13 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+
+    env:
+      # Disposable CI-only credential for the disposable test database.
+      POSTGRES_TEST_USER: pr30_test_user
+      POSTGRES_TEST_PASSWORD: pr30_test_password
+      POSTGRES_TEST_DB: pr30_test
+      POSTGRES_TEST_URL: postgresql://pr30_test_user:pr30_test_password@127.0.0.1:5432/pr30_test
 
     steps:
       - name: Checkout repository
@@ -53,43 +62,38 @@ jobs:
           pip install -r requirements.txt
           pip install pytest
 
-      - name: Create disposable test database
+      - name: Create isolated disposable role and test database
         env:
           PGPASSWORD: postgres
         run: |
-          psql -h localhost -U postgres -c "CREATE DATABASE pr30_test;"
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE ${POSTGRES_TEST_USER} LOGIN PASSWORD '${POSTGRES_TEST_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE DATABASE ${POSTGRES_TEST_DB} OWNER ${POSTGRES_TEST_USER};"
 
-      - name: Verify PostgreSQL health before tests
+      - name: Verify disposable database before tests
         env:
-          PGPASSWORD: postgres
+          PGPASSWORD: "${POSTGRES_TEST_PASSWORD}"
         run: |
-          pg_isready -h localhost -p 5432 -U postgres
-          psql -h localhost -U postgres -d pr30_test -c "SELECT version();"
+          pg_isready -h 127.0.0.1 -p 5432 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}"
+          psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -v ON_ERROR_STOP=1 \
+            -c "SELECT current_database(), inet_server_addr(), inet_server_port(), version();"
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SELECT current_database()')" = "${POSTGRES_TEST_DB}"
 
       - name: Compile Python files
         run: python -m compileall -q main.py research archive tests database storage
 
       - name: Run focused PostgreSQL provenance integration test
-        env:
-          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
         run: pytest -q tests/test_postgres_provenance_migration.py
 
       - name: Run tests/test_database.py
-        env:
-          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
         run: pytest -q tests/test_database.py
 
       - name: Run tests/test_storage.py
-        env:
-          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
         run: pytest -q tests/test_storage.py
 
       - name: Run tests/test_source_period_provenance.py
-        env:
-          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
         run: pytest -q tests/test_source_period_provenance.py
 
       - name: Run tests/test_sec_published_url_catalog.py
-        env:
-          POSTGRES_TEST_URL: postgresql://postgres:postgres@localhost:5432/pr30_test
         run: pytest -q tests/test_sec_published_url_catalog.py
