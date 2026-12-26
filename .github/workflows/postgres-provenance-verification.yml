@@ -48,12 +48,15 @@ jobs:
       - name: Start disposable PostgreSQL 16 on host loopback
         run: |
           # Host networking keeps the server address loopback, which the test
-          # guard requires. The instance lives only for this job.
+          # guard requires. listen_addresses pins the server to loopback only,
+          # so it cannot accept connections on any other host address.
+          # The instance lives only for this job.
           docker run -d --name pr30-postgres --network host \
             -e POSTGRES_USER=postgres \
             -e POSTGRES_PASSWORD=postgres \
             -e POSTGRES_DB=postgres \
-            postgres:16
+            postgres:16 \
+            -c listen_addresses=127.0.0.1
           for attempt in $(seq 1 30); do
             if PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres \
               -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
@@ -81,6 +84,10 @@ jobs:
           psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -v ON_ERROR_STOP=1 \
             -c "SELECT current_database(), host(inet_server_addr()), inet_server_port(), version();"
           test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SELECT current_database()')" = "${POSTGRES_TEST_DB}"
+          # The server must report loopback as its own address.
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SELECT host(inet_server_addr())')" = "127.0.0.1"
+          # listen_addresses must be pinned to loopback only.
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SHOW listen_addresses')" = "127.0.0.1"
 
       - name: Compile Python files
         run: python -m compileall -q main.py research archive tests database storage
