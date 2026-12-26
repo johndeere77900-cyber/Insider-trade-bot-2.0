@@ -23,23 +23,6 @@ jobs:
     name: PostgreSQL 16 provenance migration and persistence
     runs-on: ubuntu-latest
 
-    # Disposable PostgreSQL instance. It lives only for this job and uses
-    # isolated, non-production credentials.
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_DB: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     env:
       # Disposable CI-only credential for the disposable test database.
       POSTGRES_TEST_USER: pr30_test_user
@@ -61,6 +44,27 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
           pip install pytest
+
+      - name: Start disposable PostgreSQL 16 on host loopback
+        run: |
+          # Host networking keeps the server address loopback, which the test
+          # guard requires. The instance lives only for this job.
+          docker run -d --name pr30-postgres --network host \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=postgres \
+            postgres:16
+          for attempt in $(seq 1 30); do
+            if PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres \
+              -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
+              echo "PostgreSQL 16 is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "PostgreSQL 16 did not become ready." >&2
+          docker logs pr30-postgres
+          exit 1
 
       - name: Create isolated disposable role and test database
         run: |
@@ -95,3 +99,7 @@ jobs:
 
       - name: Run tests/test_sec_published_url_catalog.py
         run: pytest -q tests/test_sec_published_url_catalog.py
+
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker rm -f pr30-postgres
