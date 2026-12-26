@@ -46,6 +46,14 @@ class FilesystemSECArchive(SECArchiveInterface):
         norm_p = self._normalize_period(period)
         return os.path.join(self.base_path, f"{norm_p}.json")
 
+    def zip_object_key(self, period: str) -> Optional[str]:
+        """Return the archive-relative ZIP name (for example 2026-Q1.zip)."""
+        return f"{self._normalize_period(period)}.zip"
+
+    def manifest_object_key(self, period: str) -> Optional[str]:
+        """Return the archive-relative manifest name (for example 2026-Q1.json)."""
+        return f"{self._normalize_period(period)}.json"
+
     def exists(self, period: str) -> bool:
         z_path = self._zip_path(period)
         m_path = self._manifest_path(period)

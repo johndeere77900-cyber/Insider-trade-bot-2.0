@@ -12,10 +12,14 @@ or R2 archive contents:
 
 - Source: https://www.sec.gov/data-research/sec-markets-data/insider-transactions-data-sets
   (the SEC's own insider-transactions data-sets index page).
-- Discovery method: fetch the index page, parse every published quarterly
-  Form 345 archive link (``YYYYqN_form345.zip``), and select the maximum
-  quarter by (year, quarter). The selected period's published ZIP URL is then
+- Discovery method: fetch the index page once, parse every published
+  quarterly Form 345 archive link (``YYYYqN_form345.zip``) into one validated
+  ``period -> exact published URL`` mapping, and select the maximum quarter by
+  (year, quarter). The selected period's exact published ZIP URL is then
   verified as reachable.
+- URL authority: acquisition downloads and availability verification use the
+  exact URL published on the SEC index. A URL is never rebuilt from the legacy
+  ``build_dataset_url()`` pattern, and a missing published URL fails closed.
 - Validation rules: the page must be reachable and non-empty; at least one
   well-formed quarterly link must be present; a period may not have two
   distinct published URLs; the selected ZIP URL must be reachable.
@@ -31,9 +35,12 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 from database.connection import connect, initialize_database, is_postgresql_url
 from storage.repository import _placeholder, _row_value, utc_now
@@ -57,6 +64,73 @@ _SEC_DATASET_LINK_PATTERN = re.compile(
     r'href\s*=\s*["\']([^"\']*?(\d{4})[qQ]([1-4])_form345\.zip)["\']',
     re.IGNORECASE,
 )
+
+# The only host that may publish a Form 345 dataset URL.
+_OFFICIAL_SEC_HOST = "sec.gov"
+
+# A hostname is a dot-separated list of DNS labels. This rejects empty labels,
+# trailing dots, embedded credentials and stray characters.
+_SEC_HOSTNAME_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$"
+)
+
+
+def _validate_published_sec_url(url: Any) -> str:
+    """Validate one published SEC dataset URL and return it unchanged.
+
+    Only absolute HTTPS URLs on ``sec.gov`` or a genuine ``*.sec.gov``
+    subdomain are accepted. HTTP, external domains, lookalike domains such as
+    ``sec.gov.example.com``, embedded credentials, unexpected ports, whitespace
+    and malformed URLs are rejected with ValueError. The exact published URL is
+    returned, never a rebuilt replacement.
+    """
+    if not isinstance(url, str):
+        raise ValueError(f"Published SEC dataset URL is not text: {url!r}")
+    if not url or url != url.strip():
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+    if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in url):
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}") from exc
+
+    if parts.scheme.lower() != "https":
+        raise ValueError(
+            f"Published SEC dataset URL must use HTTPS: {url!r}"
+        )
+    if not parts.netloc:
+        raise ValueError(f"Published SEC dataset URL has no host: {url!r}")
+    if (
+        "@" in parts.netloc
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        raise ValueError(
+            f"Published SEC dataset URL must not contain credentials: {url!r}"
+        )
+    if port is not None and port != 443:
+        raise ValueError(
+            f"Published SEC dataset URL uses an unexpected port: {url!r}"
+        )
+    if parts.netloc.endswith(":"):
+        raise ValueError(
+            f"Published SEC dataset URL has an invalid port: {url!r}"
+        )
+
+    host = parts.hostname or ""
+    if not host or not _SEC_HOSTNAME_PATTERN.fullmatch(host.lower()):
+        raise ValueError(f"Malformed published SEC dataset URL: {url!r}")
+    host_lower = host.lower()
+    if host_lower != _OFFICIAL_SEC_HOST and not host_lower.endswith(
+        "." + _OFFICIAL_SEC_HOST
+    ):
+        raise ValueError(
+            f"Published SEC dataset URL is not on the official SEC domain: {url!r}"
+        )
+    return url
 
 
 def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
@@ -226,20 +300,14 @@ def _default_verify_sec_coverage_reference(period: str) -> bool:
     """Validate a candidate period against the authoritative SEC dataset source.
 
     The reference is independently verifiable only when the official SEC bulk
-    dataset for that period is actually published and reachable. A manually
-    supplied quarter string or a valid date format alone is never accepted as
-    proof. Network or HTTP failures fail closed (return False).
+    dataset for that period is actually published and reachable. The exact URL
+    published on the SEC index is used; it is never rebuilt from the legacy
+    ``build_dataset_url()`` pattern. A manually supplied quarter string or a
+    valid date format alone is never accepted as proof. Network, HTTP, missing
+    or malformed index data fail closed (return False).
     """
     try:
-        year = int(str(period)[:4])
-        quarter = int(str(period)[-1])
-    except (TypeError, ValueError):
-        return False
-
-    try:
-        from data.sec_dataset_pipeline import build_dataset_url
-
-        url = build_dataset_url(year, quarter)
+        url = resolve_published_sec_dataset_url(period)
     except Exception:
         return False
 
@@ -249,18 +317,7 @@ def _default_verify_sec_coverage_reference(period: str) -> bool:
         or "InsiderTradeBot/1.0 (sec-coverage-verification)"
     )
     try:
-        import urllib.request
-
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": user_agent,
-                "Accept": "application/zip, application/octet-stream, */*",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=10) as response:
-            status = getattr(response, "status", 200)
-            return bool(200 <= int(status) < 300)
+        return bool(_verify_sec_url_available(url, user_agent=user_agent, timeout=10))
     except Exception:
         return False
 
@@ -369,12 +426,14 @@ def _fetch_sec_dataset_index(
     raise RuntimeError(f"Failed to fetch SEC index: {last_exc}") from last_exc
 
 
-def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
+def _parse_sec_dataset_index(text: Any) -> Mapping[str, str]:
     """Parse the SEC index page into a mapping of period -> published ZIP URL.
 
-    Returns a dict keyed by 'YYYY-QX'. Raises ValueError when the response is
-    missing, malformed, incomplete or inconsistent. A period with more than one
-    distinct published URL is treated as inconsistent and fails closed.
+    Returns an immutable mapping keyed by 'YYYY-QX'. Raises ValueError when the
+    response is missing, malformed, incomplete or inconsistent. Every published
+    URL is validated as an official SEC HTTPS URL before it is kept. A period
+    with more than one distinct published URL is treated as inconsistent and
+    fails closed.
     """
     if text is None:
         raise ValueError("SEC index response is missing")
@@ -391,6 +450,7 @@ def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
         url = match.group(1).strip()
         if url.startswith("/"):
             url = "https://www.sec.gov" + url
+        url = _validate_published_sec_url(url)
         try:
             year = int(match.group(2))
             quarter = int(match.group(3))
@@ -408,7 +468,7 @@ def _parse_sec_dataset_index(text: Any) -> Dict[str, str]:
 
     if not mapping:
         raise ValueError("No quarterly Form 345 datasets discovered on SEC index")
-    return mapping
+    return MappingProxyType(mapping)
 
 
 def _verify_sec_url_available(
@@ -464,6 +524,143 @@ def _verify_sec_url_available(
         return False
 
 
+def _sec_period_sort_key(period: str) -> Tuple[int, int]:
+    """Return the (year, quarter) sort key for a 'YYYY-QX' period."""
+    return (int(period[:4]), int(period[-1]))
+
+
+def fetch_sec_dataset_index_mapping(
+    index_url: Optional[str] = None,
+    timeout: int = 15,
+    max_retries: int = 3,
+    user_agent: Optional[str] = None,
+) -> Mapping[str, str]:
+    """Fetch and parse the SEC index into one validated period -> exact URL map.
+
+    The values are the exact links published on the official SEC index page.
+    Callers must use them as-is and must never rebuild a URL from the legacy
+    ``build_dataset_url()`` pattern. Any network, HTTP, timeout, missing,
+    malformed or inconsistent response raises (fail closed).
+    """
+    text = _fetch_sec_dataset_index(
+        url=index_url, timeout=timeout, max_retries=max_retries, user_agent=user_agent
+    )
+    return _parse_sec_dataset_index(text)
+
+
+@dataclass(frozen=True)
+class SecDatasetIndex:
+    """One validated SEC index snapshot: published URLs and latest period.
+
+    ``published_urls`` is stored as a read-only mapping proxy, so the snapshot
+    cannot be changed after it is created, even though the source was a plain
+    dict.
+    """
+
+    published_urls: Mapping[str, str]
+    latest_period: str
+
+    def __post_init__(self) -> None:
+        urls = self.published_urls
+        if not isinstance(urls, MappingABC):
+            raise ValueError("Published SEC dataset URL mapping is malformed.")
+        object.__setattr__(
+            self, "published_urls", MappingProxyType(dict(urls))
+        )
+
+    def url_for(self, period: str) -> str:
+        """Return the exact published URL for period, or fail closed."""
+        return resolve_published_sec_dataset_url(
+            period, published_urls=self.published_urls
+        )
+
+
+def resolve_published_sec_dataset_url(
+    period: str,
+    published_urls: Optional[Any] = None,
+    index_url: Optional[str] = None,
+    timeout: int = 15,
+    max_retries: int = 3,
+    user_agent: Optional[str] = None,
+) -> str:
+    """Return the exact SEC URL published for a period.
+
+    The URL always comes from the official SEC index mapping. It is never
+    reconstructed from the legacy URL pattern, and a missing or malformed entry
+    fails closed with ValueError or RuntimeError.
+    """
+    norm = AcquisitionStateManager.normalize_period(period)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        raise ValueError(
+            f"Invalid period '{period}'. Expected format YYYY-Q1, YYYY-Q2, "
+            "YYYY-Q3, or YYYY-Q4."
+        )
+
+    mapping = published_urls
+    if mapping is None:
+        mapping = fetch_sec_dataset_index_mapping(
+            index_url=index_url,
+            timeout=timeout,
+            max_retries=max_retries,
+            user_agent=user_agent,
+        )
+    if not isinstance(mapping, MappingABC):
+        raise ValueError("Published SEC dataset URL mapping is malformed.")
+
+    url = str(mapping.get(norm) or "").strip()
+    if not url:
+        raise RuntimeError(
+            f"No published SEC dataset URL was found on the SEC index for "
+            f"period '{norm}'. The run fails closed instead of rebuilding the "
+            "obsolete URL pattern."
+        )
+    return _validate_published_sec_url(url)
+
+
+def discover_sec_dataset_index(
+    index_url: Optional[str] = None,
+    timeout: int = 15,
+    max_retries: int = 3,
+    user_agent: Optional[str] = None,
+    verify: bool = True,
+) -> SecDatasetIndex:
+    """Discover the SEC index into one validated snapshot (mapping + latest).
+
+    Fetches the official index page once, parses every published quarterly
+    archive link into a ``period -> exact published URL`` mapping, selects the
+    maximum quarter by (year, quarter), and verifies that the selected period's
+    exact published URL is reachable when ``verify`` is True.
+
+    Validation rules:
+    - The index page must be reachable and non-empty.
+    - At least one quarterly Form 345 archive link must be present.
+    - All links must be well-formed 'YYYYqN_form345.zip' references.
+    - A period may not have two distinct published URLs (inconsistent -> fail).
+    - The selected (latest) period's published URL must be reachable.
+
+    Any network error, HTTP error, timeout, missing/malformed/incomplete or
+    inconsistent response, or unreachable ZIP fails closed with a RuntimeError
+    or ValueError.
+    """
+    mapping = fetch_sec_dataset_index_mapping(
+        index_url=index_url, timeout=timeout, max_retries=max_retries, user_agent=user_agent
+    )
+
+    latest = max(mapping.keys(), key=_sec_period_sort_key)
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(latest):
+        raise ValueError(f"Discovered invalid period: {latest!r}")
+
+    if verify:
+        url = mapping[latest]
+        ua = user_agent or os.environ.get("SEC_USER_AGENT") or os.environ.get("SEC_USER_AGENT_STRING")
+        if not _verify_sec_url_available(url, user_agent=ua, timeout=timeout):
+            raise RuntimeError(
+                f"The discovered latest SEC period '{latest}' could not be "
+                f"verified against the authoritative SEC source ({url})."
+            )
+    return SecDatasetIndex(published_urls=mapping, latest_period=latest)
+
+
 def discover_latest_available_sec_period(
     index_url: Optional[str] = None,
     timeout: int = 15,
@@ -477,41 +674,20 @@ def discover_latest_available_sec_period(
     (SEC_INSIDER_DATASETS_INDEX_URL). Method: fetch the page, parse every
     published quarterly archive link, and select the maximum quarter by
     (year, quarter). The selected period is then validated against the official
-    SEC dataset source by confirming its published ZIP URL is reachable.
-
-    Validation rules:
-    - The index page must be reachable and non-empty.
-    - At least one quarterly Form 345 archive link must be present.
-    - All links must be well-formed 'YYYYqN_form345.zip' references.
-    - A period may not have two distinct published URLs (inconsistent -> fail).
-    - The selected (latest) period's ZIP URL must be reachable (when verify=True).
+    SEC dataset source by confirming its exact published ZIP URL is reachable.
 
     Failure behavior: any network error, HTTP error, timeout, missing/malformed/
     incomplete/inconsistent response, or unreachable ZIP fails closed with a
     RuntimeError or ValueError. The latest period is never inferred from the
     current calendar quarter, Neon ingestion state, or R2 archive contents.
     """
-    text = _fetch_sec_dataset_index(
-        url=index_url, timeout=timeout, max_retries=max_retries, user_agent=user_agent
-    )
-    mapping = _parse_sec_dataset_index(text)
-
-    def _period_key(period: str) -> Tuple[int, int]:
-        return (int(period[:4]), int(period[-1]))
-
-    latest = max(mapping.keys(), key=_period_key)
-    if not _QUARTER_PERIOD_PATTERN.fullmatch(latest):
-        raise ValueError(f"Discovered invalid period: {latest!r}")
-
-    if verify:
-        url = mapping[latest]
-        ua = user_agent or os.environ.get("SEC_USER_AGENT") or os.environ.get("SEC_USER_AGENT_STRING")
-        if not _verify_sec_url_available(url, user_agent=ua, timeout=timeout):
-            raise RuntimeError(
-                f"The discovered latest SEC period '{latest}' could not be "
-                f"verified against the authoritative SEC source ({url})."
-            )
-    return latest
+    return discover_sec_dataset_index(
+        index_url=index_url,
+        timeout=timeout,
+        max_retries=max_retries,
+        user_agent=user_agent,
+        verify=verify,
+    ).latest_period
 
 
 # Backwards/alternative aliases for the discovery helpers.
@@ -522,6 +698,11 @@ parse_sec_dataset_index = _parse_sec_dataset_index
 _parse_sec_coverage_index = _parse_sec_dataset_index
 verify_sec_url_available = _verify_sec_url_available
 _check_sec_url_available = _verify_sec_url_available
+
+discover_sec_dataset_index_snapshot = discover_sec_dataset_index
+resolve_published_sec_url = resolve_published_sec_dataset_url
+get_published_sec_dataset_url = resolve_published_sec_dataset_url
+fetch_published_sec_dataset_urls = fetch_sec_dataset_index_mapping
 
 discover_latest_sec_period = discover_latest_available_sec_period
 discover_latest_sec_dataset_period = discover_latest_available_sec_period
@@ -880,6 +1061,41 @@ def resolve_sec_index_authority(
     requested = validate_retention_reference_input(reference_period)
     _check_reference_end_period(requested, end_period)
     return _discover_sec_authority(requested)
+
+
+def resolve_sec_index_authority_and_index(
+    reference_period: Optional[str],
+    *,
+    end_period: Optional[str] = None,
+) -> Tuple[str, SecDatasetIndex]:
+    """Resolve SEC index authority and return the single validated index snapshot.
+
+    The SEC index is fetched and parsed exactly once. The same snapshot supplies
+    the authoritative latest period and the exact published URL for every
+    acquired quarter, so acquisition never runs an independent second discovery
+    and never rebuilds a URL. Performs no database or archive access.
+    """
+    requested = validate_retention_reference_input(reference_period)
+    _check_reference_end_period(requested, end_period)
+
+    try:
+        index = discover_sec_dataset_index()
+    except Exception as exc:
+        if requested == "auto":
+            raise ValueError(
+                "reference_period 'auto' cannot be resolved: SEC index discovery "
+                "failed; production acquisition stops before any database or "
+                "archive mutation."
+            ) from exc
+        raise ValueError(
+            f"The explicit reference_period '{requested}' could not be verified "
+            f"against genuine SEC index discovery: {exc}"
+        ) from exc
+
+    discovered_norm = _discover_sec_authority(
+        requested, discovered_period=index.latest_period
+    )
+    return discovered_norm, index
 
 
 def resolve_retention_reference_period(

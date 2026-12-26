@@ -322,6 +322,18 @@ class SECArchiveInterface(ABC):
         - Overwriting different content is strictly forbidden under all circumstances.
         """
 
+    def zip_object_key(self, period: str) -> Optional[str]:
+        """Return the backend object key of the archived ZIP, when it has one.
+
+        Object-storage backends return the exact key they use (for example
+        ``sec-archives/2026-Q1.zip``). Backends without object keys return None.
+        """
+        return None
+
+    def manifest_object_key(self, period: str) -> Optional[str]:
+        """Return the backend object key of the archived manifest, when it has one."""
+        return None
+
     @abstractmethod
     def get(self, period: str) -> bytes:
         """

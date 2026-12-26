@@ -185,6 +185,43 @@ def _flush_bulk_insider_batch(
     )
 
 
+def _archive_catalog_pointers(archive_backend, period: str, meta):
+    """Return explicit archive pointers and metadata for the Neon catalog.
+
+    Keys come from the archive backend's own key conventions (for example
+    ``sec-archives/2026-Q1.zip`` and ``sec-archives/2026-Q1.json``). The verified
+    manifest archive_path is the fallback pointer for the ZIP object.
+    """
+    archive_key = None
+    manifest_key = None
+
+    zip_getter = getattr(archive_backend, "zip_object_key", None)
+    if callable(zip_getter):
+        archive_key = zip_getter(period)
+
+    manifest_getter = getattr(archive_backend, "manifest_object_key", None)
+    if callable(manifest_getter):
+        manifest_key = manifest_getter(period)
+
+    if not archive_key:
+        archive_key = str(getattr(meta, "archive_path", "") or "") or None
+
+    size = getattr(meta, "file_size_bytes", None)
+    try:
+        size_bytes = int(size) if size is not None else None
+    except (TypeError, ValueError):
+        size_bytes = None
+    if size_bytes is not None and size_bytes < 0:
+        size_bytes = None
+
+    return (
+        str(archive_key) if archive_key else None,
+        str(manifest_key) if manifest_key else None,
+        size_bytes,
+        "zip",
+    )
+
+
 def run_historical_acquisition(
     start_period: str,
     end_period: str,
@@ -201,7 +238,7 @@ def run_historical_acquisition(
     """
     from data.acquisition_state import (
         resolve_retention_reference_period,
-        resolve_sec_index_authority,
+        resolve_sec_index_authority_and_index,
         validate_acquisition_period_range,
         validate_retention_reference_input,
     )
@@ -216,8 +253,10 @@ def run_historical_acquisition(
 
     # Resolve genuine SEC index discovery and explicit-quarter equality before
     # any database schema creation, migration, archive access or ingestion. A
-    # discovery failure stops the run here, before any mutation.
-    discovered_period = resolve_sec_index_authority(
+    # discovery failure stops the run here, before any mutation. The SEC index is
+    # fetched and parsed once; the same snapshot supplies the exact published
+    # URL for every acquired quarter.
+    discovered_period, sec_index = resolve_sec_index_authority_and_index(
         retention_request, end_period=end_period
     )
 
@@ -239,7 +278,6 @@ def run_historical_acquisition(
         get_period_authority_report,
     )
     from data.sec_dataset_pipeline import (
-        build_dataset_url,
         download_dataset_zip_to_file,
         normalize_bulk_record,
         parse_dataset_zip,
@@ -253,6 +291,7 @@ def run_historical_acquisition(
         is_postgresql_url,
         store_bulk_insider_transactions,
         store_provenance,
+        get_dataset_period_provenance,
         get_dataset_period_provenance_checksum,
         ProvenanceChecksumMismatchError,
         ProvenanceChecksumMissingError,
@@ -408,16 +447,27 @@ def run_historical_acquisition(
                         "checksum found in Neon; manual reconciliation is required."
                     )
 
-            dataset_url = build_dataset_url(year, qtr)
+            # A verified immutable archive is reusable without requiring its period to
+            # appear in the current SEC index. Resolve the exact published URL only
+            # when an archive must actually be (re)acquired; a missing URL then
+            # fails closed and never falls back to build_dataset_url().
+            dataset_url = None
 
             # Step 1: Reuse existing intact archive or recover incomplete archive or download anew
+            archive_reused = False
             if archive_backend.exists(period_str):
+                archive_reused = True
                 print(f"Period {period_str}: Found existing immutable archive. Reusing archive.")
                 zip_bytes = archive_backend.get(period_str)
                 with open(temp_zip_path, "wb") as f:
                     f.write(zip_bytes)
                 saved_meta = archive_backend.metadata(period_str)
             else:
+                # An archive must actually be (re)acquired here, so the exact
+                # published SEC URL is required and fails closed when absent.
+                if dataset_url is None:
+                    dataset_url = sec_index.url_for(period_str)
+
                 # Check for partial / incomplete archive recovery.
                 #
                 # Storage errors MUST propagate. They must never be interpreted as
@@ -502,7 +552,13 @@ def run_historical_acquisition(
 
                 # Download from SEC if temp ZIP is not available or not valid
                 if not os.path.exists(temp_zip_path) or os.path.getsize(temp_zip_path) == 0 or not zipfile.is_zipfile(temp_zip_path):
-                    download_dataset_zip_to_file(year, qtr, user_agent=user_agent, target_path=temp_zip_path)
+                    download_dataset_zip_to_file(
+                        year,
+                        qtr,
+                        user_agent=user_agent,
+                        target_path=temp_zip_path,
+                        url=dataset_url,
+                    )
                     periods_downloaded += 1
 
                 # ZIP Validation must happen before the first immutable archive
@@ -562,14 +618,50 @@ def run_historical_acquisition(
             # are only recovering their R2 archive. Re-running store_provenance
             # here would overwrite historical evidence.
             if not archive_reacquire_only:
+                # Never rewrite an original SEC source URL or checksum just
+                # because the SEC publishes a different URL today. The first
+                # preserved provenance stays authoritative; only missing archive
+                # pointers and metadata are added.
+                existing_provenance = get_dataset_period_provenance(
+                    db_url, period_str, source="SEC", record_type="dataset_period"
+                )
+                original_reference = dataset_url
+                if not original_reference:
+                    original_reference = str(
+                        getattr(saved_meta, "source_url", "") or ""
+                    )
+                original_checksum = saved_meta.sha256
+                if existing_provenance is not None and archive_reused:
+                    original_reference = str(
+                        existing_provenance.get("source_reference")
+                        or original_reference
+                        or ""
+                    )
+                    original_checksum = str(
+                        existing_provenance.get("checksum") or saved_meta.sha256
+                    )
+
+                (
+                    archive_object_key,
+                    manifest_object_key,
+                    file_size_bytes,
+                    archive_format,
+                ) = _archive_catalog_pointers(
+                    archive_backend, period_str, saved_meta
+                )
+
                 store_provenance(
                     db_url,
                     record_type="dataset_period",
                     record_id=period_str,
                     source="SEC",
-                    source_reference=dataset_url,
-                    checksum=saved_meta.sha256,
+                    source_reference=original_reference,
+                    checksum=original_checksum,
                     validation_status="validated",
+                    archive_object_key=archive_object_key,
+                    manifest_object_key=manifest_object_key,
+                    file_size_bytes=file_size_bytes,
+                    archive_format=archive_format,
                 )
 
             if archive_reacquire_only:
@@ -595,7 +687,10 @@ def run_historical_acquisition(
             p_duplicates = 0
             batch = []
 
-            for raw_record in parse_dataset_zip(temp_zip_path, source_url=dataset_url):
+            parse_source_url = dataset_url or str(
+                getattr(saved_meta, "source_url", "") or ""
+            )
+            for raw_record in parse_dataset_zip(temp_zip_path, source_url=parse_source_url):
                 p_parsed += 1
                 norm_rec = normalize_bulk_record(raw_record)
                 val_res = validate_bulk_record(norm_rec)

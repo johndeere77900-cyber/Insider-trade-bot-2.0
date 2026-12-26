@@ -381,8 +381,15 @@ def test_download_dataset_zip_to_file_retries(monkeypatch, tmp_path):
 
     target_file = tmp_path / "test.zip"
     with pytest.raises(SECDatasetDownloadError) as exc_info:
-        download_dataset_zip_to_file(2006, 1, "UserAgent", str(target_file), max_retries=3)
-
-    # Note: 404 immediately raises without retrying further, so 2 transient URLErrors + 1 HTTP 404 = 3 attempts total.
+        download_dataset_zip_to_file(
+            2006,
+            1,
+            "UserAgent",
+            str(target_file),
+            max_retries=3,
+            url="https://www.sec.gov/published/2006q1_form345.zip",
+        )
     assert attempts == 3
     assert "HTTP 404" in str(exc_info.value)
+
+    # Note: 404 immediately raises without retrying further, so 2 transient URLErrors + 1 HTTP 404 = 3 attempts total.
