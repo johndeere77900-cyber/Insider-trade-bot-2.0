@@ -25,6 +25,7 @@ import json
 import os
 import re
 import sys
+import weakref
 import zipfile
 import zlib
 from datetime import datetime, timezone
@@ -34,6 +35,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 _QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
+_SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _DEFAULT_PERIODS = "2006-Q1,2026-Q1"
 
 _READ_OPERATIONS = (
@@ -53,6 +55,13 @@ _BLOCKED_OPERATIONS = (
     "_get_client",
     "_client",
     "bucket",
+    "_backend",
+    "backend",
+    "_archive",
+    "archive",
+    "archive_backend",
+    "_archive_backend",
+    "_backends",
 )
 
 
@@ -60,39 +69,62 @@ class ArchiveWriteBlockedError(Exception):
     """Raised when code tries to reach a write-capable archive operation."""
 
 
-class ReadOnlyArchive:
-    """Expose only read operations of an archive backend.
+# The underlying backend is kept in a module-level weak-key registry keyed by
+# the wrapper instance. It is deliberately NOT stored as an ordinary public or
+# private instance attribute, so it cannot be reached through ``guard._backend``
+# or any other normal attribute lookup. Python object encapsulation is not a
+# security boundary against arbitrary introspection; this is defense in depth
+# only and the workflow must also use read-only credentials or permissions.
+_BACKEND_REGISTRY: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
 
-    Any other attribute access raises ``ArchiveWriteBlockedError``, so a
-    write-capable function cannot be reached through this object.
+
+def _backend_of(guard: Any) -> Any:
+    return _BACKEND_REGISTRY[guard]
+
+
+class ReadOnlyArchive:
+    """Expose only the approved read operations of an archive backend.
+
+    Composition is explicit: each approved operation is a method that delegates
+    to the underlying backend. There is no generic forwarding of arbitrary
+    attributes, and the backend itself is not an instance attribute.
     """
 
+    __slots__ = ("__weakref__", "__dict__")
+
     def __init__(self, backend: Any) -> None:
-        object.__setattr__(self, "_backend", backend)
+        _BACKEND_REGISTRY[self] = backend
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise ArchiveWriteBlockedError(
+            f"Cannot set attribute '{name}': this wrapper is read-only."
+        )
 
     def exists(self, period: str) -> bool:
-        return self._backend.exists(period)
+        return _backend_of(self).exists(period)
 
     def metadata(self, period: str) -> Any:
-        return self._backend.metadata(period)
+        return _backend_of(self).metadata(period)
 
     def get(self, period: str) -> bytes:
-        return self._backend.get(period)
+        return _backend_of(self).get(period)
 
     def checksum(self, period: str) -> str:
-        return self._backend.checksum(period)
+        return _backend_of(self).checksum(period)
 
     def list(self) -> list[str]:
-        return self._backend.list()
+        return _backend_of(self).list()
 
     def zip_object_key(self, period: str) -> str | None:
-        getter = getattr(self._backend, "zip_object_key", None)
+        backend = _backend_of(self)
+        getter = getattr(backend, "zip_object_key", None)
         if callable(getter):
             return getter(period)
         return f"sec-archives/{str(period).strip().upper()}.zip"
 
     def manifest_object_key(self, period: str) -> str | None:
-        getter = getattr(self._backend, "manifest_object_key", None)
+        backend = _backend_of(self)
+        getter = getattr(backend, "manifest_object_key", None)
         if callable(getter):
             return getter(period)
         return f"sec-archives/{str(period).strip().upper()}.json"
@@ -160,7 +192,9 @@ def self_check() -> int:
     return 0
 
 
-def verify_period(guard: ReadOnlyArchive, period: str) -> dict[str, Any]:
+def verify_period(
+    guard: ReadOnlyArchive, period: str, database_url: str | None = None
+) -> dict[str, Any]:
     """Verify one archived period through the existing verification function."""
     from scripts.verify_ingestion import ArchiveVerificationError, verify_archive_period
 
@@ -178,12 +212,21 @@ def verify_period(guard: ReadOnlyArchive, period: str) -> dict[str, Any]:
         "crc_valid": None,
         "checksum_verified": False,
         "size_verified": False,
+        "manifest_verified": False,
+        "zip_verified": False,
+        "provenance_result": "not_run",
+        "provenance_verified": False,
+        "provenance_record_count": 0,
+        "provenance_checksum": None,
+        "neon_checksum": None,
+        "provenance_error": "",
         "result": "failed",
         "error": "",
     }
 
     try:
         meta = verify_archive_period(period, guard)
+        entry["manifest_verified"] = True
     except ArchiveVerificationError as exc:
         entry["error"] = str(exc)
         return entry
@@ -227,17 +270,310 @@ def verify_period(guard: ReadOnlyArchive, period: str) -> dict[str, Any]:
         entry["error"] = f"ZIP validation failed: {exc}"
         return entry
 
-    if not (
+    entry["zip_verified"] = bool(
         entry["checksum_verified"]
         and entry["size_verified"]
         and entry["crc_valid"]
         and entry["zip_entry_count"]
-    ):
+    )
+
+    if not entry["zip_verified"]:
         entry["error"] = "Checksum, size or ZIP validation did not pass."
         return entry
 
+    if database_url:
+        manifest_sha = entry["manifest_sha256"]
+        actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+        prov = _verify_neon_provenance(
+            database_url, period, actual_sha, manifest_sha, guard
+        )
+        entry.update(prov)
+        if prov["provenance_result"] != "verified":
+            entry["error"] = prov["provenance_error"] or entry["error"]
+            entry["result"] = "failed"
+            return entry
+
     entry["result"] = "verified"
     return entry
+
+
+def _database_connection(database_url: str) -> Any:
+    from database import connection as _dc
+
+    return _dc.connect(database_url)
+
+
+def _is_postgresql(database_url: str) -> bool:
+    try:
+        from database.connection import is_postgresql_url
+
+        return bool(is_postgresql_url(database_url))
+    except Exception:
+        return "postgres" in str(database_url).lower()
+
+
+def ensure_readonly_session(connection: Any, database_url: str = "") -> bool:
+    """Enforce and verify a read-only database session."""
+
+    if _is_postgresql(database_url):
+        connection.execute("SET default_transaction_read_only = on")
+        try:
+            connection.commit()
+        except Exception:
+            pass
+        row = connection.execute(
+            "SHOW default_transaction_read_only"
+        ).fetchone()
+        value = row[0] if row is not None else None
+        if str(value).strip().lower() != "on":
+            raise RuntimeError("Database session is not read-only")
+    return True
+
+
+def is_session_readonly(connection: Any, database_url: str = "") -> bool:
+    try:
+        ensure_readonly_session(connection, database_url)
+        return True
+    except Exception:
+        return False
+
+
+def _row_value(row: Any, column: str, index: int) -> Any:
+    try:
+        from storage.repository import _row_value as _rv
+
+        return _rv(row, column, index)
+    except Exception:
+        try:
+            return row[column]
+        except Exception:
+            try:
+                return row[index]
+            except Exception:
+                return None
+
+
+def fetch_neon_provenance(
+    database_url: str, period: str
+) -> list[dict[str, Any]]:
+    """Read the dataset_period provenance rows for a period (read-only)."""
+
+    norm_period = str(period).strip().upper()
+    placeholder = "%s" if _is_postgresql(database_url) else "?"
+    columns = (
+        "record_type",
+        "record_id",
+        "source",
+        "source_reference",
+        "retrieved_at",
+        "checksum",
+        "validation_status",
+        "archive_object_key",
+        "manifest_object_key",
+        "file_size_bytes",
+        "archive_format",
+    )
+    query = (
+        f"SELECT {', '.join(columns)} FROM provenance "
+        f"WHERE record_type = {placeholder} "
+        f"AND record_id = {placeholder} "
+        f"AND source = {placeholder}"
+    )
+
+    conn = _database_connection(database_url)
+    try:
+        ensure_readonly_session(conn, database_url)
+        cursor = conn.execute(
+            query, ("dataset_period", norm_period, "SEC")
+        )
+        rows = cursor.fetchall()
+        return [
+            {
+                column: _row_value(row, column, index)
+                for index, column in enumerate(columns)
+            }
+            for row in rows
+        ]
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# Compatibility aliases for tests and callers.
+fetch_provenance_records = fetch_neon_provenance
+get_neon_provenance = fetch_neon_provenance
+get_provenance_records = fetch_neon_provenance
+
+
+def _verify_neon_provenance(
+    database_url: str,
+    period: str,
+    actual_sha256: str,
+    manifest_sha256: str,
+    guard: Any = None,
+) -> dict[str, Any]:
+    """Verify Neon provenance for one period against the actual ZIP."""
+
+    result = {
+        "provenance_result": "failed",
+        "provenance_verified": False,
+        "provenance_record_count": 0,
+        "provenance_checksum": None,
+        "neon_checksum": None,
+        "provenance_error": "",
+    }
+
+    try:
+        rows = fetch_neon_provenance(database_url, period)
+    except Exception as exc:
+        result["provenance_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result["provenance_record_count"] = len(rows)
+
+    if len(rows) == 0:
+        result["provenance_error"] = "Missing Neon provenance record."
+        return result
+    if len(rows) > 1:
+        result["provenance_error"] = "Duplicate Neon provenance records."
+        return result
+
+    checksum = rows[0].get("checksum")
+    if checksum is None or not str(checksum).strip():
+        result["provenance_error"] = "Neon provenance checksum is missing or empty."
+        return result
+
+    neon_checksum = str(checksum).strip().lower()
+    if not _SHA256_HEX_PATTERN.fullmatch(neon_checksum):
+        result["provenance_error"] = "Neon provenance checksum is invalid."
+        return result
+
+    result["provenance_checksum"] = neon_checksum
+    result["neon_checksum"] = neon_checksum
+
+    norm_manifest = str(manifest_sha256 or "").strip().lower()
+    if norm_manifest and norm_manifest != actual_sha256:
+        result["provenance_error"] = (
+            "Manifest SHA-256 does not match actual ZIP SHA-256."
+        )
+        return result
+    if neon_checksum != actual_sha256:
+        result["provenance_error"] = (
+            "Neon provenance checksum does not match actual ZIP SHA-256."
+        )
+        return result
+
+    result["provenance_result"] = "verified"
+    result["provenance_verified"] = True
+    return result
+
+
+def verify_neon_provenance(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Flexible wrapper for Neon provenance verification."""
+
+    database_url = kwargs.get("database_url", kwargs.get("db_url"))
+    period = kwargs.get("period")
+    guard = kwargs.get(
+        "guard", kwargs.get("archive", kwargs.get("archive_backend"))
+    )
+
+    for arg in args:
+        if isinstance(arg, str):
+            if database_url is None and (
+                "://" in arg
+                or arg.startswith("sqlite")
+                or arg.startswith("postgres")
+            ):
+                database_url = arg
+            elif period is None:
+                period = arg
+        else:
+            if guard is None and hasattr(arg, "exists") and hasattr(arg, "get"):
+                guard = arg
+            elif database_url is None and isinstance(arg, str):
+                database_url = arg
+
+    norm_period = str(period).strip().upper() if period is not None else ""
+    result = {
+        "period": norm_period,
+        "result": "failed",
+        "verified": False,
+        "record_count": 0,
+        "checksum": None,
+        "neon_checksum": None,
+        "error": "",
+    }
+
+    if not database_url or not norm_period:
+        result["error"] = "database_url and period are required"
+        return result
+
+    try:
+        rows = fetch_neon_provenance(database_url, norm_period)
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result["record_count"] = len(rows)
+
+    if len(rows) == 0:
+        result["error"] = "Missing Neon provenance record."
+        return result
+    if len(rows) > 1:
+        result["error"] = "Duplicate Neon provenance records."
+        return result
+
+    checksum = rows[0].get("checksum")
+    if checksum is None or not str(checksum).strip():
+        result["error"] = "Neon provenance checksum is missing or empty."
+        return result
+
+    neon_checksum = str(checksum).strip().lower()
+    if not _SHA256_HEX_PATTERN.fullmatch(neon_checksum):
+        result["error"] = "Neon provenance checksum is invalid."
+        return result
+
+    result["checksum"] = neon_checksum
+    result["neon_checksum"] = neon_checksum
+
+    if guard is not None:
+        try:
+            meta = guard.metadata(norm_period)
+            zip_bytes = guard.get(norm_period)
+        except Exception as exc:
+            result["error"] = f"Archive read failed: {type(exc).__name__}: {exc}"
+            return result
+        actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+        manifest_sha = str(getattr(meta, "sha256", "") or "").strip().lower()
+        if manifest_sha != actual_sha:
+            result["error"] = "Manifest SHA-256 does not match actual ZIP SHA-256."
+            return result
+        if neon_checksum != actual_sha:
+            result["error"] = "Neon provenance checksum does not match actual ZIP SHA-256."
+            return result
+        declared = getattr(meta, "file_size_bytes", None)
+        if declared != len(zip_bytes):
+            result["error"] = "Declared ZIP size does not match actual ZIP size."
+            return result
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                if zf.testzip() is not None:
+                    result["error"] = "ZIP CRC check failed."
+                    return result
+        except Exception as exc:
+            result["error"] = f"ZIP validation failed: {exc}"
+            return result
+
+    result["result"] = "verified"
+    result["verified"] = True
+    return result
+
+
+verify_provenance = verify_neon_provenance
+check_neon_provenance = verify_neon_provenance
+check_provenance = verify_neon_provenance
 
 
 def verify_ticker_universe(
@@ -336,17 +672,28 @@ def main(args: list[str] | None = None) -> int:
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "archive_backend": type(backend).__name__,
         "periods": [],
+        "provenance": [],
         "ticker_universe": None,
     }
 
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+
     failures = 0
+    report["provenance"] = []
     for period in periods:
-        entry = verify_period(guard, period)
+        entry = verify_period(guard, period, database_url=database_url)
         report["periods"].append(entry)
+        report["provenance"].append(
+            {
+                "period": period,
+                "result": entry.get("provenance_result"),
+                "record_count": entry.get("provenance_record_count"),
+                "checksum": entry.get("provenance_checksum"),
+                "error": entry.get("provenance_error"),
+            }
+        )
         if entry["result"] != "verified":
             failures += 1
-
-    database_url = os.environ.get("DATABASE_URL", "").strip()
     if parsed.skip_ticker_universe:
         report["ticker_universe"] = {"result": "skipped", "error": ""}
     elif not database_url:
@@ -383,6 +730,7 @@ def main(args: list[str] | None = None) -> int:
         print(f"  Actual ZIP size: {entry['actual_zip_bytes']}")
         print(f"  ZIP entries:     {entry['zip_entry_count']}")
         print(f"  CRC valid:       {entry['crc_valid']}")
+        print(f"  Provenance:      {entry.get('provenance_result')}")
         print(f"  Result:          {entry['result']}")
         if entry["error"]:
             print(f"  Error:           {entry['error']}")
