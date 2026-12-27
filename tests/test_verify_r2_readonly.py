@@ -345,9 +345,10 @@ def test_report_complete_r2_read_only_pair(tmp_path, monkeypatch):
         },
     )
     assert rc == 0
-    assert report["r2_credential_mode"] == "infrastructure_read_only_pair"
+    assert report["r2_credential_mode"] == "configured_read_only_credential_pair"
     assert report["infrastructure_read_only"] is True
-    assert report["infrastructure_enforced_read_only"] is True
+    assert report["infrastructure_permissions_verified"] is False
+    assert report["infrastructure_enforced_read_only"] is None
     assert report["r2_infrastructure_read_only"] is True
     assert report["r2_read_only_pair"] is True
     assert report["database_url_mode"] == "read_only_url"
@@ -461,3 +462,185 @@ def test_report_no_infra_read_only_without_pair(tmp_path, monkeypatch):
     assert report["infrastructure_enforced_read_only"] is False
     assert report["r2_infrastructure_read_only"] is False
     assert report["r2_read_only_pair"] is False
+
+
+def test_resolve_r2_forged_mode_no_credentials():
+    import scripts.verify_r2_readonly as mod
+
+    env = {"R2_CREDENTIAL_MODE": "read-only"}
+    assert mod.resolve_r2_credential_mode(env) == "unavailable"
+
+
+def test_resolve_r2_forged_mode_one_credential():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "R2_CREDENTIAL_MODE": "read-only",
+        "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only",
+    }
+    assert mod.resolve_r2_credential_mode(env) == "unavailable"
+
+
+def test_resolve_r2_forged_mode_with_fallback_credentials():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "R2_CREDENTIAL_MODE": "read-only",
+        "R2_ACCESS_KEY_ID": "fb-key",
+        "R2_SECRET_ACCESS_KEY": "fb-secret",
+    }
+    assert mod.resolve_r2_credential_mode(env) == "write_capable_fallback"
+
+
+def test_resolve_r2_complete_pair():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+        "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+    }
+    assert mod.resolve_r2_credential_mode(env) == "configured_read_only_credential_pair"
+
+
+def test_resolve_r2_missing_credentials():
+    import scripts.verify_r2_readonly as mod
+
+    assert mod.resolve_r2_credential_mode({}) == "unavailable"
+
+
+def test_resolve_r2_rejects_incomplete_pair():
+    import scripts.verify_r2_readonly as mod
+
+    env = {"R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only"}
+    assert mod.resolve_r2_credential_mode(env) == "unavailable"
+
+
+def test_report_complete_pair_no_verified_infra(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+            "R2_CREDENTIAL_MODE": "read-only",
+        },
+    )
+    assert report["r2_credential_mode"] == "configured_read_only_credential_pair"
+    assert report["infrastructure_permissions_verified"] is False
+    assert report["infrastructure_enforced_read_only"] is None
+    assert report["python_read_only_wrapper"] is True
+
+
+def test_report_forged_mode_no_creds(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {"R2_CREDENTIAL_MODE": "read-only"},
+    )
+    assert report["r2_credential_mode"] == "unavailable"
+    assert report["infrastructure_read_only"] is False
+    assert report["infrastructure_enforced_read_only"] is not True
+
+
+def test_report_forged_mode_one_cred(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_CREDENTIAL_MODE": "read-only",
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only",
+        },
+    )
+    assert report["r2_credential_mode"] == "unavailable"
+
+
+def test_report_forged_mode_fallback_creds(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_CREDENTIAL_MODE": "read-only",
+            "R2_ACCESS_KEY_ID": "fb-key",
+            "R2_SECRET_ACCESS_KEY": "fb-secret",
+        },
+    )
+    assert report["r2_credential_mode"] == "write_capable_fallback"
+    assert report["infrastructure_read_only"] is False
+    assert report["infrastructure_enforced_read_only"] is not True
+    assert report["r2_infrastructure_read_only"] is False
+
+
+def test_report_missing_credentials(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(tmp_path, monkeypatch, {})
+    assert report["r2_credential_mode"] == "unavailable"
+
+
+def test_resolve_db_mode_ignores_forged_label():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "DATABASE_URL_MODE": "read-only",
+        "DATABASE_URL": "sqlite:///fallback.db",
+    }
+    assert mod.resolve_database_url_mode(env) == "fallback_url"
+
+
+def test_resolve_db_source_forged_mode():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "DATABASE_URL_MODE": "read-only",
+        "DATABASE_URL": "sqlite:///fallback.db",
+    }
+    assert mod.resolve_database_url_source(env) == "DATABASE_URL"
+
+
+def test_resolve_db_source_read_only_url():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "DATABASE_READ_ONLY_URL": "sqlite:///ro.db",
+        "DATABASE_URL": "sqlite:///fb.db",
+        "DATABASE_URL_SOURCE": "DATABASE_READ_ONLY_URL",
+    }
+    assert mod.resolve_database_url_source(env) == "DATABASE_READ_ONLY_URL"
+
+
+def test_resolve_db_source_fallback_url():
+    import scripts.verify_r2_readonly as mod
+
+    env = {
+        "DATABASE_URL": "sqlite:///fb.db",
+        "DATABASE_URL_SOURCE": "DATABASE_URL",
+    }
+    assert mod.resolve_database_url_source(env) == "DATABASE_URL"
+
+
+def test_report_wrapper_separate_from_infra(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+        },
+    )
+    assert report["python_read_only_wrapper"] is True
+    assert report["infrastructure_permissions_verified"] is False
+
+
+def test_report_postgres_ro_separate_from_role(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    monkeypatch.setattr(mod, "ensure_readonly_session", lambda conn, url: True)
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
+        },
+    )
+    assert report["database_role_permissions_verified"] is False
+    assert report["database_role_restricted_permissions"] is False
+    assert "postgres_transaction_read_only_verified" in report

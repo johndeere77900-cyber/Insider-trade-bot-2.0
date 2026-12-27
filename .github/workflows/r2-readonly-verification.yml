@@ -74,13 +74,20 @@ jobs:
           fb_key="${R2_FB_KEY:-}"
           fb_secret="${R2_FB_SECRET:-}"
           if [ -n "$ro_key" ] && [ -n "$ro_secret" ]; then
-            echo "R2_CREDENTIAL_MODE=read-only" >> "$GITHUB_ENV"
+            echo "R2_READ_ONLY_ACCESS_KEY_ID=$ro_key" >> "$GITHUB_ENV"
+            echo "R2_READ_ONLY_SECRET_ACCESS_KEY=$ro_secret" >> "$GITHUB_ENV"
+            echo "R2_CREDENTIAL_MODE=configured_read_only_credential_pair" >> "$GITHUB_ENV"
             echo "AWS_ACCESS_KEY_ID=$ro_key" >> "$GITHUB_ENV"
             echo "AWS_SECRET_ACCESS_KEY=$ro_secret" >> "$GITHUB_ENV"
             echo "R2_READ_ONLY_PAIR=complete" >> "$GITHUB_ENV"
             echo "PASS: complete read-only R2 credential pair configured."
           elif [ -z "$ro_key" ] && [ -z "$ro_secret" ]; then
-            echo "R2_CREDENTIAL_MODE=write-capable-fallback" >> "$GITHUB_ENV"
+            if [ -z "$fb_key" ] || [ -z "$fb_secret" ]; then
+              echo "::warning::No R2 credentials configured; R2 access will be reported as unavailable."
+            fi
+            echo "R2_ACCESS_KEY_ID=$fb_key" >> "$GITHUB_ENV"
+            echo "R2_SECRET_ACCESS_KEY=$fb_secret" >> "$GITHUB_ENV"
+            echo "R2_CREDENTIAL_MODE=write_capable_fallback" >> "$GITHUB_ENV"
             echo "AWS_ACCESS_KEY_ID=$fb_key" >> "$GITHUB_ENV"
             echo "AWS_SECRET_ACCESS_KEY=$fb_secret" >> "$GITHUB_ENV"
             echo "R2_READ_ONLY_PAIR=none" >> "$GITHUB_ENV"
@@ -102,10 +109,12 @@ jobs:
           fb_url="${DB_FB_URL:-}"
           if [ -n "$ro_url" ]; then
             db_url="$ro_url"
-            db_mode="read-only"
+            db_mode="read_only_url"
+            db_source="DATABASE_READ_ONLY_URL"
           elif [ -n "$fb_url" ]; then
             db_url="$fb_url"
-            db_mode="fallback"
+            db_mode="fallback_url"
+            db_source="DATABASE_URL"
           else
             echo "::error::No database URL configured (neither DATABASE_READ_ONLY_URL nor DATABASE_URL)."
             exit 1
@@ -116,7 +125,8 @@ jobs:
           fi
           echo "DATABASE_URL=$db_url" >> "$GITHUB_ENV"
           echo "DATABASE_URL_MODE=$db_mode" >> "$GITHUB_ENV"
-          echo "PASS: non-empty database URL configured ($db_mode)."
+          echo "DATABASE_URL_SOURCE=$db_source" >> "$GITHUB_ENV"
+          echo "PASS: non-empty database URL configured ($db_mode, source=$db_source)."
         env:
           DB_RO_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
           DB_FB_URL: ${{ secrets.DATABASE_URL }}

@@ -663,35 +663,26 @@ def _norm_key(value):
 
 
 def resolve_r2_credential_mode(env=None, source=None):
-    """Resolve the R2 credential mode from the environment.
+    """Resolve the R2 credential mode from actual credential presence.
 
-    Returns one of: infrastructure_read_only_pair, write_capable_fallback,
-    unavailable. Never claims infrastructure-enforced read-only unless a
-    complete read-only credential pair is present.
+    Environment labels such as ``R2_CREDENTIAL_MODE`` or ``R2_READ_ONLY_PAIR``
+    are never trusted as proof of credential availability or permissions.
+    Only the actual presence of a complete read-only credential pair or a
+    complete write-capable fallback pair is used.
+
+    Returns one of: configured_read_only_credential_pair,
+    write_capable_fallback, unavailable.
     """
     s = _source(env, source)
-    raw = _norm_key(s.get("R2_CREDENTIAL_MODE", "") if hasattr(s, "get") else "").lower()
-    mapping = {
-        "read-only": "infrastructure_read_only_pair",
-        "read_only": "infrastructure_read_only_pair",
-        "infrastructure_read_only_pair": "infrastructure_read_only_pair",
-        "write-capable-fallback": "write_capable_fallback",
-        "write_capable_fallback": "write_capable_fallback",
-        "unavailable": "unavailable",
-    }
-    if raw in mapping:
-        return mapping[raw]
-
-    pair_status = _norm_key(
-        s.get("R2_READ_ONLY_PAIR", "") if hasattr(s, "get") else ""
-    ).lower()
+    # Read-only credentials (never trust labels; require both halves).
     ro_key = _norm_key(s.get("R2_READ_ONLY_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     ro_secret = _norm_key(s.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
-    # Fall back to the workflow's short names if present.
     if not ro_key:
         ro_key = _norm_key(s.get("R2_RO_KEY", "") if hasattr(s, "get") else "")
     if not ro_secret:
         ro_secret = _norm_key(s.get("R2_RO_SECRET", "") if hasattr(s, "get") else "")
+
+    # Fallback (write-capable) credentials.
     fb_key = _norm_key(s.get("R2_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     fb_secret = _norm_key(s.get("R2_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
     if not fb_key:
@@ -699,38 +690,23 @@ def resolve_r2_credential_mode(env=None, source=None):
     if not fb_secret:
         fb_secret = _norm_key(s.get("AWS_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
 
-    if pair_status == "complete" or (ro_key and ro_secret):
-        # Incomplete pair (only one present) is not read-only.
-        if ro_key and ro_secret:
-            return "infrastructure_read_only_pair"
-        return "unavailable"
+    # Reject incomplete read-only pairs.
     if ro_key or ro_secret:
+        if ro_key and ro_secret:
+            return "configured_read_only_credential_pair"
         return "unavailable"
-    if fb_key or fb_secret:
+    if fb_key and fb_secret:
         return "write_capable_fallback"
     return "unavailable"
 
 
 def resolve_database_url_mode(env=None, source=None):
-    """Resolve the database URL mode from the environment.
+    """Resolve the database URL mode from actual URL presence.
 
-    Returns one of: read_only_url, fallback_url, unavailable. The configured
-    URL source is reported separately from any verified PostgreSQL transaction
-    read-only setting.
+    ``DATABASE_URL_MODE`` is never trusted as proof of the selected URL
+    source. Returns one of: read_only_url, fallback_url, unavailable.
     """
     s = _source(env, source)
-    raw = _norm_key(s.get("DATABASE_URL_MODE", "") if hasattr(s, "get") else "").lower()
-    mapping = {
-        "read-only": "read_only_url",
-        "readonly": "read_only_url",
-        "read_only": "read_only_url",
-        "read_only_url": "read_only_url",
-        "fallback": "fallback_url",
-        "fallback_url": "fallback_url",
-        "unavailable": "unavailable",
-    }
-    if raw in mapping:
-        return mapping[raw]
     ro_url = _norm_key(s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else "")
     fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
     if ro_url:
@@ -741,9 +717,20 @@ def resolve_database_url_mode(env=None, source=None):
 
 
 def resolve_database_url_source(env=None, source=None):
+    """Resolve the actual selected database URL source.
+
+    An explicitly exported ``DATABASE_URL_SOURCE`` is honored only when it
+    names a source whose URL is actually present. Otherwise the source is
+    derived from URL presence. ``DATABASE_URL_MODE`` is never trusted.
+    """
     s = _source(env, source)
     ro_url = _norm_key(s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else "")
     fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    explicit = _norm_key(s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else "")
+    if explicit == "DATABASE_READ_ONLY_URL" and ro_url:
+        return "DATABASE_READ_ONLY_URL"
+    if explicit == "DATABASE_URL" and fb_url:
+        return "DATABASE_URL"
     if ro_url:
         return "DATABASE_READ_ONLY_URL"
     if fb_url:
@@ -811,6 +798,8 @@ def main(args: list[str] | None = None) -> int:
     db_mode = resolve_database_url_mode()
     db_source = resolve_database_url_source()
 
+    _configured_pair = r2_mode == "configured_read_only_credential_pair"
+
     # Best-effort verification of the PostgreSQL transaction read-only setting.
     # This is reported separately from the configured database URL source and
     # from any claim about database-role permissions, which this script never
@@ -835,11 +824,12 @@ def main(args: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "mode": "verification",
         "python_read_only_wrapper": True,
-        "infrastructure_read_only": r2_mode == "infrastructure_read_only_pair",
-        "infrastructure_enforced_read_only": r2_mode == "infrastructure_read_only_pair",
-        "r2_infrastructure_read_only": r2_mode == "infrastructure_read_only_pair",
+        "infrastructure_read_only": _configured_pair,
+        "infrastructure_permissions_verified": False,
+        "infrastructure_enforced_read_only": None if _configured_pair else False,
+        "r2_infrastructure_read_only": _configured_pair,
         "r2_credential_mode": r2_mode,
-        "r2_read_only_pair": r2_mode == "infrastructure_read_only_pair",
+        "r2_read_only_pair": _configured_pair,
         "database_url_mode": db_mode,
         "database_url_source": db_source,
         "database_role_permissions_verified": False,
@@ -903,7 +893,7 @@ def main(args: list[str] | None = None) -> int:
         f"{postgres_transaction_read_only_verified}"
     )
     print("Database role permissions:    not verified (no claim made)")
-    if r2_mode != "infrastructure_read_only_pair":
+    if r2_mode != "configured_read_only_credential_pair":
         print(
             "WARNING: No complete read-only R2 credential pair is configured; "
             "R2 access is not infrastructure-enforced read-only. "
