@@ -281,3 +281,183 @@ def test_verify_neon_provenance_valid_passes(tmp_path):
     result = verify_neon_provenance(db_url, "2024-Q1", guard=guard)
     assert result["result"] == "verified"
     assert result["verified"] is True
+
+
+def _run_main_report(tmp_path, monkeypatch, env_overrides=None, extra_args=None):
+    import scripts.verify_r2_readonly as mod
+    import os
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    backend = mod._backend_of(guard)
+
+    class _Settings:
+        sec_operational_retention_years = 3
+
+    monkeypatch.setattr("config.environment.load_environment", lambda: _Settings())
+    monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", lambda: backend)
+
+    # Clean reporting-related env to avoid leakage between tests.
+    for key in (
+        "R2_CREDENTIAL_MODE",
+        "R2_READ_ONLY_PAIR",
+        "R2_READ_ONLY_ACCESS_KEY_ID",
+        "R2_READ_ONLY_SECRET_ACCESS_KEY",
+        "R2_RO_KEY",
+        "R2_RO_SECRET",
+        "R2_ACCESS_KEY_ID",
+        "R2_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "DATABASE_URL_MODE",
+        "DATABASE_READ_ONLY_URL",
+        "DATABASE_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    if env_overrides:
+        for key, value in env_overrides.items():
+            if value is None:
+                monkeypatch.delenv(key, raising=False)
+            else:
+                monkeypatch.setenv(key, value)
+
+    report_path = tmp_path / "report.json"
+    args = ["--skip-ticker-universe", "--periods", "2024-Q1", "--json-output", str(report_path)]
+    if extra_args:
+        args = extra_args + args
+    rc = mod.main(args)
+    report = json.loads(report_path.read_text())
+    return rc, report, db_url, digest
+
+
+def test_report_complete_r2_read_only_pair(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+            "R2_READ_ONLY_PAIR": "complete",
+            "R2_CREDENTIAL_MODE": "read-only",
+            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
+            "DATABASE_URL_MODE": "read-only",
+        },
+    )
+    assert rc == 0
+    assert report["r2_credential_mode"] == "infrastructure_read_only_pair"
+    assert report["infrastructure_read_only"] is True
+    assert report["infrastructure_enforced_read_only"] is True
+    assert report["r2_infrastructure_read_only"] is True
+    assert report["r2_read_only_pair"] is True
+    assert report["database_url_mode"] == "read_only_url"
+    assert report["database_url_source"] == "DATABASE_READ_ONLY_URL"
+
+
+def test_report_write_capable_fallback_explicit(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_ACCESS_KEY_ID": "fb-key",
+            "R2_SECRET_ACCESS_KEY": "fb-secret",
+            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+            "DATABASE_URL": "sqlite:///fallback.db",
+        },
+    )
+    assert report["r2_credential_mode"] == "write_capable_fallback"
+    assert report["infrastructure_read_only"] is False
+    assert report["infrastructure_enforced_read_only"] is False
+    assert report["r2_infrastructure_read_only"] is False
+    assert report["r2_read_only_pair"] is False
+    # The hardcoded "read-only" claim must not remain in the mode field.
+    assert report["mode"] != "read-only"
+    assert report["mode"] == "verification"
+
+
+def test_report_missing_or_incomplete_credentials_not_read_only(tmp_path, monkeypatch):
+    # Incomplete read-only pair (only one half) with no fallback.
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only",
+        },
+    )
+    assert report["r2_credential_mode"] == "unavailable"
+    assert report["infrastructure_read_only"] is False
+    assert report["infrastructure_enforced_read_only"] is False
+    assert report["r2_infrastructure_read_only"] is False
+
+
+def test_report_database_url_source_accurate(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_ACCESS_KEY_ID": "fb-key",
+            "R2_SECRET_ACCESS_KEY": "fb-secret",
+            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+            "DATABASE_URL": "sqlite:///fallback.db",
+        },
+    )
+    assert report["database_url_mode"] == "fallback_url"
+    assert report["database_url_source"] == "DATABASE_URL"
+
+    # read-only URL case
+    rc2, report2, db_url2, digest2 = _run_main_report(
+        tmp_path / "x",
+        monkeypatch,
+        {
+            "R2_ACCESS_KEY_ID": "fb-key",
+            "R2_SECRET_ACCESS_KEY": "fb-secret",
+            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
+            "DATABASE_URL": "sqlite:///fallback.db",
+            "DATABASE_URL_MODE": "read-only",
+        },
+    )
+    assert report2["database_url_mode"] == "read_only_url"
+    assert report2["database_url_source"] == "DATABASE_READ_ONLY_URL"
+
+
+def test_report_postgres_transaction_ro_distinct_from_role_claim(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    monkeypatch.setattr(mod, "ensure_readonly_session", lambda conn, url: False)
+
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+            "R2_READ_ONLY_PAIR": "complete",
+            "R2_CREDENTIAL_MODE": "read-only",
+            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
+            "DATABASE_URL_MODE": "read-only",
+        },
+    )
+    # Even with a "read-only URL" configured, the script does not claim that
+    # the database role has restricted permissions.
+    assert report["database_role_permissions_verified"] is False
+    assert report["database_role_restricted_permissions"] is False
+    # Transaction read-only verification is a separate field.
+    assert report["postgres_transaction_read_only_verified"] is False
+    assert "postgres_transaction_read_only_verified" in report
+    assert report["database_url_mode"] == "read_only_url"
+
+
+def test_report_no_infra_read_only_without_pair(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+        },
+    )
+    assert report["r2_credential_mode"] in ("write_capable_fallback", "unavailable")
+    assert report["infrastructure_read_only"] is False
+    assert report["infrastructure_enforced_read_only"] is False
+    assert report["r2_infrastructure_read_only"] is False
+    assert report["r2_read_only_pair"] is False
