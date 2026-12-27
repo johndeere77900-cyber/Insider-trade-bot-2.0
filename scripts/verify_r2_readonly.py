@@ -701,14 +701,28 @@ def resolve_r2_credential_mode(env=None, source=None):
 
 
 def resolve_database_url_mode(env=None, source=None):
-    """Resolve the database URL mode from actual URL presence.
+    """Resolve the database URL mode from the selected source.
 
     ``DATABASE_URL_MODE`` is never trusted as proof of the selected URL
-    source. Returns one of: read_only_url, fallback_url, unavailable.
+    source. The workflow exports ``DATABASE_URL_SOURCE`` after transferring
+    the selected value into ``DATABASE_URL``, so the selected source is
+    honored when it is one of the two valid sources and a URL is present.
+    Otherwise the mode is derived from URL presence. Returns one of:
+    read_only_url, fallback_url, unavailable.
     """
     s = _source(env, source)
-    ro_url = _norm_key(s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else "")
+    explicit = _norm_key(
+        s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else ""
+    )
+    db_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    ro_url = _norm_key(
+        s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else ""
+    )
     fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    if explicit == "DATABASE_READ_ONLY_URL" and db_url:
+        return "read_only_url"
+    if explicit == "DATABASE_URL" and db_url:
+        return "fallback_url"
     if ro_url:
         return "read_only_url"
     if fb_url:
@@ -719,17 +733,24 @@ def resolve_database_url_mode(env=None, source=None):
 def resolve_database_url_source(env=None, source=None):
     """Resolve the actual selected database URL source.
 
-    An explicitly exported ``DATABASE_URL_SOURCE`` is honored only when it
-    names a source whose URL is actually present. Otherwise the source is
-    derived from URL presence. ``DATABASE_URL_MODE`` is never trusted.
+    The workflow transfers the selected URL into ``DATABASE_URL`` and exports
+    ``DATABASE_URL_SOURCE`` to identify it. That exported source is honored
+    when it is one of the two valid sources and ``DATABASE_URL`` is present.
+    Otherwise the source is derived from URL presence. ``DATABASE_URL_MODE``
+    is never trusted.
     """
     s = _source(env, source)
-    ro_url = _norm_key(s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else "")
+    explicit = _norm_key(
+        s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else ""
+    )
+    db_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    ro_url = _norm_key(
+        s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else ""
+    )
     fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
-    explicit = _norm_key(s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else "")
-    if explicit == "DATABASE_READ_ONLY_URL" and ro_url:
+    if explicit == "DATABASE_READ_ONLY_URL" and db_url:
         return "DATABASE_READ_ONLY_URL"
-    if explicit == "DATABASE_URL" and fb_url:
+    if explicit == "DATABASE_URL" and db_url:
         return "DATABASE_URL"
     if ro_url:
         return "DATABASE_READ_ONLY_URL"
@@ -824,10 +845,8 @@ def main(args: list[str] | None = None) -> int:
     report: dict[str, Any] = {
         "mode": "verification",
         "python_read_only_wrapper": True,
-        "infrastructure_read_only": _configured_pair,
         "infrastructure_permissions_verified": False,
         "infrastructure_enforced_read_only": None if _configured_pair else False,
-        "r2_infrastructure_read_only": _configured_pair,
         "r2_credential_mode": r2_mode,
         "r2_read_only_pair": _configured_pair,
         "database_url_mode": db_mode,
@@ -885,7 +904,7 @@ def main(args: list[str] | None = None) -> int:
 
     print("R2 READ-ONLY ARCHIVE VERIFICATION\n")
     print(f"R2 credential mode:           {r2_mode}")
-    print(f"Infrastructure read-only:     {str(report['infrastructure_read_only']).lower()}")
+    print(f"Infrastructure perms verified:{report['infrastructure_permissions_verified']}")
     print(f"Database URL mode:            {db_mode}")
     print(f"Database URL source:          {db_source}")
     print(
