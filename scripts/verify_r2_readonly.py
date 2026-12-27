@@ -1,0 +1,962 @@
+"""Read-only verification of the production R2 SEC archive.
+
+This script is used by the manually triggered workflow
+``.github/workflows/r2-readonly-verification.yml``.
+
+Safety properties:
+
+- The archive backend is wrapped in ``ReadOnlyArchive``. Only read operations
+  (exists, metadata, get, checksum, list, zip_object_key, manifest_object_key)
+  are exposed. Every other attribute, including put and delete, raises
+  ``ArchiveWriteBlockedError``.
+- The database is used with SELECT statements only. No schema is created and no
+  row is changed.
+- No secret value is printed. Only period, object key, manifest identity,
+  checksum result, ZIP result and outcome are reported.
+- Any manifest, checksum, size, ZIP or provenance mismatch fails closed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+import re
+import sys
+import weakref
+import zipfile
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+_QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
+_SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_DEFAULT_PERIODS = "2006-Q1,2026-Q1"
+
+_READ_OPERATIONS = (
+    "exists",
+    "metadata",
+    "get",
+    "checksum",
+    "list",
+    "zip_object_key",
+    "manifest_object_key",
+)
+
+_BLOCKED_OPERATIONS = (
+    "put",
+    "delete_incomplete_archive",
+    "delete_object",
+    "_get_client",
+    "_client",
+    "bucket",
+    "_backend",
+    "backend",
+    "_archive",
+    "archive",
+    "archive_backend",
+    "_archive_backend",
+    "_backends",
+)
+
+
+class ArchiveWriteBlockedError(Exception):
+    """Raised when code tries to reach a write-capable archive operation."""
+
+
+# The underlying backend is kept in a module-level weak-key registry keyed by
+# the wrapper instance. It is deliberately NOT stored as an ordinary public or
+# private instance attribute, so it cannot be reached through ``guard._backend``
+# or any other normal attribute lookup. Python object encapsulation is not a
+# security boundary against arbitrary introspection; this is defense in depth
+# only and the workflow must also use read-only credentials or permissions.
+_BACKEND_REGISTRY: "weakref.WeakKeyDictionary[Any, Any]" = weakref.WeakKeyDictionary()
+
+
+def _backend_of(guard: Any) -> Any:
+    return _BACKEND_REGISTRY[guard]
+
+
+class ReadOnlyArchive:
+    """Expose only the approved read operations of an archive backend.
+
+    Composition is explicit: each approved operation is a method that delegates
+    to the underlying backend. There is no generic forwarding of arbitrary
+    attributes, and the backend itself is not an instance attribute.
+    """
+
+    __slots__ = ("__weakref__", "__dict__")
+
+    def __init__(self, backend: Any) -> None:
+        _BACKEND_REGISTRY[self] = backend
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise ArchiveWriteBlockedError(
+            f"Cannot set attribute '{name}': this wrapper is read-only."
+        )
+
+    def exists(self, period: str) -> bool:
+        return _backend_of(self).exists(period)
+
+    def metadata(self, period: str) -> Any:
+        return _backend_of(self).metadata(period)
+
+    def get(self, period: str) -> bytes:
+        return _backend_of(self).get(period)
+
+    def checksum(self, period: str) -> str:
+        return _backend_of(self).checksum(period)
+
+    def list(self) -> list[str]:
+        return _backend_of(self).list()
+
+    def zip_object_key(self, period: str) -> str | None:
+        backend = _backend_of(self)
+        getter = getattr(backend, "zip_object_key", None)
+        if callable(getter):
+            return getter(period)
+        return f"sec-archives/{str(period).strip().upper()}.zip"
+
+    def manifest_object_key(self, period: str) -> str | None:
+        backend = _backend_of(self)
+        getter = getattr(backend, "manifest_object_key", None)
+        if callable(getter):
+            return getter(period)
+        return f"sec-archives/{str(period).strip().upper()}.json"
+
+    def __getattr__(self, name: str) -> Any:
+        raise ArchiveWriteBlockedError(
+            f"Operation '{name}' is not allowed: this run is read-only."
+        )
+
+
+def _parse_periods(raw: str) -> list[str]:
+    periods: list[str] = []
+    for item in str(raw or "").split(","):
+        cleaned = item.strip().upper()
+        if not cleaned:
+            continue
+        if not _QUARTER_PERIOD_PATTERN.fullmatch(cleaned):
+            raise ValueError(
+                f"Invalid period '{item}'. Expected format YYYY-Q1 to YYYY-Q4."
+            )
+        if cleaned not in periods:
+            periods.append(cleaned)
+    if not periods:
+        raise ValueError("At least one period is required.")
+    return periods
+
+
+def _quarter_window(period: str) -> tuple[str, str]:
+    year = int(period[:4])
+    quarter = int(period[-1])
+    if quarter == 1:
+        return f"{year}-01-01", f"{year}-03-31"
+    if quarter == 2:
+        return f"{year}-04-01", f"{year}-06-30"
+    if quarter == 3:
+        return f"{year}-07-01", f"{year}-09-30"
+    return f"{year}-10-01", f"{year}-12-31"
+
+
+def self_check() -> int:
+    """Prove that the read-only wrapper blocks every write-capable operation."""
+
+    class _DummyBackend:
+        def put(self, *args, **kwargs):
+            raise AssertionError("put must never be reachable")
+
+        def delete_incomplete_archive(self, *args, **kwargs):
+            raise AssertionError("delete must never be reachable")
+
+    guard = ReadOnlyArchive(_DummyBackend())
+    for name in _BLOCKED_OPERATIONS:
+        try:
+            getattr(guard, name)
+        except ArchiveWriteBlockedError:
+            continue
+        print(f"FAIL: read-only guard did not block '{name}'.", file=sys.stderr)
+        return 1
+
+    for name in _READ_OPERATIONS:
+        if not callable(getattr(guard, name, None)):
+            print(f"FAIL: read operation '{name}' is missing.", file=sys.stderr)
+            return 1
+
+    print("PASS: read-only archive guard blocks every write-capable operation.")
+    return 0
+
+
+def verify_period(
+    guard: ReadOnlyArchive, period: str, database_url: str | None = None
+) -> dict[str, Any]:
+    """Verify one archived period through the existing verification function."""
+    from scripts.verify_ingestion import ArchiveVerificationError, verify_archive_period
+
+    entry: dict[str, Any] = {
+        "period": period,
+        "zip_object_key": guard.zip_object_key(period),
+        "manifest_object_key": guard.manifest_object_key(period),
+        "manifest_period": None,
+        "manifest_source": None,
+        "validation_status": None,
+        "manifest_sha256": None,
+        "declared_file_size_bytes": None,
+        "actual_zip_bytes": None,
+        "zip_entry_count": None,
+        "crc_valid": None,
+        "checksum_verified": False,
+        "size_verified": False,
+        "manifest_verified": False,
+        "zip_verified": False,
+        "provenance_result": "not_run",
+        "provenance_verified": False,
+        "provenance_record_count": 0,
+        "provenance_checksum": None,
+        "neon_checksum": None,
+        "provenance_error": "",
+        "result": "failed",
+        "error": "",
+    }
+
+    try:
+        meta = verify_archive_period(period, guard)
+        entry["manifest_verified"] = True
+    except ArchiveVerificationError as exc:
+        entry["error"] = str(exc)
+        return entry
+    except Exception as exc:  # storage, network or auth failure: fail closed
+        entry["error"] = f"{type(exc).__name__}: {exc}"
+        return entry
+
+    entry["manifest_period"] = str(getattr(meta, "period", "") or "")
+    entry["manifest_source"] = str(getattr(meta, "source", "") or "")
+    entry["validation_status"] = str(getattr(meta, "validation_status", "") or "")
+    entry["manifest_sha256"] = str(getattr(meta, "sha256", "") or "").lower()
+    entry["declared_file_size_bytes"] = getattr(meta, "file_size_bytes", None)
+
+    try:
+        zip_bytes = guard.get(period)
+    except Exception as exc:
+        entry["error"] = f"ZIP retrieval failed: {type(exc).__name__}: {exc}"
+        return entry
+
+    entry["actual_zip_bytes"] = len(zip_bytes)
+    entry["checksum_verified"] = (
+        hashlib.sha256(zip_bytes).hexdigest() == entry["manifest_sha256"]
+    )
+    entry["size_verified"] = entry["declared_file_size_bytes"] == len(zip_bytes)
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            entry["zip_entry_count"] = len(zf.namelist())
+            entry["crc_valid"] = zf.testzip() is None
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        EOFError,
+        OSError,
+        ValueError,
+        RuntimeError,
+        NotImplementedError,
+    ) as exc:
+        entry["crc_valid"] = False
+        entry["error"] = f"ZIP validation failed: {exc}"
+        return entry
+
+    entry["zip_verified"] = bool(
+        entry["checksum_verified"]
+        and entry["size_verified"]
+        and entry["crc_valid"]
+        and entry["zip_entry_count"]
+    )
+
+    if not entry["zip_verified"]:
+        entry["error"] = "Checksum, size or ZIP validation did not pass."
+        return entry
+
+    norm_db_url = database_url.strip() if isinstance(database_url, str) else database_url
+    if not norm_db_url:
+        message = "database_url is required for Neon provenance verification."
+        entry["provenance_result"] = "failed"
+        entry["provenance_verified"] = False
+        entry["provenance_error"] = message
+        entry["error"] = message
+        entry["result"] = "failed"
+        return entry
+
+    manifest_sha = entry["manifest_sha256"]
+    actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+    try:
+        prov = _verify_neon_provenance(
+            norm_db_url, period, actual_sha, manifest_sha, guard
+        )
+    except Exception as exc:  # fail closed on any unexpected error
+        prov = {
+            "provenance_result": "failed",
+            "provenance_verified": False,
+            "provenance_record_count": entry.get("provenance_record_count", 0),
+            "provenance_checksum": None,
+            "neon_checksum": None,
+            "provenance_error": f"{type(exc).__name__}: {exc}",
+        }
+    entry.update(prov)
+    if prov.get("provenance_result") != "verified" or not prov.get("provenance_verified"):
+        entry["error"] = prov.get("provenance_error") or entry["error"]
+        entry["result"] = "failed"
+        return entry
+
+    entry["result"] = "verified"
+    return entry
+
+
+def _database_connection(database_url: str) -> Any:
+    from database import connection as _dc
+
+    return _dc.connect(database_url)
+
+
+def _is_postgresql(database_url: str) -> bool:
+    try:
+        from database.connection import is_postgresql_url
+
+        return bool(is_postgresql_url(database_url))
+    except Exception:
+        return "postgres" in str(database_url).lower()
+
+
+def ensure_readonly_session(connection: Any, database_url: str = "") -> bool:
+    """Enforce and verify a read-only database session."""
+
+    if _is_postgresql(database_url):
+        connection.execute("SET default_transaction_read_only = on")
+        try:
+            connection.commit()
+        except Exception:
+            pass
+        row = connection.execute(
+            "SHOW default_transaction_read_only"
+        ).fetchone()
+        value = row[0] if row is not None else None
+        if str(value).strip().lower() != "on":
+            raise RuntimeError("Database session is not read-only")
+    return True
+
+
+def is_session_readonly(connection: Any, database_url: str = "") -> bool:
+    try:
+        ensure_readonly_session(connection, database_url)
+        return True
+    except Exception:
+        return False
+
+
+def _row_value(row: Any, column: str, index: int) -> Any:
+    try:
+        from storage.repository import _row_value as _rv
+
+        return _rv(row, column, index)
+    except Exception:
+        try:
+            return row[column]
+        except Exception:
+            try:
+                return row[index]
+            except Exception:
+                return None
+
+
+def fetch_neon_provenance(
+    database_url: str, period: str
+) -> list[dict[str, Any]]:
+    """Read the dataset_period provenance rows for a period (read-only)."""
+
+    norm_period = str(period).strip().upper()
+    if not str(database_url or "").strip():
+        raise ValueError("database_url is required")
+    placeholder = "%s" if _is_postgresql(database_url) else "?"
+    columns = (
+        "record_type",
+        "record_id",
+        "source",
+        "source_reference",
+        "retrieved_at",
+        "checksum",
+        "validation_status",
+        "archive_object_key",
+        "manifest_object_key",
+        "file_size_bytes",
+        "archive_format",
+    )
+    query = (
+        f"SELECT {', '.join(columns)} FROM provenance "
+        f"WHERE record_type = {placeholder} "
+        f"AND record_id = {placeholder} "
+        f"AND source = {placeholder}"
+    )
+
+    conn = _database_connection(database_url)
+    try:
+        ensure_readonly_session(conn, database_url)
+        cursor = conn.execute(
+            query, ("dataset_period", norm_period, "SEC")
+        )
+        rows = cursor.fetchall()
+        return [
+            {
+                column: _row_value(row, column, index)
+                for index, column in enumerate(columns)
+            }
+            for row in rows
+        ]
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+# Compatibility aliases for tests and callers.
+fetch_provenance_records = fetch_neon_provenance
+get_neon_provenance = fetch_neon_provenance
+get_provenance_records = fetch_neon_provenance
+
+
+def _verify_neon_provenance(
+    database_url: str,
+    period: str,
+    actual_sha256: str,
+    manifest_sha256: str,
+    guard: Any = None,
+) -> dict[str, Any]:
+    """Verify Neon provenance for one period against the actual ZIP."""
+
+    result = {
+        "provenance_result": "failed",
+        "provenance_verified": False,
+        "provenance_record_count": 0,
+        "provenance_checksum": None,
+        "neon_checksum": None,
+        "provenance_error": "",
+    }
+
+    norm_url = database_url.strip() if isinstance(database_url, str) else database_url
+    if not norm_url:
+        result["provenance_error"] = "database_url is required for Neon provenance verification."
+        return result
+    database_url = norm_url
+
+    try:
+        rows = fetch_neon_provenance(database_url, period)
+    except Exception as exc:
+        result["provenance_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result["provenance_record_count"] = len(rows)
+
+    if len(rows) == 0:
+        result["provenance_error"] = "Missing Neon provenance record."
+        return result
+    if len(rows) > 1:
+        result["provenance_error"] = "Duplicate Neon provenance records."
+        return result
+
+    checksum = rows[0].get("checksum")
+    if checksum is None or not str(checksum).strip():
+        result["provenance_error"] = "Neon provenance checksum is missing or empty."
+        return result
+
+    neon_checksum = str(checksum).strip().lower()
+    if not _SHA256_HEX_PATTERN.fullmatch(neon_checksum):
+        result["provenance_error"] = "Neon provenance checksum is invalid."
+        return result
+
+    result["provenance_checksum"] = neon_checksum
+    result["neon_checksum"] = neon_checksum
+
+    norm_manifest = str(manifest_sha256 or "").strip().lower()
+    if norm_manifest and norm_manifest != actual_sha256:
+        result["provenance_error"] = (
+            "Manifest SHA-256 does not match actual ZIP SHA-256."
+        )
+        return result
+    if neon_checksum != actual_sha256:
+        result["provenance_error"] = (
+            "Neon provenance checksum does not match actual ZIP SHA-256."
+        )
+        return result
+
+    result["provenance_result"] = "verified"
+    result["provenance_verified"] = True
+    return result
+
+
+def verify_neon_provenance(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Flexible wrapper for Neon provenance verification."""
+
+    database_url = kwargs.get("database_url", kwargs.get("db_url"))
+    period = kwargs.get("period")
+    guard = kwargs.get(
+        "guard", kwargs.get("archive", kwargs.get("archive_backend"))
+    )
+
+    for arg in args:
+        if isinstance(arg, str):
+            if database_url is None and (
+                "://" in arg
+                or arg.startswith("sqlite")
+                or arg.startswith("postgres")
+            ):
+                database_url = arg
+            elif period is None:
+                period = arg
+        else:
+            if guard is None and hasattr(arg, "exists") and hasattr(arg, "get"):
+                guard = arg
+            elif database_url is None and isinstance(arg, str):
+                database_url = arg
+
+    norm_period = str(period).strip().upper() if period is not None else ""
+    result = {
+        "period": norm_period,
+        "result": "failed",
+        "verified": False,
+        "record_count": 0,
+        "checksum": None,
+        "neon_checksum": None,
+        "error": "",
+    }
+
+    if isinstance(database_url, str):
+        database_url = database_url.strip()
+    if not database_url or not norm_period:
+        result["error"] = "database_url and period are required"
+        return result
+
+    try:
+        rows = fetch_neon_provenance(database_url, norm_period)
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result["record_count"] = len(rows)
+
+    if len(rows) == 0:
+        result["error"] = "Missing Neon provenance record."
+        return result
+    if len(rows) > 1:
+        result["error"] = "Duplicate Neon provenance records."
+        return result
+
+    checksum = rows[0].get("checksum")
+    if checksum is None or not str(checksum).strip():
+        result["error"] = "Neon provenance checksum is missing or empty."
+        return result
+
+    neon_checksum = str(checksum).strip().lower()
+    if not _SHA256_HEX_PATTERN.fullmatch(neon_checksum):
+        result["error"] = "Neon provenance checksum is invalid."
+        return result
+
+    result["checksum"] = neon_checksum
+    result["neon_checksum"] = neon_checksum
+
+    if guard is not None:
+        try:
+            meta = guard.metadata(norm_period)
+            zip_bytes = guard.get(norm_period)
+        except Exception as exc:
+            result["error"] = f"Archive read failed: {type(exc).__name__}: {exc}"
+            return result
+        actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+        manifest_sha = str(getattr(meta, "sha256", "") or "").strip().lower()
+        if manifest_sha != actual_sha:
+            result["error"] = "Manifest SHA-256 does not match actual ZIP SHA-256."
+            return result
+        if neon_checksum != actual_sha:
+            result["error"] = "Neon provenance checksum does not match actual ZIP SHA-256."
+            return result
+        declared = getattr(meta, "file_size_bytes", None)
+        if declared != len(zip_bytes):
+            result["error"] = "Declared ZIP size does not match actual ZIP size."
+            return result
+        try:
+            with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+                if zf.testzip() is not None:
+                    result["error"] = "ZIP CRC check failed."
+                    return result
+        except Exception as exc:
+            result["error"] = f"ZIP validation failed: {exc}"
+            return result
+
+    result["result"] = "verified"
+    result["verified"] = True
+    return result
+
+
+verify_provenance = verify_neon_provenance
+check_neon_provenance = verify_neon_provenance
+check_provenance = verify_neon_provenance
+
+
+def verify_ticker_universe(
+    guard: ReadOnlyArchive,
+    period: str,
+    database_url: str,
+    retention_years: int,
+) -> dict[str, Any]:
+    """Exercise the R2-backed ticker-universe path for one archived quarter."""
+    from data.acquisition_state import get_latest_authoritative_sec_period
+    from research.ticker_universe import get_ticker_universe
+
+    start_date, end_date = _quarter_window(period)
+    result: dict[str, Any] = {
+        "period": period,
+        "date_window": {"start_date": start_date, "end_date": end_date},
+        "reference_period": None,
+        "retention_years": retention_years,
+        "unique_ticker_count": None,
+        "source_transaction_count": None,
+        "sample_tickers": [],
+        "result": "failed",
+        "error": "",
+    }
+
+    try:
+        reference_period = get_latest_authoritative_sec_period(database_url, guard)
+        result["reference_period"] = reference_period
+        universe = get_ticker_universe(
+            database_url=database_url,
+            start_date=start_date,
+            end_date=end_date,
+            archive_backend=guard,
+            reference_period=reference_period,
+            retention_years=retention_years,
+        )
+    except Exception as exc:
+        result["error"] = f"{type(exc).__name__}: {exc}"
+        return result
+
+    result["unique_ticker_count"] = universe.unique_ticker_count
+    result["source_transaction_count"] = universe.source_transaction_count
+    result["sample_tickers"] = list(universe.tickers[:10])
+    result["result"] = "verified"
+    return result
+
+
+def _source(env=None, source=None):
+    if source is not None:
+        return source
+    if env is not None:
+        return env
+    return os.environ
+
+
+def _norm_key(value):
+    return str(value or "").strip()
+
+
+def resolve_r2_credential_mode(env=None, source=None):
+    """Resolve the R2 credential mode from actual credential presence.
+
+    Environment labels such as ``R2_CREDENTIAL_MODE`` or ``R2_READ_ONLY_PAIR``
+    are never trusted as proof of credential availability or permissions.
+    Only the actual presence of a complete read-only credential pair or a
+    complete write-capable fallback pair is used.
+
+    Returns one of: configured_read_only_credential_pair,
+    write_capable_fallback, unavailable.
+    """
+    s = _source(env, source)
+    # Read-only credentials (never trust labels; require both halves).
+    ro_key = _norm_key(s.get("R2_READ_ONLY_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
+    ro_secret = _norm_key(s.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
+    if not ro_key:
+        ro_key = _norm_key(s.get("R2_RO_KEY", "") if hasattr(s, "get") else "")
+    if not ro_secret:
+        ro_secret = _norm_key(s.get("R2_RO_SECRET", "") if hasattr(s, "get") else "")
+
+    # Fallback (write-capable) credentials.
+    fb_key = _norm_key(s.get("R2_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
+    fb_secret = _norm_key(s.get("R2_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
+    if not fb_key:
+        fb_key = _norm_key(s.get("AWS_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
+    if not fb_secret:
+        fb_secret = _norm_key(s.get("AWS_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
+
+    # Reject incomplete read-only pairs.
+    if ro_key or ro_secret:
+        if ro_key and ro_secret:
+            return "configured_read_only_credential_pair"
+        return "unavailable"
+    if fb_key and fb_secret:
+        return "write_capable_fallback"
+    return "unavailable"
+
+
+def resolve_database_url_mode(env=None, source=None):
+    """Resolve the database URL mode from the selected source.
+
+    ``DATABASE_URL_MODE`` is never trusted as proof of the selected URL
+    source. The workflow exports ``DATABASE_URL_SOURCE`` after transferring
+    the selected value into ``DATABASE_URL``, so the selected source is
+    honored when it is one of the two valid sources and a URL is present.
+    Otherwise the mode is derived from URL presence. Returns one of:
+    read_only_url, fallback_url, unavailable.
+    """
+    s = _source(env, source)
+    explicit = _norm_key(
+        s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else ""
+    )
+    db_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    ro_url = _norm_key(
+        s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else ""
+    )
+    fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    if explicit == "DATABASE_READ_ONLY_URL" and db_url:
+        return "read_only_url"
+    if explicit == "DATABASE_URL" and db_url:
+        return "fallback_url"
+    if ro_url:
+        return "read_only_url"
+    if fb_url:
+        return "fallback_url"
+    return "unavailable"
+
+
+def resolve_database_url_source(env=None, source=None):
+    """Resolve the actual selected database URL source.
+
+    The workflow transfers the selected URL into ``DATABASE_URL`` and exports
+    ``DATABASE_URL_SOURCE`` to identify it. That exported source is honored
+    when it is one of the two valid sources and ``DATABASE_URL`` is present.
+    Otherwise the source is derived from URL presence. ``DATABASE_URL_MODE``
+    is never trusted.
+    """
+    s = _source(env, source)
+    explicit = _norm_key(
+        s.get("DATABASE_URL_SOURCE", "") if hasattr(s, "get") else ""
+    )
+    db_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    ro_url = _norm_key(
+        s.get("DATABASE_READ_ONLY_URL", "") if hasattr(s, "get") else ""
+    )
+    fb_url = _norm_key(s.get("DATABASE_URL", "") if hasattr(s, "get") else "")
+    if explicit == "DATABASE_READ_ONLY_URL" and db_url:
+        return "DATABASE_READ_ONLY_URL"
+    if explicit == "DATABASE_URL" and db_url:
+        return "DATABASE_URL"
+    if ro_url:
+        return "DATABASE_READ_ONLY_URL"
+    if fb_url:
+        return "DATABASE_URL"
+    return "unavailable"
+
+
+# Compatibility aliases.
+resolve_r2_access_mode = resolve_r2_credential_mode
+get_r2_credential_mode = resolve_r2_credential_mode
+r2_credential_mode = resolve_r2_credential_mode
+resolve_db_url_mode = resolve_database_url_mode
+get_database_url_mode = resolve_database_url_mode
+database_url_mode = resolve_database_url_mode
+
+
+def main(args: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Read-only verification of the production R2 SEC archive."
+    )
+    parser.add_argument(
+        "--periods",
+        default=os.environ.get("R2_VERIFY_PERIODS", _DEFAULT_PERIODS),
+        help="Comma-separated periods to verify.",
+    )
+    parser.add_argument(
+        "--skip-ticker-universe",
+        action="store_true",
+        help="Skip the archive-backed ticker universe check.",
+    )
+    parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="Only prove that the read-only guard blocks write operations.",
+    )
+    parser.add_argument(
+        "--json-output",
+        default="r2-readonly-verification-report.json",
+        help="Path for the machine-readable report.",
+    )
+    parsed = parser.parse_args(args)
+
+    if parsed.self_check:
+        return self_check()
+
+    try:
+        periods = _parse_periods(parsed.periods)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+    from config.environment import load_environment
+    from scripts.verify_ingestion import build_archive_backend
+
+    try:
+        settings = load_environment()
+        backend = build_archive_backend()
+    except Exception as exc:
+        print(f"ERROR: Archive configuration failed: {exc}", file=sys.stderr)
+        return 1
+
+    guard = ReadOnlyArchive(backend)
+
+    r2_mode = resolve_r2_credential_mode()
+    db_mode = resolve_database_url_mode()
+    db_source = resolve_database_url_source()
+
+    _configured_pair = r2_mode == "configured_read_only_credential_pair"
+
+    # Best-effort verification of the PostgreSQL transaction read-only setting.
+    # This is reported separately from the configured database URL source and
+    # from any claim about database-role permissions, which this script never
+    # verifies.
+    postgres_transaction_read_only_verified = None
+    _db_url_for_session = os.environ.get("DATABASE_URL", "").strip()
+    if _db_url_for_session:
+        try:
+            _conn = _database_connection(_db_url_for_session)
+            try:
+                postgres_transaction_read_only_verified = bool(
+                    ensure_readonly_session(_conn, _db_url_for_session)
+                )
+            finally:
+                try:
+                    _conn.close()
+                except Exception:
+                    pass
+        except Exception:
+            postgres_transaction_read_only_verified = False
+
+    report: dict[str, Any] = {
+        "mode": "verification",
+        "python_read_only_wrapper": True,
+        "infrastructure_permissions_verified": False,
+        "infrastructure_enforced_read_only": None if _configured_pair else False,
+        "r2_credential_mode": r2_mode,
+        "r2_read_only_pair": _configured_pair,
+        "database_url_mode": db_mode,
+        "database_url_source": db_source,
+        "database_role_permissions_verified": False,
+        "database_role_restricted_permissions": False,
+        "postgres_transaction_read_only_verified": postgres_transaction_read_only_verified,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "archive_backend": type(backend).__name__,
+        "periods": [],
+        "provenance": [],
+        "ticker_universe": None,
+    }
+
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+
+    failures = 0
+    report["provenance"] = []
+    for period in periods:
+        entry = verify_period(guard, period, database_url=database_url)
+        report["periods"].append(entry)
+        report["provenance"].append(
+            {
+                "period": period,
+                "result": entry.get("provenance_result"),
+                "record_count": entry.get("provenance_record_count"),
+                "checksum": entry.get("provenance_checksum"),
+                "error": entry.get("provenance_error"),
+            }
+        )
+        if entry["result"] != "verified":
+            failures += 1
+    if parsed.skip_ticker_universe:
+        report["ticker_universe"] = {"result": "skipped", "error": ""}
+    elif not database_url:
+        report["ticker_universe"] = {
+            "result": "failed",
+            "error": "DATABASE_URL is not configured.",
+        }
+        failures += 1
+    else:
+        retention_years = int(
+            getattr(settings, "sec_operational_retention_years", 3) or 3
+        )
+        universe_entry = verify_ticker_universe(
+            guard, periods[0], database_url, retention_years
+        )
+        report["ticker_universe"] = universe_entry
+        if universe_entry["result"] != "verified":
+            failures += 1
+
+    output_path = Path(parsed.json_output)
+    with open(output_path, "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2)
+
+    print("R2 READ-ONLY ARCHIVE VERIFICATION\n")
+    print(f"R2 credential mode:           {r2_mode}")
+    print(f"Infrastructure perms verified:{report['infrastructure_permissions_verified']}")
+    print(f"Database URL mode:            {db_mode}")
+    print(f"Database URL source:          {db_source}")
+    print(
+        "PostgreSQL transaction RO:    "
+        f"{postgres_transaction_read_only_verified}"
+    )
+    print("Database role permissions:    not verified (no claim made)")
+    if r2_mode != "configured_read_only_credential_pair":
+        print(
+            "WARNING: No complete read-only R2 credential pair is configured; "
+            "R2 access is not infrastructure-enforced read-only. "
+            "The Python read-only wrapper still blocks write operations."
+        )
+    print()
+    for entry in report["periods"]:
+        print(f"Period:            {entry['period']}")
+        print(f"  ZIP object key:  {entry['zip_object_key']}")
+        print(f"  Manifest key:    {entry['manifest_object_key']}")
+        print(f"  Manifest period: {entry['manifest_period']}")
+        print(f"  Manifest source: {entry['manifest_source']}")
+        print(f"  Validation:      {entry['validation_status']}")
+        print(f"  Manifest SHA-256:{entry['manifest_sha256']}")
+        print(f"  Declared size:   {entry['declared_file_size_bytes']}")
+        print(f"  Actual ZIP size: {entry['actual_zip_bytes']}")
+        print(f"  ZIP entries:     {entry['zip_entry_count']}")
+        print(f"  CRC valid:       {entry['crc_valid']}")
+        print(f"  Provenance:      {entry.get('provenance_result')}")
+        print(f"  Result:          {entry['result']}")
+        if entry["error"]:
+            print(f"  Error:           {entry['error']}")
+        print()
+
+    universe = report["ticker_universe"]
+    print(f"Ticker universe check: {universe.get('result')}")
+    if universe.get("error"):
+        print(f"  Error: {universe['error']}")
+    if universe.get("result") == "verified":
+        print(f"  Period: {universe['period']}")
+        print(f"  Reference period: {universe['reference_period']}")
+        print(f"  Retention years: {universe['retention_years']}")
+        print(f"  Unique tickers: {universe['unique_ticker_count']}")
+        print(f"  Sample tickers: {universe['sample_tickers']}")
+
+    print(f"\nMachine-readable report: {output_path}")
+    print("No archive object and no database row was changed.")
+
+    if failures:
+        print(f"\nOVERALL: FAIL ({failures} check(s) failed)", file=sys.stderr)
+        return 1
+    print("\nOVERALL: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

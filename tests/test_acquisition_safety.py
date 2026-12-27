@@ -759,11 +759,62 @@ def _env(tmp_path, monkeypatch, name: str):
     return db_url, FilesystemSECArchive(base_path=str(archive_dir))
 
 
+# One deterministic ZIP fixture for both ZIP creation paths in these tests: the
+# mocked SEC download and the expected ZIP. Python's default ZipInfo timestamp is
+# the current local time, so two ZIPs with the same content could have different
+# bytes and different SHA-256 values. A fixed timestamp and fixed entry metadata
+# make the bytes identical on every machine and every run.
+DETERMINISTIC_ZIP_ENTRY_NAME = "SUBMISSION.tsv"
+DETERMINISTIC_ZIP_ENTRY_CONTENT = "ACCESSION_NUMBER\n0000000009-24-000001\n"
+DETERMINISTIC_ZIP_SHA256 = (
+    "8ab90b8bcfbf52b60919cc702fee97a00e00fc03f7334443f3b8c549cb126651"
+)
+
+
+def _build_deterministic_zip(
+    content: str = DETERMINISTIC_ZIP_ENTRY_CONTENT,
+    entry_name: str = DETERMINISTIC_ZIP_ENTRY_NAME,
+) -> bytes:
+    """Return a ZIP with fixed bytes: fixed timestamp, ZIP_STORED, fixed metadata."""
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as zf:
+        info = zipfile.ZipInfo(entry_name, date_time=(2024, 1, 1, 0, 0, 0))
+        info.compress_type = zipfile.ZIP_STORED
+        info.create_system = 3
+        info.external_attr = 0
+        zf.writestr(info, content)
+    return buffer.getvalue()
+
+
+def _write_deterministic_zip(path) -> bytes:
+    """Write the deterministic ZIP to path and return its bytes."""
+    data = _build_deterministic_zip()
+    with open(path, "wb") as f:
+        f.write(data)
+    return data
+
+
+def test_deterministic_zip_fixture_is_reproducible():
+    """The shared fixture must be byte-identical, so checksum tests are stable."""
+    first = _build_deterministic_zip()
+    second = _build_deterministic_zip()
+    assert first == second
+    assert hashlib.sha256(first).hexdigest() == DETERMINISTIC_ZIP_SHA256
+
+    info = zipfile.ZipFile(io.BytesIO(first)).infolist()[0]
+    assert info.filename == DETERMINISTIC_ZIP_ENTRY_NAME
+    assert info.date_time == (2024, 1, 1, 0, 0, 0)
+    assert info.compress_type == zipfile.ZIP_STORED
+    assert info.create_system == 3
+    # external_attr is set to 0 before writestr. ZipFile.writestr then applies
+    # one fixed POSIX mode (0o600 << 16) instead, which is still deterministic.
+    assert info.external_attr == 0o600 << 16
+
+
 def _install_download(monkeypatch, calls):
     def mock_download(year, qtr, user_agent, target_path, *, url=None):
         calls.append((year, qtr))
-        with zipfile.ZipFile(target_path, "w") as zf:
-            zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
+        _write_deterministic_zip(target_path)
         return target_path
 
     monkeypatch.setattr("data.sec_dataset_pipeline.download_dataset_zip_to_file", mock_download)
@@ -778,9 +829,7 @@ def test_completed_neon_period_with_missing_r2_archive_reacquires_without_reinse
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
 
     expected_zip = tmp_path / "missing_r2_expected.zip"
-    with zipfile.ZipFile(expected_zip, "w") as zf:
-        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
-    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    expected_hash = hashlib.sha256(_write_deterministic_zip(expected_zip)).hexdigest()
     store_provenance(
         db_url,
         record_type="dataset_period",
@@ -1060,9 +1109,7 @@ def test_completed_neon_period_with_manifest_but_missing_zip_not_marked_archived
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
 
     expected_zip = tmp_path / "manifest_only_expected.zip"
-    with zipfile.ZipFile(expected_zip, "w") as zf:
-        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
-    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    expected_hash = hashlib.sha256(_write_deterministic_zip(expected_zip)).hexdigest()
     store_provenance(
         db_url,
         record_type="dataset_period",
@@ -1886,9 +1933,7 @@ def test_sec_provenance_matching_checksum_preserves_original_provenance(tmp_path
     state_mgr.record_period_completion(period, 1, 1, 0, 0, 0, status="COMPLETED")
 
     expected_zip = tmp_path / "prov_match_expected.zip"
-    with zipfile.ZipFile(expected_zip, "w") as zf:
-        zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
-    expected_hash = hashlib.sha256(expected_zip.read_bytes()).hexdigest()
+    expected_hash = hashlib.sha256(_write_deterministic_zip(expected_zip)).hexdigest()
     store_provenance(
         db_url,
         record_type="dataset_period",

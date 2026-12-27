@@ -5,6 +5,8 @@ on:
     paths:
       - "database/**"
       - "storage/**"
+      - "scripts/verify_r2_readonly.py"
+      - "tests/test_verify_r2_readonly.py"
       - "tests/test_database.py"
       - "tests/test_storage.py"
       - "tests/test_source_period_provenance.py"
