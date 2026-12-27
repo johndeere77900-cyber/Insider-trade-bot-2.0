@@ -325,7 +325,7 @@ def test_historical_acquisition_retry_previously_failed_period(
     from tests.test_sec_bulk_datasets import create_mock_zip_bytes
     mock_zip = create_mock_zip_bytes(case="default")
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with open(target_path, "wb") as f:
             f.write(mock_zip)
 

@@ -204,7 +204,7 @@ def test_main_historical_force_reprocessing(tmp_path: Path, monkeypatch: pytest.
     import zipfile
     import data.sec_dataset_pipeline as pipeline
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "dummy content")
         return target_path

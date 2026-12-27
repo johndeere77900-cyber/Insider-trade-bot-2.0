@@ -166,8 +166,17 @@ def store_provenance(
     source_reference: str | None,
     checksum: str | None,
     validation_status: str,
+    archive_object_key: str | None = None,
+    manifest_object_key: str | None = None,
+    file_size_bytes: int | None = None,
+    archive_format: str | None = None,
 ) -> None:
-    """Store provenance information for a record (idempotent)."""
+    """Store provenance information for a record (idempotent).
+
+    The optional archive fields hold explicit R2 archive pointers and metadata.
+    They are additive and nullable: a call that omits them never clears pointers
+    stored by an earlier call.
+    """
 
     if not record_type.strip():
         raise ValueError("record_type cannot be empty.")
@@ -195,9 +204,17 @@ def store_provenance(
                 source_reference,
                 retrieved_at,
                 checksum,
-                validation_status
+                validation_status,
+                archive_object_key,
+                manifest_object_key,
+                file_size_bytes,
+                archive_format
             )
             VALUES (
+                {placeholder},
+                {placeholder},
+                {placeholder},
+                {placeholder},
                 {placeholder},
                 {placeholder},
                 {placeholder},
@@ -211,7 +228,19 @@ def store_provenance(
                 source_reference = EXCLUDED.source_reference,
                 retrieved_at = EXCLUDED.retrieved_at,
                 checksum = EXCLUDED.checksum,
-                validation_status = EXCLUDED.validation_status
+                validation_status = EXCLUDED.validation_status,
+                archive_object_key = COALESCE(
+                    EXCLUDED.archive_object_key, provenance.archive_object_key
+                ),
+                manifest_object_key = COALESCE(
+                    EXCLUDED.manifest_object_key, provenance.manifest_object_key
+                ),
+                file_size_bytes = COALESCE(
+                    EXCLUDED.file_size_bytes, provenance.file_size_bytes
+                ),
+                archive_format = COALESCE(
+                    EXCLUDED.archive_format, provenance.archive_format
+                )
             """,
             (
                 record_type,
@@ -221,6 +250,10 @@ def store_provenance(
                 utc_now(),
                 checksum,
                 validation_status,
+                archive_object_key,
+                manifest_object_key,
+                file_size_bytes,
+                archive_format,
             ),
         )
 
@@ -258,7 +291,11 @@ def get_dataset_period_provenance(
             source_reference,
             retrieved_at,
             checksum,
-            validation_status
+            validation_status,
+            archive_object_key,
+            manifest_object_key,
+            file_size_bytes,
+            archive_format
         FROM provenance
         WHERE record_type = {placeholder}
           AND record_id = {placeholder}
@@ -283,6 +320,10 @@ def get_dataset_period_provenance(
         "retrieved_at": _row_value(row, "retrieved_at", 4),
         "checksum": _row_value(row, "checksum", 5),
         "validation_status": _row_value(row, "validation_status", 6),
+        "archive_object_key": _row_value(row, "archive_object_key", 7),
+        "manifest_object_key": _row_value(row, "manifest_object_key", 8),
+        "file_size_bytes": _row_value(row, "file_size_bytes", 9),
+        "archive_format": _row_value(row, "archive_format", 10),
     }
 
 

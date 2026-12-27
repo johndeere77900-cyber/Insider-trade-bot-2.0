@@ -105,8 +105,29 @@ def parse_sec_date(date_str: Optional[str]) -> Optional[str]:
 
 
 def build_dataset_url(year: int, quarter: int) -> str:
-    """Build the official SEC URL for a given year and quarter."""
+    """Build the legacy SEC URL pattern for a given year and quarter.
+
+    This is a compatibility helper only. It is NOT the production acquisition
+    URL authority: production code must use the exact URL published on the
+    official SEC index, passed explicitly to the download functions.
+    """
     return f"{SEC_DATASET_BASE_URL}/{year}q{quarter}_form345.zip"
+
+
+def _require_dataset_url(year: int, quarter: int, url: Optional[str]) -> str:
+    """Return an explicitly supplied published URL, or fail closed.
+
+    A missing URL never falls back to ``build_dataset_url()`` so a stale URL
+    pattern can never hide a missing SEC index entry.
+    """
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        raise SECDatasetDownloadError(
+            f"No published SEC dataset URL was supplied for {year}q{quarter}. "
+            "The download fails closed instead of rebuilding the legacy URL "
+            "pattern."
+        )
+    return cleaned
 
 
 TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
@@ -120,13 +141,17 @@ def download_dataset_zip_to_file(
     timeout: int = 60,
     max_retries: int = 3,
     backoff_factor: float = 1.0,
+    url: Optional[str] = None,
 ) -> str:
     """
     Download the zip archive for a given year and quarter directly to disk at target_path.
     Avoids holding large ZIP files in memory.
+
+    The exact SEC-published URL must be supplied through ``url``. A missing URL
+    fails closed; the legacy URL pattern is never rebuilt here.
     Includes bounded retries with exponential backoff for transient HTTP or network failures only.
     """
-    url = build_dataset_url(year, quarter)
+    url = _require_dataset_url(year, quarter, url)
     req = urllib.request.Request(
         url,
         headers={
@@ -188,12 +213,16 @@ def download_dataset_zip(
     timeout: int = 60,
     max_retries: int = 3,
     backoff_factor: float = 1.0,
+    url: Optional[str] = None,
 ) -> bytes:
     """
     Legacy helper: download zip archive into memory bytes.
+
+    The exact SEC-published URL must be supplied through ``url``. A missing URL
+    fails closed; the legacy URL pattern is never rebuilt here.
     Includes bounded retries with exponential backoff for transient HTTP or network failures only.
     """
-    url = build_dataset_url(year, quarter)
+    url = _require_dataset_url(year, quarter, url)
     req = urllib.request.Request(
         url,
         headers={

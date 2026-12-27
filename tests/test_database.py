@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from database.connection import DatabaseConnection
+from database.connection import DatabaseConnection, connect
 
 
 def test_database_connection_can_be_created(tmp_path) -> None:
@@ -341,7 +341,7 @@ def test_postgres_migration_test_e_enforces_uniqueness() -> None:
             cur.execute(
                 """
                 INSERT INTO corporate_actions (symbol, action_type, action_date, ratio, cash_amount, source, record_hash, created_at)
-                VALUES ('TESTMIG', 'split', '2024-01-01', '2:1', NULL, 'fmp', 'hash1', 'now');
+                VALUES ('TESTMIG', 'split', '2024-01-01', '2:1', NULL, 'fmp', 'hash1', 'test-e-created-at-1');
                 """
             )
         conn.commit()
@@ -352,7 +352,7 @@ def test_postgres_migration_test_e_enforces_uniqueness() -> None:
                 cur.execute(
                     """
                     INSERT INTO corporate_actions (symbol, action_type, action_date, ratio, cash_amount, source, record_hash, created_at)
-                    VALUES ('TESTMIG', 'split', '2024-01-01', '3:1', NULL, 'fmp', 'hash2', 'now');
+                    VALUES ('TESTMIG', 'split', '2024-01-01', '3:1', NULL, 'fmp', 'hash2', 'test-e-created-at-2');
                     """
                 )
 

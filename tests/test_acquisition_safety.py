@@ -62,7 +62,7 @@ def test_historical_acquisition_requires_explicit_reference_period(tmp_path, mon
             )
 
     # Verify " 2026-Q2 " normalizes successfully and proceeds past validation
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
         return target_path
@@ -147,7 +147,7 @@ def test_historical_acquisition_uses_explicit_reference_period(tmp_path, monkeyp
         fake_retention,
     )
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
         return target_path
@@ -181,7 +181,7 @@ def test_explicit_reference_period_prevents_latest_period_lookup(tmp_path, monke
         no_cross_verified_authority,
     )
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
         return target_path
@@ -212,7 +212,7 @@ def test_frozen_retention_reference_called_once(tmp_path, monkeypatch):
 
     monkeypatch.setattr("data.acquisition_state.AcquisitionStateManager.is_within_operational_retention", mock_retention)
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("test.txt", "data")
         return target_path
@@ -425,7 +425,7 @@ def test_incomplete_archive_recovery_zero_sec_downloads(tmp_path, monkeypatch):
     # Track SEC download calls during acquisition run
     download_calls = []
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         download_calls.append((year, qtr))
         raise RuntimeError("Download should NOT be called because valid incomplete ZIP exists!")
 
@@ -526,7 +526,7 @@ def test_archive_survives_ingestion_failure_and_retry_reuses_archive(tmp_path, m
     # 3. Simulate fixed ingestion on retry
     download_calls = []
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         download_calls.append((year, qtr))
         raise RuntimeError("Download should NOT be called because intact archive exists!")
 
@@ -760,7 +760,7 @@ def _env(tmp_path, monkeypatch, name: str):
 
 
 def _install_download(monkeypatch, calls):
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         calls.append((year, qtr))
         with zipfile.ZipFile(target_path, "w") as zf:
             zf.writestr("SUBMISSION.tsv", "ACCESSION_NUMBER\n0000000009-24-000001\n")
@@ -1761,11 +1761,26 @@ def _mock_sec_discovery(monkeypatch):
 
     monkeypatch.setattr(acq, "validate_retention_reference_input", tracking_validate)
 
-    def fake_discover(*args, **kwargs):
+    def fake_discover_index(*args, **kwargs):
         requested = state.get("requested", "2006-Q1")
-        return "2006-Q1" if requested in ("auto", None, "") else requested
+        period = "2006-Q1" if requested in ("auto", None, "") else requested
+        published = {}
+        for year in range(2006, 2027):
+            for quarter in range(1, 5):
+                candidate = f"{year}-Q{quarter}"
+                published[candidate] = (
+                    "https://www.sec.gov/files/structureddata/data/"
+                    f"insider-transactions-data-sets/{year}q{quarter}_form345.zip"
+                )
+        if period not in published:
+            year, quarter = period[:4], period[-1]
+            published[period] = (
+                "https://www.sec.gov/files/structureddata/data/"
+                f"insider-transactions-data-sets/{year}q{quarter}_form345.zip"
+            )
+        return acq.SecDatasetIndex(published_urls=published, latest_period=period)
 
-    monkeypatch.setattr(acq, "discover_latest_available_sec_period", fake_discover)
+    monkeypatch.setattr(acq, "discover_sec_dataset_index", fake_discover_index)
     monkeypatch.setattr("data.acquisition_state._verify_sec_url_available", lambda *a, **k: True)
 
 
@@ -1943,7 +1958,7 @@ def _run_fresh_download_with_payload(tmp_path, monkeypatch, name, payload):
 
     downloads = []
 
-    def mock_download(year, qtr, user_agent, target_path):
+    def mock_download(year, qtr, user_agent, target_path, *, url=None):
         downloads.append((year, qtr))
         with open(target_path, "wb") as f:
             f.write(payload)

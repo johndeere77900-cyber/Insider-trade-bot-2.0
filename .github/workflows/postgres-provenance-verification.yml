@@ -1,0 +1,112 @@
+name: PostgreSQL Provenance Verification
+
+on:
+  pull_request:
+    paths:
+      - "database/**"
+      - "storage/**"
+      - "tests/test_database.py"
+      - "tests/test_storage.py"
+      - "tests/test_source_period_provenance.py"
+      - "tests/test_sec_published_url_catalog.py"
+      - "tests/test_postgres_provenance_migration.py"
+      - ".github/workflows/postgres-provenance-verification.yml"
+  push:
+    branches:
+      - fix/sec-published-url-and-r2-catalog
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-provenance:
+    name: PostgreSQL 16 provenance migration and persistence
+    runs-on: ubuntu-latest
+
+    env:
+      # Disposable CI-only credential for the disposable test database.
+      POSTGRES_TEST_USER: pr30_test_user
+      POSTGRES_TEST_PASSWORD: pr30_test_password
+      POSTGRES_TEST_DB: pr30_test
+      POSTGRES_TEST_URL: postgresql://pr30_test_user:pr30_test_password@127.0.0.1:5432/pr30_test
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install pytest
+
+      - name: Start disposable PostgreSQL 16 on host loopback
+        run: |
+          # Host networking keeps the server address loopback, which the test
+          # guard requires. listen_addresses pins the server to loopback only,
+          # so it cannot accept connections on any other host address.
+          # The instance lives only for this job.
+          docker run -d --name pr30-postgres --network host \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_DB=postgres \
+            postgres:16 \
+            -c listen_addresses=127.0.0.1
+          for attempt in $(seq 1 30); do
+            if PGPASSWORD=postgres psql -h 127.0.0.1 -p 5432 -U postgres \
+              -d postgres -tAc "SELECT 1" >/dev/null 2>&1; then
+              echo "PostgreSQL 16 is ready."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "PostgreSQL 16 did not become ready." >&2
+          docker logs pr30-postgres
+          exit 1
+
+      - name: Create isolated disposable role and test database
+        run: |
+          export PGPASSWORD=postgres
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE ROLE ${POSTGRES_TEST_USER} LOGIN PASSWORD '${POSTGRES_TEST_PASSWORD}' NOSUPERUSER NOCREATEDB NOCREATEROLE;"
+          psql -h 127.0.0.1 -U postgres -v ON_ERROR_STOP=1 -c \
+            "CREATE DATABASE ${POSTGRES_TEST_DB} OWNER ${POSTGRES_TEST_USER};"
+
+      - name: Verify disposable database before tests
+        run: |
+          export PGPASSWORD="${POSTGRES_TEST_PASSWORD}"
+          pg_isready -h 127.0.0.1 -p 5432 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}"
+          psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -v ON_ERROR_STOP=1 \
+            -c "SELECT current_database(), host(inet_server_addr()), inet_server_port(), version();"
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SELECT current_database()')" = "${POSTGRES_TEST_DB}"
+          # The server must report loopback as its own address.
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SELECT host(inet_server_addr())')" = "127.0.0.1"
+          # listen_addresses must be pinned to loopback only.
+          test "$(psql -h 127.0.0.1 -U "${POSTGRES_TEST_USER}" -d "${POSTGRES_TEST_DB}" -tAc 'SHOW listen_addresses')" = "127.0.0.1"
+
+      - name: Compile Python files
+        run: python -m compileall -q main.py research archive tests database storage
+
+      - name: Run focused PostgreSQL provenance integration test
+        run: pytest -q tests/test_postgres_provenance_migration.py
+
+      - name: Run tests/test_database.py
+        run: pytest -q tests/test_database.py
+
+      - name: Run tests/test_storage.py
+        run: pytest -q tests/test_storage.py
+
+      - name: Run tests/test_source_period_provenance.py
+        run: pytest -q tests/test_source_period_provenance.py
+
+      - name: Run tests/test_sec_published_url_catalog.py
+        run: pytest -q tests/test_sec_published_url_catalog.py
+
+      - name: Stop disposable PostgreSQL
+        if: always()
+        run: docker rm -f pr30-postgres

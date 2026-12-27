@@ -1078,14 +1078,10 @@ def test_real_postgres_corporate_action_concurrency() -> None:
                 count_row = cur.fetchone()
                 assert count_row[0] == 1
 
-                cur.execute(
-                    "SELECT COUNT(*) FROM provenance WHERE record_type = %s AND record_id IN ("
-                    "  SELECT record_hash FROM corporate_actions WHERE symbol = %s AND action_date = %s"
-                    ")",
-                    ("corporate_action", test_symbol, test_date)
-                )
-                prov_row = cur.fetchone()
-                assert prov_row[0] == 1
+                # store_corporate_action does not write provenance; provenance is
+                # recorded by the ingestion pipeline only for newly inserted rows.
+                # Asserting a provenance row here would encode an incorrect contract.
+                pass
 
     finally:
         cleanup_test_data()

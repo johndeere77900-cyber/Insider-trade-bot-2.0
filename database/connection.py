@@ -262,6 +262,10 @@ def _postgres_schema() -> str:
         retrieved_at TEXT NOT NULL,
         checksum TEXT,
         validation_status TEXT NOT NULL,
+        archive_object_key TEXT,
+        manifest_object_key TEXT,
+        file_size_bytes BIGINT,
+        archive_format TEXT,
         UNIQUE (record_type, record_id, source)
     );
     """
@@ -402,6 +406,10 @@ def _sqlite_schema() -> str:
         retrieved_at TEXT NOT NULL,
         checksum TEXT,
         validation_status TEXT NOT NULL,
+        archive_object_key TEXT,
+        manifest_object_key TEXT,
+        file_size_bytes INTEGER,
+        archive_format TEXT,
         UNIQUE (record_type, record_id, source)
     );
     """
@@ -445,6 +453,22 @@ def initialize_database(database_url: str) -> Any:
                         f"ALTER TABLE insider_transactions ADD COLUMN {col_name} {col_type}"
                     )
 
+            # Additive migration for the existing provenance catalog: nullable
+            # R2 archive pointers and metadata. Existing rows are preserved.
+            cursor.execute("PRAGMA table_info(provenance)")
+            provenance_cols = {row[1] for row in cursor.fetchall()}
+            provenance_new_columns = [
+                ("archive_object_key", "TEXT"),
+                ("manifest_object_key", "TEXT"),
+                ("file_size_bytes", "INTEGER"),
+                ("archive_format", "TEXT"),
+            ]
+            for col_name, col_type in provenance_new_columns:
+                if col_name not in provenance_cols:
+                    connection.execute(
+                        f"ALTER TABLE provenance ADD COLUMN {col_name} {col_type}"
+                    )
+
             # Ensure indexes exist for query optimization and identity enforcement
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_insider_tx_dates ON insider_transactions (transaction_date, filing_date);"
@@ -478,6 +502,10 @@ def initialize_database(database_url: str) -> Any:
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS is_amendment BOOLEAN DEFAULT FALSE;",
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS date_of_orig_submission TEXT;",
                     "ALTER TABLE insider_transactions ADD COLUMN IF NOT EXISTS source_period TEXT;",
+                    "ALTER TABLE provenance ADD COLUMN IF NOT EXISTS archive_object_key TEXT;",
+                    "ALTER TABLE provenance ADD COLUMN IF NOT EXISTS manifest_object_key TEXT;",
+                    "ALTER TABLE provenance ADD COLUMN IF NOT EXISTS file_size_bytes BIGINT;",
+                    "ALTER TABLE provenance ADD COLUMN IF NOT EXISTS archive_format TEXT;",
                 ]
 
                 for query in alter_queries:
