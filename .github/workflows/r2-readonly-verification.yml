@@ -1,0 +1,93 @@
+name: R2 Read-Only Archive Verification
+
+# Manually triggered, read-only verification of the production R2 SEC archive.
+#
+# Safety properties:
+# - workflow_dispatch only.
+# - The verification script wraps the archive backend in a read-only guard that
+#   blocks every write-capable operation (put, delete, client access).
+# - No R2 PUT, DELETE, overwrite, lifecycle, retention or bucket-lock change.
+# - No Neon write, migration or DDL. The database is used with SELECT only.
+# - No secret value is printed. The report contains period, object key,
+#   manifest identity, checksum result, ZIP result and outcome only.
+# - Any manifest, checksum, size, ZIP or provenance mismatch fails the job.
+# - This workflow verifies only the selected periods. It does not claim that
+#   all 83 archives were reverified.
+
+on:
+  workflow_dispatch:
+    inputs:
+      periods:
+        description: "Comma-separated SEC periods to verify (for example 2006-Q1,2026-Q1)"
+        required: false
+        default: "2006-Q1,2026-Q1"
+      skip_ticker_universe:
+        description: "Skip the archive-backed ticker universe check"
+        type: boolean
+        required: false
+        default: false
+      confirm_read_only:
+        description: "Type READ_ONLY to confirm this run performs no writes"
+        required: true
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  r2-readonly-verification:
+    name: R2 Read-Only Archive Verification
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Confirm read-only intent
+        run: |
+          if [ "${CONFIRM_READ_ONLY}" != "READ_ONLY" ]; then
+            echo "::error::Type READ_ONLY in confirm_read_only to run this read-only verification."
+            exit 1
+          fi
+          echo "PASS: read-only intent confirmed."
+        env:
+          CONFIRM_READ_ONLY: ${{ inputs.confirm_read_only }}
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Prove the read-only archive guard blocks write operations
+        run: python scripts/verify_r2_readonly.py --self-check
+
+      - name: Verify selected periods through the read-only archive path
+        run: |
+          python scripts/verify_r2_readonly.py \
+            --periods "${R2_VERIFY_PERIODS}" \
+            --json-output r2-readonly-verification-report.json \
+            ${{ inputs.skip_ticker_universe && '--skip-ticker-universe' || '' }}
+        env:
+          R2_VERIFY_PERIODS: ${{ inputs.periods }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          SEC_ARCHIVE_BACKEND: "s3"
+          SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_REGION: "auto"
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SEC_OPERATIONAL_RETENTION_YEARS: "3"
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r2-readonly-verification-report
+          path: r2-readonly-verification-report.json
+          if-no-files-found: warn

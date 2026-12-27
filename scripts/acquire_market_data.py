@@ -10,21 +10,24 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 from typing import Any
 
+from archive import ArchiveError, get_archive_backend
 from config.environment import (
     EnvironmentConfigurationError,
     load_environment,
     validate_market_data_config,
 )
+from data.acquisition_state import get_latest_authoritative_sec_period
 from data.market_data_acquisition import (
     MarketDataAcquisitionReport,
     MarketDataAcquisitionService,
 )
 from data.market_data_provider_factory import get_market_data_provider
-from research.ticker_universe import get_ticker_universe
+from research.ticker_universe import TickerUniverseResult, get_ticker_universe
 
 
 ISO_DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -108,6 +111,55 @@ def parse_args(args: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(args)
 
 
+def build_archive_backend(settings: Any) -> Any:
+    """Build the configured SEC archive backend (S3/R2 or filesystem)."""
+    archive_kwargs: dict[str, Any] = {}
+    if getattr(settings, "sec_archive_bucket", ""):
+        archive_kwargs["bucket"] = settings.sec_archive_bucket
+    if getattr(settings, "sec_archive_endpoint_url", ""):
+        archive_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
+    archive_kwargs["region_name"] = (
+        os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
+    )
+    return get_archive_backend(
+        backend_type=settings.sec_archive_backend,
+        archive_path=settings.sec_archive_path,
+        **archive_kwargs,
+    )
+
+
+def resolve_ticker_universe(
+    settings: Any,
+    database_url: str,
+    start_date: str,
+    end_date: str,
+) -> TickerUniverseResult:
+    """Resolve the ticker universe from Neon plus the verified R2 archive.
+
+    The archive backend and the latest authoritative SEC period are resolved
+    from existing project helpers. Every failure propagates, so the run fails
+    closed instead of returning an incomplete Neon-only ticker universe.
+    """
+    archive_backend = build_archive_backend(settings)
+    reference_period = get_latest_authoritative_sec_period(
+        database_url, archive_backend
+    )
+    retention_years = settings.sec_operational_retention_years
+    print(
+        "Resolving ticker universe from the archive backend "
+        f"(reference period {reference_period}, retention {retention_years} years).",
+        file=sys.stderr,
+    )
+    return get_ticker_universe(
+        database_url=database_url,
+        start_date=start_date,
+        end_date=end_date,
+        archive_backend=archive_backend,
+        reference_period=reference_period,
+        retention_years=retention_years,
+    )
+
+
 def run_acquisition(args: argparse.Namespace) -> tuple[MarketDataAcquisitionReport, int]:
     settings = load_environment()
     db_url = args.database_url.strip() or settings.database_url
@@ -154,16 +206,15 @@ def run_acquisition(args: argparse.Namespace) -> tuple[MarketDataAcquisitionRepo
         requested_symbols = tuple(dict.fromkeys(raw_syms))
         unique_ticker_count = len(requested_symbols)
     else:
-        # This CLI reads only the operational Neon retention window. To resolve
-        # historical tickers after operational rows are removed, the caller must
-        # also pass archive_backend=<configured R2 backend> and
-        # reference_period=<latest authoritative SEC period>, and the intended
-        # retention_years. That integration needs an archive backend plus an
-        # SEC coverage reference, so it is not enabled here by default.
-        universe_res = get_ticker_universe(
-            database_url=db_url,
-            start_date=start_date,
-            end_date=end_date,
+        # Historical tickers must stay discoverable after operational Neon rows
+        # are removed, so the universe is resolved from Neon plus the verified
+        # R2 archive. A failure in archive or authoritative-period resolution
+        # stops the run; there is no Neon-only fallback.
+        universe_res = resolve_ticker_universe(
+            settings,
+            db_url,
+            start_date,
+            end_date,
         )
         requested_symbols = universe_res.tickers
         unique_ticker_count = universe_res.unique_ticker_count
@@ -274,7 +325,7 @@ def main(args: list[str] | None = None) -> None:
             print(f"  Provider Request Errors: {summary['provider_request_failures']}")
             print("=" * 60)
 
-    except (ValueError, EnvironmentConfigurationError) as exc:
+    except (ValueError, EnvironmentConfigurationError, ArchiveError, RuntimeError) as exc:
         print(f"Acquisition Error: {exc}", file=sys.stderr)
         sys.exit(1)
 
