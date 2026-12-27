@@ -214,3 +214,70 @@ def test_ensure_readonly_session_raises_when_not_read_only(monkeypatch):
     )
     with pytest.raises(RuntimeError):
         ensure_readonly_session(FakeConn(), "postgresql://x")
+
+
+def test_verify_period_database_url_none_fails(tmp_path):
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    entry = verify_period(guard, "2024-Q1", database_url=None)
+    assert entry["result"] == "failed"
+    assert entry["provenance_verified"] is False
+    assert entry["provenance_result"] == "failed"
+
+
+def test_verify_period_database_url_empty_fails(tmp_path):
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    entry = verify_period(guard, "2024-Q1", database_url="")
+    assert entry["result"] == "failed"
+    assert entry["provenance_verified"] is False
+
+
+def test_verify_period_database_url_whitespace_fails(tmp_path):
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    entry = verify_period(guard, "2024-Q1", database_url="   ")
+    assert entry["result"] == "failed"
+    assert entry["provenance_verified"] is False
+
+
+def test_skip_ticker_universe_does_not_bypass_provenance(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path, skip_prov=True)
+    backend = mod._backend_of(guard)
+
+    class _Settings:
+        sec_operational_retention_years = 3
+
+    monkeypatch.setattr("config.environment.load_environment", lambda: _Settings())
+    monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", lambda: backend)
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    rc = mod.main(
+        [
+            "--skip-ticker-universe",
+            "--periods",
+            "2024-Q1",
+            "--json-output",
+            str(tmp_path / "r.json"),
+        ]
+    )
+    assert rc == 1
+
+
+def test_verify_period_no_verified_without_provenance(tmp_path):
+    # Covers several failure paths: none may report a verified period.
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path, skip_prov=True)
+    entry = verify_period(guard, "2024-Q1", database_url=db_url)
+    assert entry["result"] != "verified"
+    assert entry["provenance_verified"] is not True
+
+    db_url2, guard2, digest2, arch_dir2 = _make_archive_and_db(
+        tmp_path / "x", checksum_override="f" * 64
+    )
+    entry2 = verify_period(guard2, "2024-Q1", database_url=db_url2)
+    assert entry2["result"] != "verified"
+
+
+def test_verify_neon_provenance_valid_passes(tmp_path):
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    result = verify_neon_provenance(db_url, "2024-Q1", guard=guard)
+    assert result["result"] == "verified"
+    assert result["verified"] is True

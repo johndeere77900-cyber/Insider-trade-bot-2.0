@@ -281,17 +281,36 @@ def verify_period(
         entry["error"] = "Checksum, size or ZIP validation did not pass."
         return entry
 
-    if database_url:
-        manifest_sha = entry["manifest_sha256"]
-        actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+    norm_db_url = database_url.strip() if isinstance(database_url, str) else database_url
+    if not norm_db_url:
+        message = "database_url is required for Neon provenance verification."
+        entry["provenance_result"] = "failed"
+        entry["provenance_verified"] = False
+        entry["provenance_error"] = message
+        entry["error"] = message
+        entry["result"] = "failed"
+        return entry
+
+    manifest_sha = entry["manifest_sha256"]
+    actual_sha = hashlib.sha256(zip_bytes).hexdigest()
+    try:
         prov = _verify_neon_provenance(
-            database_url, period, actual_sha, manifest_sha, guard
+            norm_db_url, period, actual_sha, manifest_sha, guard
         )
-        entry.update(prov)
-        if prov["provenance_result"] != "verified":
-            entry["error"] = prov["provenance_error"] or entry["error"]
-            entry["result"] = "failed"
-            return entry
+    except Exception as exc:  # fail closed on any unexpected error
+        prov = {
+            "provenance_result": "failed",
+            "provenance_verified": False,
+            "provenance_record_count": entry.get("provenance_record_count", 0),
+            "provenance_checksum": None,
+            "neon_checksum": None,
+            "provenance_error": f"{type(exc).__name__}: {exc}",
+        }
+    entry.update(prov)
+    if prov.get("provenance_result") != "verified" or not prov.get("provenance_verified"):
+        entry["error"] = prov.get("provenance_error") or entry["error"]
+        entry["result"] = "failed"
+        return entry
 
     entry["result"] = "verified"
     return entry
@@ -359,6 +378,8 @@ def fetch_neon_provenance(
     """Read the dataset_period provenance rows for a period (read-only)."""
 
     norm_period = str(period).strip().upper()
+    if not str(database_url or "").strip():
+        raise ValueError("database_url is required")
     placeholder = "%s" if _is_postgresql(database_url) else "?"
     columns = (
         "record_type",
@@ -424,6 +445,12 @@ def _verify_neon_provenance(
         "neon_checksum": None,
         "provenance_error": "",
     }
+
+    norm_url = database_url.strip() if isinstance(database_url, str) else database_url
+    if not norm_url:
+        result["provenance_error"] = "database_url is required for Neon provenance verification."
+        return result
+    database_url = norm_url
 
     try:
         rows = fetch_neon_provenance(database_url, period)
@@ -506,6 +533,8 @@ def verify_neon_provenance(*args: Any, **kwargs: Any) -> dict[str, Any]:
         "error": "",
     }
 
+    if isinstance(database_url, str):
+        database_url = database_url.strip()
     if not database_url or not norm_period:
         result["error"] = "database_url and period are required"
         return result
