@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from database.connection import connect, initialize_database, is_postgresql_url
 from storage.repository import _placeholder, _row_value, utc_now
@@ -67,6 +67,9 @@ _SEC_DATASET_LINK_PATTERN = re.compile(
 
 # The only host that may publish a Form 345 dataset URL.
 _OFFICIAL_SEC_HOST = "sec.gov"
+
+# Base URL used to resolve relative dataset links found on the SEC index page.
+_SEC_INDEX_BASE_URL = "https://www.sec.gov/"
 
 # A hostname is a dot-separated list of DNS labels. This rejects empty labels,
 # trailing dots, embedded credentials and stray characters.
@@ -131,6 +134,32 @@ def _validate_published_sec_url(url: Any) -> str:
             f"Published SEC dataset URL is not on the official SEC domain: {url!r}"
         )
     return url
+
+
+def _resolve_published_sec_link(link: Any) -> str:
+    """Resolve one index link against the official SEC host and validate it.
+
+    Whitespace is rejected, never stripped, so a padded link fails closed.
+    An absolute link with a scheme but no host is rejected instead of being
+    resolved against the base URL. Links are resolved with ``urljoin``, so an
+    ordinary relative link and a root-relative link both land on the official
+    host, and a protocol-relative link keeps the host it names. That host is
+    then checked by ``_validate_published_sec_url``, so an external host is
+    rejected. An already valid absolute URL comes back unchanged.
+    """
+    if not isinstance(link, str):
+        raise ValueError(f"Published SEC dataset link is not text: {link!r}")
+    if not link or link != link.strip():
+        raise ValueError(f"Malformed published SEC dataset link: {link!r}")
+    if any(ord(char) <= 0x20 or ord(char) == 0x7F for char in link):
+        raise ValueError(f"Malformed published SEC dataset link: {link!r}")
+    try:
+        parts = urlsplit(link)
+    except ValueError as exc:
+        raise ValueError(f"Malformed published SEC dataset link: {link!r}") from exc
+    if parts.scheme and not parts.netloc:
+        raise ValueError(f"Published SEC dataset URL has no host: {link!r}")
+    return _validate_published_sec_url(urljoin(_SEC_INDEX_BASE_URL, link))
 
 
 def get_current_sec_period(reference_date: Optional[datetime] = None) -> str:
@@ -447,10 +476,7 @@ def _parse_sec_dataset_index(text: Any) -> Mapping[str, str]:
 
     mapping: Dict[str, str] = {}
     for match in _SEC_DATASET_LINK_PATTERN.finditer(text):
-        url = match.group(1).strip()
-        if url.startswith("/"):
-            url = "https://www.sec.gov" + url
-        url = _validate_published_sec_url(url)
+        url = _resolve_published_sec_link(match.group(1))
         try:
             year = int(match.group(2))
             quarter = int(match.group(3))

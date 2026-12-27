@@ -228,6 +228,50 @@ def test_parser_resolves_relative_link_against_official_host() -> None:
     assert mapping["2026-Q3"] == "https://www.sec.gov/files/2026q3_form345.zip"
 
 
+def test_parser_resolves_path_relative_link_against_official_host() -> None:
+    """A path-relative link resolves against the official index base URL."""
+    mapping = _parse_sec_dataset_index(
+        _index_html([("2026-Q3", "files/2026q3_form345.zip")])
+    )
+
+    assert mapping["2026-Q3"] == "https://www.sec.gov/files/2026q3_form345.zip"
+
+
+def test_parser_rejects_protocol_relative_external_link() -> None:
+    """A protocol-relative link to another host is not trusted."""
+    with pytest.raises(ValueError):
+        _parse_sec_dataset_index(
+            _index_html([("2026-Q3", "//evil.example/files/2026q3_form345.zip")])
+        )
+    with pytest.raises(ValueError):
+        _parse_sec_dataset_index(
+            _index_html([("2026-Q3", "//www.sec.gov.attacker.test/2026q3_form345.zip")])
+        )
+
+
+def test_parser_accepts_protocol_relative_official_link() -> None:
+    mapping = _parse_sec_dataset_index(
+        _index_html([("2026-Q3", "//www.sec.gov/files/2026q3_form345.zip")])
+    )
+
+    assert mapping["2026-Q3"] == "https://www.sec.gov/files/2026q3_form345.zip"
+
+
+@pytest.mark.parametrize(
+    "published",
+    [
+        " https://www.sec.gov/files/2026q3_form345.zip",
+        "https://www.sec.gov/files/2026q3_form345.zip ",
+        "\thttps://www.sec.gov/files/2026q3_form345.zip",
+        "https://www.sec.gov/files/2026q3_form345.zip\n",
+    ],
+)
+def test_parser_does_not_strip_whitespace_before_validation(published: str) -> None:
+    """A padded link is rejected, not silently trimmed into a valid URL."""
+    with pytest.raises(ValueError):
+        _parse_sec_dataset_index(_index_html([("2026-Q3", published)]))
+
+
 @pytest.mark.parametrize(
     "published",
     [
