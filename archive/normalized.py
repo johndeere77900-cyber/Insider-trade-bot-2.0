@@ -581,6 +581,10 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
         return periods
 
     def get_parquet(self, period: str) -> bytes:
+        if self.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
         if not self.exists(period):
             raise NormalizedArchiveNotFoundError(
                 f"Normalized archive for period '{period}' does not exist."
@@ -589,6 +593,10 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
             return f.read()
 
     def get_manifest(self, period: str) -> NormalizedArchiveManifest:
+        if self.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
         if not self.exists(period):
             raise NormalizedArchiveNotFoundError(
                 f"Normalized manifest for period '{period}' does not exist."
@@ -810,6 +818,10 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
         return periods
 
     def get_parquet(self, period: str) -> bytes:
+        if self.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
         if not self.exists(period):
             raise NormalizedArchiveNotFoundError(
                 f"Normalized archive for period '{period}' does not exist."
@@ -825,6 +837,10 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
             raise NormalizedArchiveError(str(exc)) from exc
 
     def get_manifest(self, period: str) -> NormalizedArchiveManifest:
+        if self.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
         if not self.exists(period):
             raise NormalizedArchiveNotFoundError(
                 f"Normalized manifest for period '{period}' does not exist."
