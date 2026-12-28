@@ -336,6 +336,9 @@ def test_partial_upload_incomplete(tmp_path):
 def test_r2_only_retrieval(tmp_path):
     zip_bytes = _build_zip()
     meta = _manifest(zip_bytes)
+    from archive.filesystem import FilesystemSECArchive
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    za.put(_PERIOD, zip_bytes, meta)
     na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
     export_period_to_normalized_archive(
         _PERIOD, zip_bytes, meta, na,
@@ -346,7 +349,7 @@ def test_r2_only_retrieval(tmp_path):
     )
     db_url = f"sqlite:///{tmp_path}/db.sqlite"
     initialize_database(db_url)
-    recs = get_normalized_historical_transactions(db_url, na, _PERIOD, _PERIOD)
+    recs = get_normalized_historical_transactions(db_url, na, _PERIOD, _PERIOD, source_archive_backend=za)
     assert len(recs) == 1
     assert recs[0].ticker == "AAPL"
 
@@ -403,7 +406,10 @@ def test_no_db_writes_during_retrieval(tmp_path):
     # count rows before/after
     with connect(db_url) as conn:
         before = conn.execute("SELECT COUNT(*) FROM insider_transactions").fetchone()[0]
-    get_normalized_historical_transactions(db_url, na, _PERIOD, _PERIOD)
+    from archive.filesystem import FilesystemSECArchive
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za3"))
+    za.put(_PERIOD, zip_bytes, meta)
+    get_normalized_historical_transactions(db_url, na, _PERIOD, _PERIOD, source_archive_backend=za)
     with connect(db_url) as conn:
         after = conn.execute("SELECT COUNT(*) FROM insider_transactions").fetchone()[0]
     assert before == after == 0
@@ -652,6 +658,7 @@ def test_negative_missing_manifest_fields():
         "manifest_format": "normalized-parquet-manifest",
         "manifest_version": "1",
         "source": "SEC",
+        "source_identity": _SOURCE_URL,
         "source_zip_object_key": f"{_PERIOD}.zip",
         "source_zip_sha256": "a" * 64,
         "source_zip_size_bytes": 10,
@@ -660,16 +667,34 @@ def test_negative_missing_manifest_fields():
         "parquet_object_key": f"{_PERIOD}.parquet",
         "parquet_sha256": "b" * 64,
         "parquet_size_bytes": 10,
+        "parquet_compression": "zstd",
         "row_count": 1,
+        "schema_fields": ["x"],
         "record_identity_verified": True,
         "record_identity_verification": "passed",
-        "schema_fields": ["x"],
+        "created_at": "2026-12-01T00:00:00+00:00",
     }
-    for key in base.keys():
-        if key in ("schema_fields",):
-            continue
+    # baseline parses
+    NormalizedArchiveManifest.from_dict(base)
+
+    required = list(base.keys())
+    for key in required:
         d = dict(base)
         del d[key]
+        with pytest.raises(ValueError, match=f"missing required field '{key}'"):
+            NormalizedArchiveManifest.from_dict(d)
+
+    # invalid types
+    for key, bad in [
+        ("source_zip_size_bytes", "ten"),
+        ("parquet_size_bytes", "ten"),
+        ("row_count", "one"),
+        ("record_identity_verified", "true"),
+        ("schema_fields", "x"),
+        ("created_at", 123),
+    ]:
+        d = dict(base)
+        d[key] = bad
         with pytest.raises(ValueError):
             NormalizedArchiveManifest.from_dict(d)
 

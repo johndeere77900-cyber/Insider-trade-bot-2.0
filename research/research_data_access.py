@@ -491,6 +491,10 @@ def get_historical_transactions(
     normalized_archive_backend: Any = None,
     prefer_normalized: bool = True,
     normalized_only: bool = False,
+    source_archive_backend: Any = None,
+    original_archive_backend: Any = None,
+    source_manifest: Any = None,
+    original_manifest: Any = None,
 ) -> List[NormalizedBulkTransaction]:
     """
     Retrieve historical SEC transactions across a range of periods [start_period, end_period].
@@ -501,6 +505,12 @@ def get_historical_transactions(
     effective_archive = archive_backend
     if effective_archive is None and normalized_archive_backend is not None:
         effective_archive = normalized_archive_backend
+
+    effective_source_archive = (
+        source_archive_backend
+        or original_archive_backend
+        or archive_backend
+    )
 
     location_map = {}
     missing_periods = []
@@ -559,7 +569,9 @@ def get_historical_transactions(
                 n_manifest, _nb, n_records = load_verified_normalized_archive_payload(
                     normalized_archive_backend,
                     period,
-                    source_archive_backend=archive_backend,
+                    source_archive_backend=effective_source_archive,
+                    source_manifest=source_manifest,
+                    original_manifest=original_manifest,
                 )
                 for norm_tx in n_records:
                     norm_tx.source_period = norm_tx.source_period or period
@@ -623,6 +635,10 @@ def get_normalized_historical_transactions(
     limit: Optional[int] = None,
     reference_period: Optional[str] = None,
     retention_years: int = 3,
+    source_archive_backend: Any = None,
+    original_archive_backend: Any = None,
+    source_manifest: Any = None,
+    original_manifest: Any = None,
 ) -> List[NormalizedBulkTransaction]:
     """Retrieve historical transactions using only normalized Parquet archives."""
     return get_historical_transactions(
@@ -640,6 +656,10 @@ def get_normalized_historical_transactions(
         normalized_archive_backend=normalized_archive_backend,
         prefer_normalized=True,
         normalized_only=True,
+        source_archive_backend=source_archive_backend,
+        original_archive_backend=original_archive_backend,
+        source_manifest=source_manifest,
+        original_manifest=original_manifest,
     )
 
 

@@ -613,6 +613,12 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
         parquet_exists = os.path.exists(parquet_path)
         manifest_exists = os.path.exists(manifest_path)
 
+        # Detect one-sided (partial) object state before any idempotency handling.
+        if parquet_exists != manifest_exists:
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{norm_period}'."
+            )
+
         # Prepare incoming manifest copy with keys/checksums
         _incoming_dict = manifest.to_dict()
         _incoming_dict["parquet_object_key"] = f"{norm_period}.parquet"
@@ -644,11 +650,6 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
                 raise NormalizedArchiveExistsError(
                     f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
                 )
-            if parquet_exists and not manifest_exists:
-                raise NormalizedArchiveIntegrityError(
-                    f"Incomplete normalized archive pair for period '{norm_period}'."
-                )
-
         # Stage locally first
         stage_dir = tempfile.mkdtemp(prefix="normalized_stage_", dir=self.base_path)
         stage_parquet = os.path.join(stage_dir, f"{norm_period}.parquet")
@@ -668,9 +669,29 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
                 )
             with open(stage_manifest, "w", encoding="utf-8") as f:
                 json.dump(incoming.to_dict(), f, indent=2)
-            # atomic publish
-            os.replace(stage_parquet, parquet_path)
-            os.replace(stage_manifest, manifest_path)
+            # no-clobber publish: never replace an existing final object
+            try:
+                os.link(stage_parquet, parquet_path)
+            except FileExistsError:
+                with open(parquet_path, "rb") as _f:
+                    _existing_bytes = _f.read()
+                if _sha256_bytes(_existing_bytes) != calc_sha:
+                    raise NormalizedArchiveExistsError(
+                        f"Normalized parquet for period '{norm_period}' already exists "
+                        f"with different SHA-256."
+                    )
+            try:
+                os.link(stage_manifest, manifest_path)
+            except FileExistsError:
+                with open(manifest_path, "r", encoding="utf-8") as _f:
+                    _competing_manifest = NormalizedArchiveManifest.from_dict(json.load(_f))
+                _exist = {k: v for k, v in _competing_manifest.to_dict().items() if k != "created_at"}
+                _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
+                if _exist == _incoming:
+                    return _competing_manifest
+                raise NormalizedArchiveExistsError(
+                    f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
+                )
         except NormalizedArchiveIntegrityError:
             raise
         except Exception as exc:
@@ -835,6 +856,12 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
         parquet_exists = self._object_exists(parquet_key)
         manifest_exists = self._object_exists(manifest_key)
 
+        # Detect one-sided (partial) object state before any idempotency handling.
+        if parquet_exists != manifest_exists:
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{norm_period}'."
+            )
+
         _incoming_dict = manifest.to_dict()
         _incoming_dict["parquet_object_key"] = parquet_key
         _incoming_dict["parquet_sha256"] = calc_sha
@@ -870,11 +897,6 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
                 return existing_manifest
             raise NormalizedArchiveExistsError(
                 f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
-            )
-
-        if parquet_exists and not manifest_exists:
-            raise NormalizedArchiveIntegrityError(
-                f"Incomplete normalized archive pair for period '{norm_period}'."
             )
 
         # Stage locally first
@@ -1029,6 +1051,10 @@ def load_verified_normalized_archive_payload(
                 raise NormalizedArchiveIntegrityError(
                     f"Original archive manifest retrieval failed for period '{norm_period}': {exc}"
                 ) from exc
+    if _original_manifest is None:
+        raise NormalizedArchiveIntegrityError(
+            f"Original SEC manifest is required for provenance verification for period '{norm_period}'."
+        )
 
     # Manifest format/version
     if manifest.manifest_format != NORMALIZED_MANIFEST_FORMAT:
@@ -1074,44 +1100,43 @@ def load_verified_normalized_archive_payload(
             f"Normalized manifest period mismatch: {manifest.period} != {norm_period}."
         )
 
-    # Verify provenance against original SEC manifest when available
-    if _original_manifest is not None:
-        om = _original_manifest
-        om_source = str(getattr(om, "source", "") or "").strip().upper()
-        if om_source != "SEC":
-            raise NormalizedArchiveIntegrityError(
-                f"Invalid original source '{om_source}' for period '{norm_period}'."
-            )
-        om_status = str(getattr(om, "validation_status", "") or "").strip().lower()
-        if om_status != "validated":
-            raise NormalizedArchiveIntegrityError(
-                f"Invalid original validation status '{om_status}' for period '{norm_period}'."
-            )
-        om_period = _normalize_period(str(getattr(om, "period", "") or ""))
-        if om_period != norm_period:
-            raise NormalizedArchiveIntegrityError(
-                f"Original manifest period mismatch: {om_period} != {norm_period}."
-            )
-        om_key = str(getattr(om, "archive_path", "") or "")
-        if manifest.source_zip_object_key != om_key:
-            raise NormalizedArchiveIntegrityError(
-                f"Source ZIP object key mismatch for period '{norm_period}'."
-            )
-        om_sha = str(getattr(om, "sha256", "") or "").lower()
-        if manifest.source_zip_sha256.lower() != om_sha:
-            raise NormalizedArchiveIntegrityError(
-                f"Source ZIP SHA-256 mismatch for period '{norm_period}'."
-            )
-        om_size = getattr(om, "file_size_bytes", 0)
-        if manifest.source_zip_size_bytes != int(om_size):
-            raise NormalizedArchiveIntegrityError(
-                f"Source ZIP size mismatch for period '{norm_period}'."
-            )
-        om_identity = str(getattr(om, "source_url", "") or getattr(om, "source_identity", "") or "")
-        if manifest.source_identity != om_identity:
-            raise NormalizedArchiveIntegrityError(
-                f"Source identity mismatch for period '{norm_period}'."
-            )
+    # Verify provenance against original SEC manifest (mandatory)
+    om = _original_manifest
+    om_source = str(getattr(om, "source", "") or "").strip().upper()
+    if om_source != "SEC":
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid original source '{om_source}' for period '{norm_period}'."
+        )
+    om_status = str(getattr(om, "validation_status", "") or "").strip().lower()
+    if om_status != "validated":
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid original validation status '{om_status}' for period '{norm_period}'."
+        )
+    om_period = _normalize_period(str(getattr(om, "period", "") or ""))
+    if om_period != norm_period:
+        raise NormalizedArchiveIntegrityError(
+            f"Original manifest period mismatch: {om_period} != {norm_period}."
+        )
+    om_key = str(getattr(om, "archive_path", "") or "")
+    if manifest.source_zip_object_key != om_key:
+        raise NormalizedArchiveIntegrityError(
+            f"Source ZIP object key mismatch for period '{norm_period}'."
+        )
+    om_sha = str(getattr(om, "sha256", "") or "").lower()
+    if manifest.source_zip_sha256.lower() != om_sha:
+        raise NormalizedArchiveIntegrityError(
+            f"Source ZIP SHA-256 mismatch for period '{norm_period}'."
+        )
+    om_size = getattr(om, "file_size_bytes", 0)
+    if manifest.source_zip_size_bytes != int(om_size):
+        raise NormalizedArchiveIntegrityError(
+            f"Source ZIP size mismatch for period '{norm_period}'."
+        )
+    om_identity = str(getattr(om, "source_url", "") or getattr(om, "source_identity", "") or "")
+    if manifest.source_identity != om_identity:
+        raise NormalizedArchiveIntegrityError(
+            f"Source identity mismatch for period '{norm_period}'."
+        )
 
     # Parquet checksum & size
     actual_sha = _sha256_bytes(parquet_bytes)
