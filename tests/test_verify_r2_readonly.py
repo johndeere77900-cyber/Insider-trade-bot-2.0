@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import sqlite3
 import zipfile
 import tempfile
 from pathlib import Path
@@ -28,6 +29,7 @@ from scripts.verify_r2_readonly import (
     verify_neon_provenance,
     verify_period,
     verify_read_only_database_role,
+    verify_ticker_universe,
 )
 
 _READ_OPERATIONS = (
@@ -100,6 +102,134 @@ def _make_archive_and_db(tmp_path, checksum_override=None, skip_prov=False):
         )
     guard = ReadOnlyArchive(archive)
     return db_url, guard, digest, arch_dir
+
+
+def _prepare_ticker_universe_db(db_url: str) -> None:
+    """Add the ingestion state and one transaction needed by the read-only path."""
+    path = db_url[len("sqlite:///"):]
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """
+            INSERT INTO ingestion_state (period, status, completed_at)
+            VALUES (?, 'COMPLETED', ?)
+            """,
+            ("2024-Q1", "2024-04-01T00:00:00Z"),
+        )
+        connection.execute(
+            """
+            INSERT INTO insider_transactions
+            (source, accession_number, issuer_cik, ticker, filing_date,
+             transaction_date, record_hash, created_at, source_period)
+            VALUES ('sec', 'acc-1', 'cik-1', 'AAPL', '2024-02-01',
+                    '2024-01-31', 'hash-1', '2024-02-02T00:00:00Z', '2024-Q1')
+            """
+        )
+        connection.commit()
+
+
+def _query_only_sqlite_connect(database_url: str):
+    """Open SQLite in a query-only session, which rejects every DDL/DML statement."""
+    path = database_url[len("sqlite:///"):]
+    connection = sqlite3.connect(path)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA query_only = ON")
+    return connection
+
+
+def test_ticker_universe_read_only_path_succeeds_without_schema_initialization(
+    tmp_path, monkeypatch
+):
+    """The ticker path reads existing schema in a read-only session without DDL/DML."""
+    import data.acquisition_state as acquisition_state
+    import research.research_data_access as research_data_access
+    import research.ticker_universe as ticker_universe_module
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    _prepare_ticker_universe_db(db_url)
+
+    monkeypatch.setattr(acquisition_state, "connect", _query_only_sqlite_connect)
+    monkeypatch.setattr(research_data_access, "connect", _query_only_sqlite_connect)
+    monkeypatch.setattr(ticker_universe_module, "connect", _query_only_sqlite_connect)
+
+    initialization_calls = []
+    monkeypatch.setattr(
+        acquisition_state,
+        "initialize_database",
+        lambda url: initialization_calls.append(url),
+    )
+
+    result = verify_ticker_universe(guard, "2024-Q1", db_url, 3)
+
+    assert result["result"] == "verified", result
+    assert result["reference_period"] == "2024-Q1"
+    assert result["sample_tickers"] == ["AAPL"]
+    assert initialization_calls == []
+
+
+def test_ticker_universe_read_only_missing_schema_fails_without_initialization(
+    tmp_path, monkeypatch
+):
+    """A missing ingestion_state table fails closed and is never created."""
+    import data.acquisition_state as acquisition_state
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    empty_db = tmp_path / "empty.db"
+    sqlite3.connect(empty_db).close()
+    empty_db_url = f"sqlite:///{empty_db}"
+
+    initialization_calls = []
+    monkeypatch.setattr(
+        acquisition_state,
+        "initialize_database",
+        lambda url: initialization_calls.append(url),
+    )
+
+    result = verify_ticker_universe(guard, "2024-Q1", empty_db_url, 3)
+
+    assert result["result"] == "failed"
+    assert "ingestion_state" in result["error"]
+    assert initialization_calls == []
+
+
+def test_acquisition_state_manager_initializes_schema_by_default(monkeypatch):
+    """The write-capable constructor keeps its schema initialization behavior."""
+    import data.acquisition_state as acquisition_state
+
+    initialization_calls = []
+    monkeypatch.setattr(
+        acquisition_state,
+        "initialize_database",
+        lambda url: initialization_calls.append(url),
+    )
+
+    acquisition_state.AcquisitionStateManager("sqlite:///default.db")
+    acquisition_state.AcquisitionStateManager(
+        "sqlite:///read_only.db", initialize_schema=False
+    )
+
+    assert initialization_calls == ["sqlite:///default.db"]
+
+
+def test_authoritative_period_default_keeps_schema_initialization(
+    tmp_path, monkeypatch
+):
+    """Acquisition and retention callers keep the default schema initialization."""
+    import data.acquisition_state as acquisition_state
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    _prepare_ticker_universe_db(db_url)
+
+    initialization_calls = []
+    monkeypatch.setattr(
+        acquisition_state,
+        "initialize_database",
+        lambda url: initialization_calls.append(url),
+    )
+
+    period = acquisition_state.get_latest_authoritative_sec_period(db_url, guard)
+
+    assert period == "2024-Q1"
+    assert initialization_calls == [db_url]
 
 
 def test_all_three_checks_agree_succeeds(tmp_path):

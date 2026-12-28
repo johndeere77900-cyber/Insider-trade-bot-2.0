@@ -197,6 +197,8 @@ def get_latest_archived_sec_period(archive_backend: Any) -> Optional[str]:
 def get_latest_authoritative_sec_period(
     database_url: Optional[str] = None,
     archive_backend: Any = None,
+    *,
+    initialize_schema: bool = True,
 ) -> str:
     """
     Determine the latest authoritative SEC dataset period from cross-verified evidence.
@@ -208,6 +210,10 @@ def get_latest_authoritative_sec_period(
     A period that exists in only one of the two locations is not authoritative.
     When neither source is configured, or no period is cross-verified, this fails
     closed with RuntimeError. Storage, database and archive errors propagate.
+
+    Read-only callers must pass ``initialize_schema=False``. That mode never
+    creates, alters, migrates or repairs the ingestion schema. A missing or
+    unreadable ``ingestion_state`` table raises a database error instead.
     """
     if not database_url or archive_backend is None:
         raise RuntimeError(
@@ -219,7 +225,9 @@ def get_latest_authoritative_sec_period(
     from scripts.verify_ingestion import ArchiveVerificationError, verify_archive_period
 
     completed = set(
-        AcquisitionStateManager(database_url).get_completed_periods()
+        AcquisitionStateManager(
+            database_url, initialize_schema=initialize_schema
+        ).get_completed_periods()
     )
     archived = set(
         AcquisitionStateManager.normalize_period(period)
