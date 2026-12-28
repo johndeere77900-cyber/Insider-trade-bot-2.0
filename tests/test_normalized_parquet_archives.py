@@ -21,9 +21,12 @@ from archive.normalized import (
 )
 from archive.interface import ArchiveMetadata
 from database.connection import connect, initialize_database
+import threading
+
 from research.research_data_access import (
     get_historical_transactions,
     get_normalized_historical_transactions,
+    resolve_period_storage_location,
 )
 
 
@@ -732,3 +735,243 @@ def test_integrity_failure_no_fallback_ticker_universe(tmp_path):
             archive_backend=za_all, normalized_archive_backend=na_all,
             reference_period="2006-Q1", retention_years=0,
         )
+
+
+# ---------------------------------------------------------------------------
+# Manifest-only incomplete-pair read tests
+# ---------------------------------------------------------------------------
+
+def test_filesystem_manifest_only_incomplete_reads(tmp_path):
+    from archive.normalized import NormalizedArchiveIntegrityError
+
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    os.makedirs(na.base_path, exist_ok=True)
+    # manifest only
+    with open(na._manifest_path(_PERIOD), "w", encoding="utf-8") as f:
+        f.write("{}")
+
+    assert na.is_incomplete(_PERIOD) is True
+    assert na.exists(_PERIOD) is False
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_manifest(_PERIOD)
+
+
+def test_s3_manifest_only_incomplete_reads():
+    from archive.normalized import NormalizedArchiveIntegrityError, S3NormalizedArchive
+
+    client = FakeS3Client()
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    client.store[f"sec-archives/normalized/{_PERIOD}.json"] = b"{}"
+
+    assert backend.is_incomplete(_PERIOD) is True
+    assert backend.exists(_PERIOD) is False
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        backend.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        backend.get_manifest(_PERIOD)
+
+
+# ---------------------------------------------------------------------------
+# Deterministic filesystem publication tests
+# ---------------------------------------------------------------------------
+
+def _build_parquet_and_manifest(tmp_path, period=_PERIOD):
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    meta.sha256 = hashlib.sha256(zip_bytes).hexdigest()
+    meta.file_size_bytes = len(zip_bytes)
+    from archive.normalized import build_normalized_parquet
+
+    parquet_bytes, manifest = build_normalized_parquet(
+        period,
+        zip_bytes,
+        meta,
+        source_zip_object_key=f"{period}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    return zip_bytes, meta, parquet_bytes, manifest
+
+
+def test_filesystem_concurrent_identical_publication(tmp_path):
+    from archive.normalized import NormalizedArchiveExistsError
+
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+
+    barrier = threading.Barrier(8)
+    errors = []
+
+    def worker():
+        barrier.wait()
+        try:
+            na.put(_PERIOD, parquet_bytes, manifest)
+        except Exception as exc:  # pragma: no cover - should not happen
+            errors.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert na.exists(_PERIOD) is True
+
+
+def test_filesystem_concurrent_conflicting_provenance(tmp_path):
+    from archive.normalized import NormalizedArchiveExistsError, NormalizedArchiveManifest
+
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    na.put(_PERIOD, parquet_bytes, manifest)
+
+    conflicting_dict = manifest.to_dict()
+    conflicting_dict["source_zip_sha256"] = "b" * 64
+    conflicting_dict["parquet_object_key"] = f"{_PERIOD}.parquet"
+    conflicting_dict["created_at"] = "2026-12-02T00:00:00+00:00"
+    conflicting_manifest = NormalizedArchiveManifest.from_dict(conflicting_dict)
+
+    with pytest.raises(NormalizedArchiveExistsError):
+        na.put(_PERIOD, parquet_bytes, conflicting_manifest)
+
+    assert na.get_manifest(_PERIOD).source_zip_sha256 == manifest.source_zip_sha256
+
+
+def test_filesystem_interruption_after_parquet_before_manifest(tmp_path):
+    from archive.normalized import NormalizedArchiveIntegrityError
+
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    os.makedirs(na.base_path, exist_ok=True)
+    with open(na._parquet_path(_PERIOD), "wb") as f:
+        f.write(parquet_bytes)
+
+    assert na.is_incomplete(_PERIOD) is True
+    assert na.exists(_PERIOD) is False
+
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_manifest(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.put(_PERIOD, parquet_bytes, manifest)
+
+
+def test_filesystem_no_overwrite_existing_object(tmp_path):
+    from archive.normalized import NormalizedArchiveExistsError
+
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    na.put(_PERIOD, parquet_bytes, manifest)
+
+    original = na.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveExistsError):
+        na.put(_PERIOD, parquet_bytes + b"\x00", manifest)
+    assert na.get_parquet(_PERIOD) == original
+
+
+# ---------------------------------------------------------------------------
+# Three-year retention routing tests
+# ---------------------------------------------------------------------------
+
+def test_retention_routing_three_years(tmp_path):
+    db_url = f"sqlite:///{tmp_path}/retention.db"
+    initialize_database(db_url)
+
+    from archive.filesystem import FilesystemSECArchive
+
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+
+    # Archived R2 period (outside retention window)
+    outside_period = "2023-Q3"
+    rows = [{"ticker": "ARCHIVE", "accession": f"acc-{outside_period}"}]
+    zip_bytes = _build_zip(rows)
+    meta = ArchiveMetadata(
+        period=outside_period,
+        source="SEC",
+        source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{outside_period}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    za.put(outside_period, zip_bytes, meta)
+
+    # Completed Neon periods (inside retention window, including boundary)
+    with connect(db_url) as conn:
+        for period, ticker, accession, filing_date in [
+            ("2026-Q2", "NEON", "neon-1", "2026-05-10"),
+            ("2023-Q4", "BOUNDARY", "boundary-1", "2023-11-10"),
+        ]:
+            conn.execute(
+                "INSERT INTO ingestion_state (period, status, completed_at) VALUES (?, ?, ?)",
+                (period, "COMPLETED", "2026-01-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO insider_transactions "
+                "(accession_number, issuer_cik, ticker, filing_date, source, record_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    accession,
+                    "0000320193",
+                    ticker,
+                    filing_date,
+                    "SEC",
+                    accession,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+        conn.commit()
+
+    ref = "2026-Q3"
+    ry = 3
+
+    # Inside window -> Neon
+    assert (
+        resolve_period_storage_location(
+            db_url, za, "2026-Q2", reference_period=ref, retention_years=ry, initialize_state=False
+        )
+        == "NEON"
+    )
+    # Exact boundary -> Neon (completed state wins)
+    assert (
+        resolve_period_storage_location(
+            db_url, za, "2023-Q4", reference_period=ref, retention_years=ry, initialize_state=False
+        )
+        == "NEON"
+    )
+    # Outside window with archive -> R2
+    assert (
+        resolve_period_storage_location(
+            db_url, za, "2023-Q3", reference_period=ref, retention_years=ry, initialize_state=False
+        )
+        == "R2"
+    )
+    # Outside window without archive -> MISSING
+    assert (
+        resolve_period_storage_location(
+            db_url, za, "2022-Q4", reference_period=ref, retention_years=ry, initialize_state=False
+        )
+        == "MISSING"
+    )
+
+    # Actual returned records
+    neon_recs = get_historical_transactions(
+        db_url, za, "2026-Q2", "2026-Q2", reference_period=ref, retention_years=ry
+    )
+    assert any(r.ticker == "NEON" for r in neon_recs)
+
+    boundary_recs = get_historical_transactions(
+        db_url, za, "2023-Q4", "2023-Q4", reference_period=ref, retention_years=ry
+    )
+    assert any(r.ticker == "BOUNDARY" for r in boundary_recs)
+
+    r2_recs = get_historical_transactions(
+        db_url, za, "2023-Q3", "2023-Q3", reference_period=ref, retention_years=ry
+    )
+    assert any(r.ticker == "ARCHIVE" for r in r2_recs)
