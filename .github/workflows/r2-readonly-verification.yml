@@ -8,6 +8,11 @@ name: R2 Read-Only Archive Verification
 #   blocks every write-capable operation (put, delete, client access).
 # - No R2 PUT, DELETE, overwrite, lifecycle, retention or bucket-lock change.
 # - No Neon write, migration or DDL. The database is used with SELECT only.
+# - Before any archive read, the job proves the database role is
+#   sec_archive_verify_ro, is not superuser, cannot create roles or databases,
+#   cannot bypass RLS, holds no INSERT, UPDATE, DELETE, TRUNCATE or schema
+#   CREATE privilege, and has transaction_read_only ON. Any failed check aborts
+#   the job.
 # - Requires the dedicated read-only secrets R2_READ_ONLY_ACCESS_KEY_ID,
 #   R2_READ_ONLY_SECRET_ACCESS_KEY and DATABASE_READ_ONLY_URL. There is no
 #   fallback to write-capable R2 or database credentials.
