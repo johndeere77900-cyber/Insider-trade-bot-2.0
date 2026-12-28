@@ -912,7 +912,9 @@ def verify_ticker_universe(
     }
 
     try:
-        reference_period = get_latest_authoritative_sec_period(database_url, guard)
+        reference_period = get_latest_authoritative_sec_period(
+            database_url, guard, initialize_schema=False
+        )
         result["reference_period"] = reference_period
         universe = get_ticker_universe(
             database_url=database_url,
