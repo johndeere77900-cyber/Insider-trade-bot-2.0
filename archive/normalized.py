@@ -37,7 +37,6 @@ try:
 except Exception:  # pragma: no cover
     def _is_not_found_exception(exc):
         return False
-from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,
     normalize_bulk_record,
@@ -273,6 +272,8 @@ def _sha256_bytes(data: bytes) -> str:
 
 
 def _normalize_period(period: str) -> str:
+    from data.acquisition_state import AcquisitionStateManager
+
     return AcquisitionStateManager.normalize_period(period)
 
 
