@@ -662,13 +662,18 @@ def _norm_key(value):
     return str(value or "").strip()
 
 
+class ReadOnlyPreflightError(RuntimeError):
+    """Raised when fail-closed read-only preflight validation fails."""
+
+
 def resolve_r2_credential_mode(env=None, source=None):
     """Resolve the R2 credential mode from actual credential presence.
 
     Environment labels such as ``R2_CREDENTIAL_MODE`` or ``R2_READ_ONLY_PAIR``
     are never trusted as proof of credential availability or permissions.
-    Only the actual presence of a complete read-only credential pair or a
-    complete write-capable fallback pair is used.
+    Only the exact read-only credential pair is accepted. A complete legacy
+    write-capable pair is reported so callers can reject it; it is never
+    selected for a run.
 
     Returns one of: configured_read_only_credential_pair,
     write_capable_fallback, unavailable.
@@ -677,27 +682,94 @@ def resolve_r2_credential_mode(env=None, source=None):
     # Read-only credentials (never trust labels; require both halves).
     ro_key = _norm_key(s.get("R2_READ_ONLY_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     ro_secret = _norm_key(s.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
-    if not ro_key:
-        ro_key = _norm_key(s.get("R2_RO_KEY", "") if hasattr(s, "get") else "")
-    if not ro_secret:
-        ro_secret = _norm_key(s.get("R2_RO_SECRET", "") if hasattr(s, "get") else "")
+    if ro_key and ro_secret:
+        return "configured_read_only_credential_pair"
+    if ro_key or ro_secret:
+        return "unavailable"
 
-    # Fallback (write-capable) credentials.
+    # Legacy write-capable credentials. Detected only so preflight can reject
+    # them; they are never used as a fallback.
     fb_key = _norm_key(s.get("R2_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     fb_secret = _norm_key(s.get("R2_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
     if not fb_key:
         fb_key = _norm_key(s.get("AWS_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     if not fb_secret:
         fb_secret = _norm_key(s.get("AWS_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
-
-    # Reject incomplete read-only pairs.
-    if ro_key or ro_secret:
-        if ro_key and ro_secret:
-            return "configured_read_only_credential_pair"
-        return "unavailable"
     if fb_key and fb_secret:
         return "write_capable_fallback"
     return "unavailable"
+
+
+def preflight_check(env=None, source=None) -> dict[str, str]:
+    """Fail-closed validation of read-only R2 and database configuration.
+
+    Returns only non-secret metadata. Secret values are never included in the
+    returned mapping or in any error message.
+    """
+    s = _source(env, source)
+
+    def _get(name: str) -> str:
+        return _norm_key(s.get(name, "") if hasattr(s, "get") else "")
+
+    ro_key = _get("R2_READ_ONLY_ACCESS_KEY_ID")
+    ro_secret = _get("R2_READ_ONLY_SECRET_ACCESS_KEY")
+    if not ro_key and not ro_secret:
+        raise ReadOnlyPreflightError(
+            "R2_READ_ONLY_ACCESS_KEY_ID and R2_READ_ONLY_SECRET_ACCESS_KEY "
+            "are required. Write-capable fallback credentials are not allowed."
+        )
+    if not ro_key:
+        raise ReadOnlyPreflightError("R2_READ_ONLY_ACCESS_KEY_ID is required.")
+    if not ro_secret:
+        raise ReadOnlyPreflightError(
+            "R2_READ_ONLY_SECRET_ACCESS_KEY is required."
+        )
+
+    # Reject legacy or AWS SDK credentials that do not match the read-only
+    # pair. A matching AWS SDK pair is allowed because the workflow maps the
+    # validated read-only pair into it.
+    for name in ("R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"):
+        value = _get(name)
+        if value and value != ro_key:
+            raise ReadOnlyPreflightError(
+                f"{name} does not match the read-only R2 credential. "
+                "Write-capable fallback credentials are not allowed."
+            )
+    for name in ("R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"):
+        value = _get(name)
+        if value and value != ro_secret:
+            raise ReadOnlyPreflightError(
+                f"{name} does not match the read-only R2 credential. "
+                "Write-capable fallback credentials are not allowed."
+            )
+
+    db_ro = _get("DATABASE_READ_ONLY_URL")
+    if not db_ro:
+        raise ReadOnlyPreflightError("DATABASE_READ_ONLY_URL is required.")
+    db_selected = _get("DATABASE_URL")
+    if db_selected and db_selected != db_ro:
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL does not match DATABASE_READ_ONLY_URL. "
+            "Fallback database URLs are not allowed."
+        )
+    db_source = _get("DATABASE_URL_SOURCE")
+    if db_source and db_source != "DATABASE_READ_ONLY_URL":
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL_SOURCE must be DATABASE_READ_ONLY_URL."
+        )
+
+    return {
+        "r2_credential_mode": "configured_read_only_credential_pair",
+        "database_url_mode": "read_only_url",
+        "database_url_source": "DATABASE_READ_ONLY_URL",
+    }
+
+
+# Compatibility aliases.
+preflight = preflight_check
+validate_preflight = preflight_check
+validate_readonly_preflight = preflight_check
+preflight_validate = preflight_check
 
 
 def resolve_database_url_mode(env=None, source=None):
@@ -803,6 +875,21 @@ def main(args: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        preflight_result = preflight_check()
+    except ReadOnlyPreflightError as exc:
+        print(f"ERROR: Read-only preflight failed: {exc}", file=sys.stderr)
+        return 1
+
+    # Map the validated read-only pair into the AWS SDK environment and use
+    # the read-only database URL exclusively. No fallback is accepted.
+    ro_key = os.environ.get("R2_READ_ONLY_ACCESS_KEY_ID", "").strip()
+    ro_secret = os.environ.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "").strip()
+    db_ro = os.environ.get("DATABASE_READ_ONLY_URL", "").strip()
+    os.environ["AWS_ACCESS_KEY_ID"] = ro_key
+    os.environ["AWS_SECRET_ACCESS_KEY"] = ro_secret
+    os.environ["DATABASE_URL"] = db_ro
+
     from config.environment import load_environment
     from scripts.verify_ingestion import build_archive_backend
 
@@ -815,9 +902,9 @@ def main(args: list[str] | None = None) -> int:
 
     guard = ReadOnlyArchive(backend)
 
-    r2_mode = resolve_r2_credential_mode()
-    db_mode = resolve_database_url_mode()
-    db_source = resolve_database_url_source()
+    r2_mode = preflight_result["r2_credential_mode"]
+    db_mode = preflight_result["database_url_mode"]
+    db_source = preflight_result["database_url_source"]
 
     _configured_pair = r2_mode == "configured_read_only_credential_pair"
 
