@@ -426,3 +426,57 @@ def test_ticker_universe_legacy_neon_only_call_is_unchanged(tmp_path) -> None:
     assert result.tickers == ("AAPL", "MSFT")
     assert result.unique_ticker_count == 2
     assert result.source_transaction_count == 3
+
+
+def test_r2_only_does_not_query_neon_for_completed_period(tmp_path, monkeypatch) -> None:
+    import hashlib
+    import io
+    import zipfile
+
+    from archive.filesystem import FilesystemSECArchive
+    from archive.interface import ArchiveMetadata
+    from archive.normalized import FilesystemNormalizedArchive, export_period_to_normalized_archive
+    from database.connection import connect, initialize_database
+    from research.research_data_access import get_normalized_historical_transactions
+
+    db_url = f"sqlite:///{tmp_path / 'completed.db'}"
+    initialize_database(db_url)
+    with connect(db_url) as connection:
+        connection.execute(
+            "INSERT INTO ingestion_state (period, status, completed_at) VALUES (?, ?, ?)",
+            (_PERIOD, "COMPLETED", "2026-01-01T00:00:00Z"),
+        )
+        connection.commit()
+
+    archive_dir = tmp_path / "archive"
+    zip_bytes = _build_zip([{"ticker": "AAPL"}])
+    archive = _put_valid_archive(archive_dir, _PERIOD, zip_bytes)
+    norm_dir = tmp_path / "normalized"
+    normalized = FilesystemNormalizedArchive(base_path=str(norm_dir))
+    meta = archive.metadata(_PERIOD)
+    export_period_to_normalized_archive(
+        _PERIOD,
+        zip_bytes,
+        meta,
+        normalized,
+        source_zip_object_key=meta.archive_path,
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=meta.file_size_bytes,
+        source_identity=meta.source_url,
+    )
+
+    def fail_connect(*args, **kwargs):
+        raise AssertionError("Neon must not be queried in R2-only mode")
+
+    monkeypatch.setattr("research.research_data_access.connect", fail_connect)
+
+    records = get_normalized_historical_transactions(
+        db_url,
+        normalized,
+        _PERIOD,
+        _PERIOD,
+        reference_period=_REFERENCE_OUTSIDE_RETENTION,
+        source_archive_backend=archive,
+    )
+
+    assert len(records) == 1
