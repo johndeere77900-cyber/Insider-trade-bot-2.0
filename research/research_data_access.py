@@ -548,15 +548,18 @@ def get_historical_transactions(
         elif loc == "R2":
             used_normalized = False
             if normalized_archive_backend is not None and prefer_normalized:
-                try:
-                    if normalized_archive_backend.exists(period):
-                        used_normalized = True
-                except Exception:
-                    used_normalized = False
+                if normalized_archive_backend.is_incomplete(period):
+                    raise NormalizedArchiveIntegrityError(
+                        f"Incomplete normalized archive pair for period '{period}'."
+                    )
+                if normalized_archive_backend.exists(period):
+                    used_normalized = True
 
             if used_normalized:
                 n_manifest, _nb, n_records = load_verified_normalized_archive_payload(
-                    normalized_archive_backend, period
+                    normalized_archive_backend,
+                    period,
+                    source_archive_backend=archive_backend,
                 )
                 for norm_tx in n_records:
                     norm_tx.source_period = norm_tx.source_period or period

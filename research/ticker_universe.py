@@ -49,7 +49,10 @@ from research.research_data_access import (
     load_verified_normalized_archive_payload,
     resolve_period_storage_location,
 )
-from archive.normalized import NormalizedArchiveNotFoundError
+from archive.normalized import (
+    NormalizedArchiveIntegrityError,
+    NormalizedArchiveNotFoundError,
+)
 
 
 @dataclass(frozen=True)
@@ -246,10 +249,14 @@ def _query_archive_period_rows(
     normalized_archive_backend: Any = None,
 ) -> list[tuple[Any, Any, Any, Any]]:
     """Read candidate rows for one historical quarter from the verified R2 archive."""
-    if normalized_archive_backend is not None and getattr(normalized_archive_backend, "exists", lambda x: False)(period):
-        try:
+    if normalized_archive_backend is not None:
+        if normalized_archive_backend.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
+        if normalized_archive_backend.exists(period):
             n_manifest, _nb, n_records = load_verified_normalized_archive_payload(
-                normalized_archive_backend, period
+                normalized_archive_backend, period, source_archive_backend=archive_backend
             )
             rows: list[tuple[Any, Any, Any, Any]] = []
             for transaction in n_records:
@@ -262,8 +269,6 @@ def _query_archive_period_rows(
                     )
                 )
             return rows
-        except NormalizedArchiveNotFoundError:
-            pass
     manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
     source_url = manifest.source_url or _SOURCE_URL_DEFAULT
 
