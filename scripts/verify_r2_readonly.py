@@ -377,10 +377,10 @@ _NON_SYSTEM_SCHEMA_SQL = (
 
 _TABLE_PRIVILEGE_QUERY = f"""
 SELECT n.nspname, c.relname,
-       has_table_privilege(c.oid, 'INSERT'),
-       has_table_privilege(c.oid, 'UPDATE'),
-       has_table_privilege(c.oid, 'DELETE'),
-       has_table_privilege(c.oid, 'TRUNCATE')
+       has_table_privilege(c.oid, 'INSERT') AS can_insert,
+       has_table_privilege(c.oid, 'UPDATE') AS can_update,
+       has_table_privilege(c.oid, 'DELETE') AS can_delete,
+       has_table_privilege(c.oid, 'TRUNCATE') AS can_truncate
 FROM pg_class c
 JOIN pg_namespace n ON n.oid = c.relnamespace
 WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
@@ -413,6 +413,25 @@ ORDER BY 1
 _DATABASE_CREATE_QUERY = (
     "SELECT has_database_privilege(current_user, current_database(), 'CREATE')"
 )
+
+# Column names of the blocked table privileges, in query order.
+_TABLE_PRIVILEGE_COLUMNS = (
+    ("can_insert", "INSERT"),
+    ("can_update", "UPDATE"),
+    ("can_delete", "DELETE"),
+    ("can_truncate", "TRUNCATE"),
+)
+
+# Every membership of current_user is rejected: a member role can inherit the
+# granted role's privileges and can switch to it with SET ROLE.
+_ROLE_MEMBERSHIP_QUERY = """
+SELECT granted.rolname, membership.admin_option
+FROM pg_auth_members AS membership
+JOIN pg_roles AS granted ON granted.oid = membership.roleid
+JOIN pg_roles AS member ON member.oid = membership.member
+WHERE member.rolname = current_user
+ORDER BY 1
+"""
 
 
 def _fetch_scalar(connection: Any, sql: str) -> Any:
@@ -462,8 +481,8 @@ def _fetch_write_privileges(connection: Any) -> list[str]:
     for row in connection.execute(_TABLE_PRIVILEGE_QUERY).fetchall():
         schema = str(_row_value(row, "nspname", 0) or "")
         table = str(_row_value(row, "relname", 1) or "")
-        for index, privilege in enumerate(_BLOCKED_PRIVILEGES, start=2):
-            if _row_value(row, privilege.lower(), index):
+        for index, (column, privilege) in enumerate(_TABLE_PRIVILEGE_COLUMNS, start=2):
+            if _row_value(row, column, index):
                 found.append(f"{schema}.{table}:{privilege}")
     for row in connection.execute(_COLUMN_PRIVILEGE_QUERY).fetchall():
         schema = str(_row_value(row, "nspname", 0) or "")
@@ -484,6 +503,25 @@ def _fetch_create_privileges(connection: Any) -> list[str]:
     if _fetch_scalar(connection, _DATABASE_CREATE_QUERY):
         found.append("database:CREATE")
     return found
+
+
+def _fetch_role_memberships(connection: Any) -> list[str]:
+    """Return memberships of the role that allow inheritance or SET ROLE."""
+
+    try:
+        rows = connection.execute(_ROLE_MEMBERSHIP_QUERY).fetchall()
+    except Exception as exc:
+        raise ReadOnlyDatabaseRoleError(
+            "Could not read role memberships from pg_auth_members: "
+            f"{type(exc).__name__}."
+        ) from None
+    found: list[str] = []
+    for row in rows:
+        granted = str(_row_value(row, "rolname", 0) or "unknown")
+        admin = bool(_row_value(row, "admin_option", 1))
+        suffix = ":ADMIN" if admin else ""
+        found.append(f"{granted}{suffix}")
+    return sorted(set(found))
 
 
 def _count_checked_objects(connection: Any) -> int:
@@ -557,6 +595,15 @@ def verify_read_only_database_role(
                 + "."
             )
 
+        memberships = _fetch_role_memberships(connection)
+        if memberships:
+            raise ReadOnlyDatabaseRoleError(
+                "Role is a member of another role, which permits inherited "
+                "privileges or SET ROLE: "
+                + ", ".join(memberships[:10])
+                + "."
+            )
+
         write_privileges = _fetch_write_privileges(connection)
         if write_privileges:
             raise ReadOnlyDatabaseRoleError(
@@ -588,6 +635,7 @@ def verify_read_only_database_role(
         "database_role_restricted_permissions": True,
         "database_role_objects_checked": objects_checked,
         "database_role_privileges_checked": list(_BLOCKED_PRIVILEGES),
+        "database_role_memberships_verified": True,
         "postgres_transaction_read_only_verified": True,
     }
 
@@ -1179,6 +1227,9 @@ def main(args: list[str] | None = None) -> int:
         ],
         "postgres_transaction_read_only_verified": role_result[
             "postgres_transaction_read_only_verified"
+        ],
+        "database_role_memberships_verified": role_result[
+            "database_role_memberships_verified"
         ],
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "archive_backend": type(backend).__name__,

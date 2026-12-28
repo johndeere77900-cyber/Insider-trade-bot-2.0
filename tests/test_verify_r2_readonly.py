@@ -307,6 +307,7 @@ def _restricted_role_result():
             "TRUNCATE",
         ],
         "postgres_transaction_read_only_verified": True,
+        "database_role_memberships_verified": True,
     }
 
 
@@ -947,6 +948,8 @@ class _FakePGConnection:
         database_create=False,
         read_only="on",
         object_count=7,
+        membership_rows=(),
+        membership_error=False,
     ):
         self.current_user = current_user
         self.attributes = attributes
@@ -956,12 +959,18 @@ class _FakePGConnection:
         self.database_create = database_create
         self.read_only = read_only
         self.object_count = object_count
+        self.membership_rows = membership_rows
+        self.membership_error = membership_error
         self.statements = []
         self.commits = 0
 
     def execute(self, sql, *args, **kwargs):
         self.statements.append(" ".join(str(sql).split()))
         text = " ".join(str(sql).split()).lower()
+        if "from pg_auth_members" in text:
+            if self.membership_error:
+                raise RuntimeError("pg_auth_members is not readable")
+            return _FakeCursor(self.membership_rows)
         if "from pg_roles" in text:
             rows = [self.attributes] if self.attributes is not None else []
             return _FakeCursor(rows)
@@ -1049,6 +1058,72 @@ def test_role_verification_rejects_table_write_privilege(row, privilege):
     assert "provenance" in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    "row, privilege",
+    [
+        ({"nspname": "public", "relname": "provenance", "can_insert": False,
+          "can_update": False, "can_delete": False, "can_truncate": True}, "TRUNCATE"),
+        ({"nspname": "public", "relname": "provenance", "can_insert": False,
+          "can_update": True, "can_delete": False, "can_truncate": False}, "UPDATE"),
+    ],
+)
+def test_role_verification_rejects_mapping_style_table_write_privilege(
+    row, privilege
+):
+    conn = _FakePGConnection(table_rows=[row])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert privilege in str(excinfo.value)
+    assert "provenance" in str(excinfo.value)
+
+
+def test_table_privilege_query_uses_explicit_aliases():
+    import scripts.verify_r2_readonly as mod
+
+    query = mod._TABLE_PRIVILEGE_QUERY.lower()
+    for alias in ("can_insert", "can_update", "can_delete", "can_truncate"):
+        assert f"as {alias}" in query
+    assert mod._BLOCKED_PRIVILEGES == ("INSERT", "UPDATE", "DELETE", "TRUNCATE")
+
+
+def test_role_verification_accepts_mapping_style_row_without_write():
+    conn = _FakePGConnection(
+        table_rows=[
+            {"nspname": "public", "relname": "provenance", "can_insert": False,
+             "can_update": False, "can_delete": False, "can_truncate": False}
+        ]
+    )
+    result = verify_read_only_database_role(
+        "postgresql://ro.example/db", connection=conn
+    )
+    assert result["database_role_verified"] is True
+
+
+def test_role_verification_rejects_membership_with_set_role():
+    conn = _FakePGConnection(membership_rows=[("pg_write_all_data", False)])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    message = str(excinfo.value)
+    assert "pg_write_all_data" in message
+    assert "SET ROLE" in message
+
+
+def test_role_verification_rejects_membership_with_inherited_privileges():
+    conn = _FakePGConnection(membership_rows=[("prod_owner", True)])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "prod_owner" in str(excinfo.value)
+    assert "ADMIN" in str(excinfo.value)
+
+
+def test_role_verification_fails_closed_when_membership_query_fails():
+    conn = _FakePGConnection(membership_error=True)
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "pg_auth_members" in str(excinfo.value)
+    assert conn.commits == 0
+
+
 def test_role_verification_rejects_column_write_privilege():
     conn = _FakePGConnection(
         column_rows=[("public", "provenance", "checksum", "INSERT")]
@@ -1111,6 +1186,10 @@ def test_role_verification_accepts_restricted_role():
     assert result["database_role_verified"] is True
     assert result["database_role_restricted_permissions"] is True
     assert result["postgres_transaction_read_only_verified"] is True
+    assert result["database_role_memberships_verified"] is True
+    assert any(
+        "from pg_auth_members" in sql.lower() for sql in conn.statements
+    )
     assert result["database_role_objects_checked"] == 7
     assert "ro.example" not in json.dumps(result)
     assert "postgresql://" not in json.dumps(result)
