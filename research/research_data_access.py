@@ -18,14 +18,10 @@ from archive.interface import (
     validate_manifest_for_recovery,
     validate_zip_bytes_for_recovery,
 )
-try:
-    from archive.normalized import (
-        NormalizedArchiveIntegrityError,
-        load_verified_normalized_archive_payload,
-    )
-except Exception:  # pragma: no cover
-    NormalizedArchiveIntegrityError = Exception
-    load_verified_normalized_archive_payload = None
+from archive.normalized import (
+    NormalizedArchiveIntegrityError,
+    load_verified_normalized_archive_payload,
+)
 from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,

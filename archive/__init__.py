@@ -64,6 +64,15 @@ from archive.normalized import (
     export_period_to_normalized_archive,
     load_verified_normalized_archive_payload,
 )
+from archive.normalized_export import (
+    run_normalized_archive_export,
+    build_normalized_archive_export_report,
+    build_normalized_export_report,
+    run_normalized_parquet_export,
+    run_historical_normalized_export,
+    export_normalized_archives,
+    export_historical_normalized_archives,
+)
 
 __all__ = [
     "ArchiveMetadata",
@@ -89,4 +98,11 @@ __all__ = [
     "build_normalized_parquet",
     "export_period_to_normalized_archive",
     "load_verified_normalized_archive_payload",
+    "run_normalized_archive_export",
+    "build_normalized_archive_export_report",
+    "build_normalized_export_report",
+    "run_normalized_parquet_export",
+    "run_historical_normalized_export",
+    "export_normalized_archives",
+    "export_historical_normalized_archives",
 ]

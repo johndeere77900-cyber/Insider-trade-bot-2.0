@@ -846,6 +846,17 @@ def main() -> int:
         sys.argv.pop(1)
         return maint_main()
 
+    if len(sys.argv) >= 2 and sys.argv[1] in (
+        "normalized_export",
+        "normalized-export",
+        "normalized_archive_export",
+        "normalized-archive-export",
+    ):
+        from archive.normalized_export import main as normalized_export_main
+
+        sys.argv.pop(1)
+        return normalized_export_main()
+
     if len(sys.argv) >= 2 and sys.argv[1] in ("historical", "historical_acquisition"):
         # Argument parsing for historical acquisition
         import argparse
@@ -933,3 +944,18 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# Normalized archive export runner aliases for compatibility.
+def run_normalized_archive_export(*args, **kwargs):
+    from archive.normalized_export import run_normalized_archive_export as _run
+
+    return _run(*args, **kwargs)
+
+
+run_normalized_parquet_export = run_normalized_archive_export
+run_historical_normalized_export = run_normalized_archive_export
+export_normalized_archives = run_normalized_archive_export
+export_historical_normalized_archives = run_normalized_archive_export
+build_normalized_archive_export_report = run_normalized_archive_export
+build_normalized_export_report = run_normalized_archive_export

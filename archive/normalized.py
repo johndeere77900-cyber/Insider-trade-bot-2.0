@@ -1826,3 +1826,18 @@ __all__ = [
     "NormalizedParquetArchive",
     "NormalizedArchiveBackend",
 ]
+
+
+# Historical export runner aliases (implemented in archive.normalized_export).
+try:
+    from archive.normalized_export import (
+        run_normalized_archive_export,
+        build_normalized_archive_export_report,
+        build_normalized_export_report,
+        run_normalized_parquet_export,
+        run_historical_normalized_export,
+        export_normalized_archives,
+        export_historical_normalized_archives,
+    )
+except Exception:  # pragma: no cover
+    pass
