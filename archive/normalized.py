@@ -28,6 +28,7 @@ import pyarrow.parquet as pq
 from archive.interface import (
     ArchiveError,
     ArchiveExistsError,
+    ArchiveMetadata,
     _is_iso_timestamp,
     validate_manifest_for_recovery,
 )
@@ -1002,67 +1003,110 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
 
         return incoming
 
+def _convert_original_manifest(value, period):
+    if isinstance(value, ArchiveMetadata):
+        return value
+    if isinstance(value, dict):
+        try:
+            return ArchiveMetadata.from_dict(value)
+        except (TypeError, ValueError) as exc:
+            raise NormalizedArchiveIntegrityError(
+                f"Invalid original SEC manifest for period '{period}': {exc}"
+            ) from exc
+    raise NormalizedArchiveIntegrityError(
+        f"Invalid original SEC manifest type for period '{period}'."
+    )
+
+
 def _resolve_original_normalized_manifest(period, **kwargs):
-    om = (
-        kwargs.get("source_manifest")
-        or kwargs.get("original_manifest")
-        or kwargs.get("original_sec_manifest")
-        or kwargs.get("sec_manifest")
-        or kwargs.get("source_sec_manifest")
-    )
+    om = None
+    for key in (
+        "source_manifest",
+        "original_manifest",
+        "original_sec_manifest",
+        "sec_manifest",
+        "source_sec_manifest",
+    ):
+        if key in kwargs and kwargs[key] is not None:
+            om = kwargs[key]
+            break
     if om is not None:
-        return om
-    backend = (
-        kwargs.get("source_archive_backend")
-        or kwargs.get("original_archive_backend")
-        or kwargs.get("archive_backend")
-        or kwargs.get("source_archive")
-        or kwargs.get("original_archive")
-        or kwargs.get("backend")
-    )
+        return _convert_original_manifest(om, period)
+
+    backend = None
+    for key in (
+        "source_archive_backend",
+        "original_archive_backend",
+        "archive_backend",
+        "source_archive",
+        "original_archive",
+        "backend",
+    ):
+        if key in kwargs and kwargs[key] is not None:
+            backend = kwargs[key]
+            break
     if backend is not None:
         for method_name in ("metadata", "get_manifest", "get_metadata"):
             method = getattr(backend, method_name, None)
             if callable(method):
                 try:
-                    return method(period)
-                except Exception:
-                    continue
+                    result = method(period)
+                except Exception as exc:
+                    raise NormalizedArchiveIntegrityError(
+                        f"Original SEC manifest retrieval failed for period '{period}': {exc}"
+                    ) from exc
+                return _convert_original_manifest(result, period)
+        raise NormalizedArchiveIntegrityError(
+            f"Original source archive backend for period '{period}' cannot retrieve a manifest."
+        )
     return None
+
+
+def _is_precondition_failed(exc):
+    try:
+        from botocore.exceptions import ClientError
+
+        if isinstance(exc, ClientError):
+            error_code = str(exc.response.get("Error", {}).get("Code", ""))
+            http_status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+            if error_code in {"PreconditionFailed", "412"} or http_status == 412:
+                return True
+            return False
+    except ImportError:
+        pass
+    exc_str = str(exc).lower()
+    return (
+        "412" in exc_str
+        or "preconditionfailed" in exc_str
+        or "precondition failed" in exc_str
+    )
 
 
 def _verify_original_normalized_provenance(manifest, original_manifest, period):
     if original_manifest is None:
-        return
-    om_source = str(getattr(original_manifest, "source", "") or "").strip().upper()
-    if om_source != "SEC":
         raise NormalizedArchiveIntegrityError(
-            f"Invalid original source '{om_source}' for period '{period}'."
+            f"Original SEC manifest is required for provenance verification for period '{period}'."
         )
-    om_status = str(getattr(original_manifest, "validation_status", "") or "").strip().lower()
-    if om_status != "validated":
+    if not isinstance(original_manifest, ArchiveMetadata):
         raise NormalizedArchiveIntegrityError(
-            f"Invalid original validation status '{om_status}' for period '{period}'."
+            f"Invalid original SEC manifest type for period '{period}'."
         )
-    om_period = _normalize_period(str(getattr(original_manifest, "period", "") or ""))
-    if om_period != period:
-        raise NormalizedArchiveIntegrityError(
-            f"Original manifest period mismatch: {om_period} != {period}."
+    # Use the existing recovery contract for SEC source, status, period,
+    # SHA-256, size, retrieved_at, and archive_path.
+    try:
+        validate_manifest_for_recovery(
+            original_manifest,
+            period,
+            manifest.source_zip_sha256,
+            manifest.source_zip_size_bytes,
         )
+    except Exception as exc:
+        raise NormalizedArchiveIntegrityError(str(exc)) from exc
+
     om_key = str(getattr(original_manifest, "archive_path", "") or "")
     if manifest.source_zip_object_key != om_key:
         raise NormalizedArchiveIntegrityError(
             f"Source ZIP object key mismatch for period '{period}'."
-        )
-    om_sha = str(getattr(original_manifest, "sha256", "") or "").lower()
-    if manifest.source_zip_sha256.lower() != om_sha:
-        raise NormalizedArchiveIntegrityError(
-            f"Source ZIP SHA-256 mismatch for period '{period}'."
-        )
-    om_size = getattr(original_manifest, "file_size_bytes", 0)
-    if manifest.source_zip_size_bytes != int(om_size):
-        raise NormalizedArchiveIntegrityError(
-            f"Source ZIP size mismatch for period '{period}'."
         )
     om_identity = str(
         getattr(original_manifest, "source_url", "")
@@ -1072,6 +1116,81 @@ def _verify_original_normalized_provenance(manifest, original_manifest, period):
     if manifest.source_identity != om_identity:
         raise NormalizedArchiveIntegrityError(
             f"Source identity mismatch for period '{period}'."
+        )
+
+
+def _validate_expected_normalized_manifest(manifest, period, parquet_sha, parquet_size, parquet_key):
+    if not isinstance(manifest, NormalizedArchiveManifest):
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid normalized manifest type for period '{period}'."
+        )
+    if _normalize_period(manifest.period) != period:
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest period mismatch: {manifest.period} != {period}."
+        )
+    if manifest.manifest_format != NORMALIZED_MANIFEST_FORMAT:
+        raise NormalizedArchiveIntegrityError(
+            f"Unsupported normalized manifest format '{manifest.manifest_format}'."
+        )
+    if manifest.manifest_version != NORMALIZED_MANIFEST_VERSION:
+        raise NormalizedArchiveIntegrityError(
+            f"Unsupported normalized manifest version '{manifest.manifest_version}'."
+        )
+    if manifest.normalized_schema_version != NORMALIZED_SCHEMA_VERSION:
+        raise NormalizedArchiveIntegrityError(
+            f"Unsupported normalized schema version '{manifest.normalized_schema_version}'."
+        )
+    if manifest.parser_version != PARSER_VERSION:
+        raise NormalizedArchiveIntegrityError(
+            f"Unsupported parser version '{manifest.parser_version}'."
+        )
+    if manifest.source != "SEC":
+        raise NormalizedArchiveIntegrityError(f"Invalid source '{manifest.source}'.")
+    if manifest.parquet_compression != PARQUET_COMPRESSION:
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid parquet compression '{manifest.parquet_compression}'."
+        )
+    if not manifest.record_identity_verified:
+        raise NormalizedArchiveIntegrityError("Record identity verification did not pass.")
+    if manifest.record_identity_verification != "passed":
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid record identity verification status '{manifest.record_identity_verification}'."
+        )
+    if manifest.row_count <= 0:
+        raise NormalizedArchiveIntegrityError("Invalid row_count.")
+    if not manifest.created_at or not _is_iso_timestamp(manifest.created_at):
+        raise NormalizedArchiveIntegrityError("Invalid created_at.")
+    if manifest.schema_fields != list(NORMALIZED_PARQUET_SCHEMA.names):
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest schema_fields mismatch for period '{period}'."
+        )
+    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
+        )
+    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
+        )
+    if not str(manifest.parquet_sha256).strip():
+        raise NormalizedArchiveIntegrityError("Missing parquet_sha256.")
+    if str(manifest.parquet_sha256).lower() != str(parquet_sha).lower():
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized parquet SHA-256 mismatch for period '{period}'."
+        )
+    if int(manifest.parquet_size_bytes) != int(parquet_size):
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized parquet size mismatch for period '{period}'."
+        )
+    if int(manifest.parquet_size_bytes) <= 0:
+        raise NormalizedArchiveIntegrityError("Invalid parquet_size_bytes.")
+    key = str(manifest.parquet_object_key or "").strip()
+    if key == "":
+        # Blank generated key is populated by caller with canonical key.
+        pass
+    elif key != str(parquet_key).strip():
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized parquet object key mismatch for period '{period}'."
         )
 
 
@@ -1104,7 +1223,7 @@ def _validate_normalized_manifest_for_recovery(manifest, period, parquet_sha, pa
         raise NormalizedArchiveIntegrityError(
             f"Invalid record identity verification status '{manifest.record_identity_verification}'."
         )
-    if manifest.row_count < 0:
+    if manifest.row_count <= 0:
         raise NormalizedArchiveIntegrityError("Invalid row_count.")
     if manifest.parquet_compression != PARQUET_COMPRESSION:
         raise NormalizedArchiveIntegrityError(
@@ -1123,6 +1242,10 @@ def _validate_normalized_manifest_for_recovery(manifest, period, parquet_sha, pa
     if manifest.schema_fields != list(NORMALIZED_PARQUET_SCHEMA.names):
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest schema_fields mismatch for period '{period}'."
+        )
+    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
         )
     if not manifest.parquet_object_key.strip():
         raise NormalizedArchiveIntegrityError("Invalid parquet_object_key.")
@@ -1185,6 +1308,10 @@ def _s3_normalized_recover(
     manifest_key = self._manifest_key(norm_period)
 
     original_manifest = _resolve_original_normalized_manifest(norm_period, **kwargs)
+    if original_manifest is None:
+        raise NormalizedArchiveIntegrityError(
+            f"Original SEC manifest is required for recovery of period '{norm_period}'."
+        )
 
     with self._publish_lock:
         # Read existing objects directly (pair checks bypassed for recovery).
@@ -1225,18 +1352,30 @@ def _s3_normalized_recover(
         if isinstance(manifest, dict):
             manifest = NormalizedArchiveManifest.from_dict(manifest)
 
-        # Prepare incoming manifest with actual parquet identity.
+        # Validate the caller's expected manifest before modifying any field.
+        _validate_expected_normalized_manifest(
+            manifest, norm_period, calc_sha, calc_size, parquet_key
+        )
+
+        # Prepare incoming manifest with actual parquet identity. A blank
+        # generated key is populated with the canonical backend key; a
+        # nonblank key has already been validated for equality.
         incoming_dict = manifest.to_dict()
-        incoming_dict["parquet_object_key"] = parquet_key
+        if not str(incoming_dict.get("parquet_object_key", "")).strip():
+            incoming_dict["parquet_object_key"] = parquet_key
+        else:
+            incoming_dict["parquet_object_key"] = str(
+                incoming_dict.get("parquet_object_key")
+            ).strip()
         incoming_dict["parquet_sha256"] = calc_sha
         incoming_dict["parquet_size_bytes"] = calc_size
         incoming = NormalizedArchiveManifest.from_dict(incoming_dict)
 
-        # Validate expected manifest and period.
+        # Validate normalized manifest fields.
         _validate_normalized_manifest_for_recovery(incoming, norm_period, calc_sha, calc_size)
         # Validate parquet bytes structure.
         _validate_normalized_parquet_bytes_for_recovery(parquet_bytes, incoming)
-        # Verify original SEC provenance when available.
+        # Verify original SEC provenance (mandatory).
         _verify_original_normalized_provenance(incoming, original_manifest, norm_period)
 
         # Existing parquet validation/conflict.
@@ -1271,8 +1410,7 @@ def _s3_normalized_recover(
                     Bucket=self.bucket, Key=parquet_key, Body=parquet_bytes, IfNoneMatch="*"
                 )
             except Exception as exc:
-                exc_str = str(exc).lower()
-                if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
+                if _is_precondition_failed(exc):
                     try:
                         competing_obj = client.get_object(Bucket=self.bucket, Key=parquet_key)
                         competing_bytes = competing_obj["Body"].read()
@@ -1298,8 +1436,7 @@ def _s3_normalized_recover(
                     Bucket=self.bucket, Key=manifest_key, Body=manifest_bytes, IfNoneMatch="*"
                 )
             except Exception as exc:
-                exc_str = str(exc).lower()
-                if "412" in exc_str or "preconditionfailed" in exc_str or "precondition failed" in exc_str:
+                if _is_precondition_failed(exc):
                     try:
                         competing_obj = client.get_object(Bucket=self.bucket, Key=manifest_key)
                         competing_bytes = competing_obj["Body"].read()
@@ -1468,7 +1605,7 @@ def load_verified_normalized_archive_payload(
         raise NormalizedArchiveIntegrityError(
             f"Invalid record identity verification status '{manifest.record_identity_verification}'."
         )
-    if manifest.row_count < 0:
+    if manifest.row_count <= 0:
         raise NormalizedArchiveIntegrityError("Invalid row_count.")
     if manifest.parquet_compression != PARQUET_COMPRESSION:
         raise NormalizedArchiveIntegrityError(
