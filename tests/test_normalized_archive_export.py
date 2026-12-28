@@ -11,7 +11,12 @@ import pytest
 
 from archive.filesystem import FilesystemSECArchive
 from archive.interface import ArchiveMetadata
-from archive.normalized import FilesystemNormalizedArchive, export_period_to_normalized_archive
+from archive.normalized import (
+    FilesystemNormalizedArchive,
+    NormalizedArchiveIntegrityError,
+    NormalizedArchiveNotFoundError,
+    export_period_to_normalized_archive,
+)
 from archive.normalized_export import run_normalized_archive_export
 from database.connection import initialize_database
 
@@ -131,7 +136,12 @@ def test_real_backend_construction_dry_run_discovers_existing(tmp_path, monkeypa
 
     from archive.filesystem import FilesystemSECArchive
     from archive.interface import ArchiveMetadata
-    from archive.normalized import FilesystemNormalizedArchive, export_period_to_normalized_archive
+    from archive.normalized import (
+    FilesystemNormalizedArchive,
+    NormalizedArchiveIntegrityError,
+    NormalizedArchiveNotFoundError,
+    export_period_to_normalized_archive,
+)
 
     za = FilesystemSECArchive(base_path=str(src))
     na = FilesystemNormalizedArchive(base_path=str(norm))
@@ -259,3 +269,154 @@ def test_eighty_three_period_discovery_dry_run(tmp_path):
     assert report["source_archives_verified"] == 83
     assert report["periods_eligible_for_conversion"] == 83
     assert report["periods_missing_sources"] == 0
+
+
+def _valid_source_for_period(tmp_path, period="2006-Q1"):
+    from archive.filesystem import FilesystemSECArchive
+    from archive.interface import ArchiveMetadata
+    import hashlib
+
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    zip_bytes = _zip()
+    meta = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url="https://www.sec.gov/files/2006q1_form345.zip",
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    za.put(period, zip_bytes, meta)
+    return za, zip_bytes, meta
+
+
+def test_export_timeout_does_not_become_missing_source(tmp_path):
+    class TimeoutSourceBackend:
+        def list(self):
+            return ["2006-Q1"]
+
+        def metadata(self, period):
+            raise TimeoutError("timed out")
+
+        def get(self, period):
+            raise AssertionError("get should not be reached")
+
+    report = run_normalized_archive_export(
+        "2006-Q1",
+        "2006-Q1",
+        dry_run=True,
+        archive_backend=TimeoutSourceBackend(),
+        normalized_archive_backend=FilesystemNormalizedArchive(base_path=str(tmp_path / "na")),
+        report_path=str(tmp_path / "timeout-report.json"),
+    )
+
+    assert report["periods"][0]["status"] != "missing_source"
+    assert report["periods"][0]["status"] == "backend_failure"
+    assert "timed out" in (report["periods"][0].get("error") or "")
+
+
+def test_export_permission_failure_does_not_become_source_invalid(tmp_path):
+    class PermissionSourceBackend:
+        def list(self):
+            return ["2006-Q1"]
+
+        def metadata(self, period):
+            raise PermissionError("access denied")
+
+        def get(self, period):
+            raise AssertionError("get should not be reached")
+
+    report = run_normalized_archive_export(
+        "2006-Q1",
+        "2006-Q1",
+        dry_run=True,
+        archive_backend=PermissionSourceBackend(),
+        normalized_archive_backend=FilesystemNormalizedArchive(base_path=str(tmp_path / "na")),
+        report_path=str(tmp_path / "permission-report.json"),
+    )
+
+    assert report["periods"][0]["status"] != "source_invalid"
+    assert report["periods"][0]["status"] == "backend_failure"
+    assert "access denied" in (report["periods"][0].get("error") or "")
+
+
+def test_export_integrity_failure_during_exists_propagates(tmp_path):
+    _, zip_bytes, meta = _valid_source_for_period(tmp_path)
+
+    class IntegrityExistsBackend(FilesystemNormalizedArchive):
+        def exists(self, period):
+            raise NormalizedArchiveIntegrityError("exists integrity boom")
+
+    normalized = IntegrityExistsBackend(base_path=str(tmp_path / "na"))
+
+    with pytest.raises(NormalizedArchiveIntegrityError, match="exists integrity boom"):
+        export_period_to_normalized_archive(
+            "2006-Q1",
+            zip_bytes,
+            meta,
+            normalized,
+            source_zip_object_key="2006-Q1.zip",
+            source_zip_sha256=meta.sha256,
+            source_zip_size_bytes=len(zip_bytes),
+            source_identity=meta.source_url,
+        )
+
+    assert not os.path.exists(str(tmp_path / "na" / "2006-Q1.parquet"))
+    assert not os.path.exists(str(tmp_path / "na" / "2006-Q1.json"))
+
+
+def test_export_integrity_failure_during_get_manifest_propagates(tmp_path):
+    _, zip_bytes, meta = _valid_source_for_period(tmp_path)
+
+    class IntegrityManifestBackend(FilesystemNormalizedArchive):
+        def exists(self, period):
+            return True
+
+        def get_manifest(self, period):
+            raise NormalizedArchiveIntegrityError("manifest integrity boom")
+
+    normalized = IntegrityManifestBackend(base_path=str(tmp_path / "na"))
+
+    with pytest.raises(NormalizedArchiveIntegrityError, match="manifest integrity boom"):
+        export_period_to_normalized_archive(
+            "2006-Q1",
+            zip_bytes,
+            meta,
+            normalized,
+            source_zip_object_key="2006-Q1.zip",
+            source_zip_sha256=meta.sha256,
+            source_zip_size_bytes=len(zip_bytes),
+            source_identity=meta.source_url,
+        )
+
+    assert not os.path.exists(str(tmp_path / "na" / "2006-Q1.parquet"))
+    assert not os.path.exists(str(tmp_path / "na" / "2006-Q1.json"))
+
+
+def test_export_genuine_not_found_remains_recoverable(tmp_path):
+    _, zip_bytes, meta = _valid_source_for_period(tmp_path)
+
+    class NotFoundManifestBackend(FilesystemNormalizedArchive):
+        def exists(self, period):
+            return True
+
+        def get_manifest(self, period):
+            raise NormalizedArchiveNotFoundError("normalized manifest genuinely missing")
+
+    normalized = NotFoundManifestBackend(base_path=str(tmp_path / "na"))
+
+    result = export_period_to_normalized_archive(
+        "2006-Q1",
+        zip_bytes,
+        meta,
+        normalized,
+        source_zip_object_key="2006-Q1.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=meta.source_url,
+    )
+
+    assert result is not None
+    assert normalized.exists("2006-Q1") or os.path.exists(str(tmp_path / "na" / "2006-Q1.parquet"))

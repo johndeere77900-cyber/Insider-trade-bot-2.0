@@ -1756,12 +1756,14 @@ def export_period_to_normalized_archive(
         source_identity=source_identity,
     )
 
-    # Fill parquet key from backend
+    # Fill parquet key from backend. Only a genuinely missing backend object is
+    # recoverable here; integrity, incomplete-pair, and unexpected backend
+    # failures propagate.
     try:
         manifest.parquet_object_key = normalized_archive.parquet_object_key(
             _normalize_period(period)
         ) or manifest.parquet_object_key
-    except NormalizedArchiveError:
+    except NormalizedArchiveNotFoundError:
         pass
 
     # Ensure incoming manifest has keys consistent with built parquet
@@ -1781,7 +1783,8 @@ def export_period_to_normalized_archive(
             )
     except NormalizedArchiveExistsError:
         raise
-    except NormalizedArchiveError:
+    except NormalizedArchiveNotFoundError:
+        # Genuine not-found state: proceed to publication.
         pass
 
     return normalized_archive.put(_normalize_period(period), parquet_bytes, manifest)

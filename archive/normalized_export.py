@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from archive import get_archive_backend, get_archive_backend_normalized
+from archive.interface import ArchiveError, ArchiveIntegrityError, ArchiveNotFoundError
 from archive.normalized import (
     NormalizedArchiveError,
     NormalizedArchiveExistsError,
@@ -70,10 +71,45 @@ def _source_manifest_fields(manifest: Any) -> Tuple[str, str, str, int]:
 
 
 def _classify_source_error(exc: Exception) -> str:
-    text = str(exc).lower()
-    if "not found" in text or "missing" in text or "does not exist" in text:
+    """Classify a source-loading failure without guessing from message text.
+
+    Only genuine not-found states become ``missing_source``. Backend and
+    operational failures remain distinct from invalid SEC data and integrity
+    failures.
+    """
+    from research.research_data_access import DatasetIntegrityError
+
+    original = getattr(exc, "__cause__", None)
+    if original is None:
+        original = exc
+    # Unwrap one additional layer when an intermediate wrapper preserved the
+    # original failure as its cause.
+    if (
+        getattr(original, "__cause__", None) is not None
+        and not isinstance(original, (ArchiveError, ArchiveIntegrityError, ArchiveNotFoundError, DatasetIntegrityError))
+    ):
+        original = original.__cause__
+
+    if isinstance(exc, ArchiveNotFoundError) or isinstance(original, ArchiveNotFoundError):
         return "missing_source"
-    return "source_invalid"
+    if isinstance(exc, ArchiveIntegrityError) or isinstance(original, ArchiveIntegrityError):
+        return "source_integrity_error"
+    if isinstance(exc, ArchiveError) or isinstance(original, ArchiveError):
+        return "backend_failure"
+    if isinstance(original, (OSError, TimeoutError, ConnectionError, RuntimeError)):
+        return "backend_failure"
+    if isinstance(original, (ValueError, TypeError, KeyError)):
+        return "source_invalid"
+    if isinstance(exc, DatasetIntegrityError):
+        text = str(exc).lower()
+        if "integrity" in text:
+            return "source_integrity_error"
+        if "retrieval failed" in text and original is not None and not isinstance(
+            original, (ValueError, TypeError, KeyError)
+        ):
+            return "backend_failure"
+        return "source_invalid"
+    return "backend_failure"
 
 
 def _classify_build_error(exc: Exception) -> str:
@@ -344,7 +380,9 @@ def run_normalized_archive_export(
     conflict_count = _count({"conflict"})
     invalid_count = _count({"invalid_records", "duplicate_records"})
     skipped_count = _count({"skipped"})
-    failed_count = _count({"failed", "source_invalid"})
+    failed_count = _count(
+        {"failed", "source_invalid", "source_integrity_error", "backend_failure"}
+    )
     missing_source_count = _count({"missing_source"})
     incomplete_count = _count({"incomplete_pair"})
 
