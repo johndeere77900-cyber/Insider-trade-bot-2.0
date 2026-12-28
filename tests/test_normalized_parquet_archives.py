@@ -1832,3 +1832,207 @@ def test_s3_recovery_concurrent_identical_two_instances(tmp_path):
 
     assert outcomes == {"a": "ok", "b": "ok"}
     assert backend1.exists(_PERIOD)
+
+
+# ---------------------------------------------------------------------------
+# Retrieval and conditional-race regression coverage
+# ---------------------------------------------------------------------------
+
+
+def test_load_verified_invalid_original_retrieved_at(tmp_path):
+    from archive.normalized import (
+        FilesystemNormalizedArchive,
+        NormalizedArchiveIntegrityError,
+        export_period_to_normalized_archive,
+        load_verified_normalized_archive_payload,
+    )
+
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        _PERIOD, zip_bytes, meta, na,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    om = _valid_original_manifest(zip_bytes)
+    om.retrieved_at = "not-a-timestamp"
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        load_verified_normalized_archive_payload(na, _PERIOD, source_manifest=om)
+
+
+def test_load_verified_wrong_parquet_object_key(tmp_path):
+    from archive.normalized import (
+        FilesystemNormalizedArchive,
+        NormalizedArchiveIntegrityError,
+        export_period_to_normalized_archive,
+        load_verified_normalized_archive_payload,
+    )
+    import json
+
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        _PERIOD, zip_bytes, meta, na,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    manifest_path = na._manifest_path(_PERIOD)
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    data["parquet_object_key"] = "wrong.parquet"
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+    om = _valid_original_manifest(zip_bytes)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        load_verified_normalized_archive_payload(na, _PERIOD, source_manifest=om)
+
+
+def test_load_verified_conflicting_fields_alias(tmp_path):
+    from archive.normalized import NormalizedArchiveManifest, NormalizedArchiveIntegrityError
+
+    base = {
+        "period": _PERIOD,
+        "manifest_format": "normalized-parquet-manifest",
+        "manifest_version": "1",
+        "source": "SEC",
+        "source_identity": _SOURCE_URL,
+        "source_zip_object_key": f"{_PERIOD}.zip",
+        "source_zip_sha256": "a" * 64,
+        "source_zip_size_bytes": 10,
+        "parser_version": "sec-bulk-parser-1",
+        "normalized_schema_version": "1",
+        "parquet_object_key": f"{_PERIOD}.parquet",
+        "parquet_sha256": "b" * 64,
+        "parquet_size_bytes": 10,
+        "parquet_compression": "zstd",
+        "row_count": 1,
+        "schema_fields": ["accession_number"],
+        "record_identity_verified": True,
+        "record_identity_verification": "passed",
+        "created_at": "2026-12-01T00:00:00+00:00",
+    }
+
+    for bad_fields in (["different"], []):
+        d = dict(base)
+        d["fields"] = bad_fields
+        with pytest.raises(ValueError):
+            NormalizedArchiveManifest.from_dict(d)
+
+
+def test_load_verified_valid_original_manifest_retrieves(tmp_path):
+    from archive.normalized import (
+        FilesystemNormalizedArchive,
+        export_period_to_normalized_archive,
+        load_verified_normalized_archive_payload,
+    )
+
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        _PERIOD, zip_bytes, meta, na,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    om = _valid_original_manifest(zip_bytes)
+    m, b, recs = load_verified_normalized_archive_payload(na, _PERIOD, source_manifest=om)
+    assert m.period == _PERIOD
+    assert len(recs) == 1
+
+
+def test_s3_recovery_matching_conditional_winner(tmp_path):
+    from botocore.exceptions import ClientError
+
+    from archive.normalized import S3NormalizedArchive
+
+    client = FakeS3Client()
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    manifest.parquet_object_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    om = _valid_original_manifest(_zip_bytes)
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    manifest_key = f"sec-archives/normalized/{_PERIOD}.json"
+    import json as _json
+
+    client.store[parquet_key] = bytes(parquet_bytes)
+    client.store[manifest_key] = _json.dumps(manifest.to_dict(), indent=2).encode()
+
+    calls = {"n": 0}
+    original_exists = backend._object_exists
+
+    def fake_exists(key):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return False
+        return original_exists(key)
+
+    backend._object_exists = fake_exists
+
+    def conditional_conflict(*args, **kwargs):
+        raise ClientError(
+            {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}},
+            "PutObject",
+        )
+
+    client.put_object = conditional_conflict
+
+    result = backend.recover(_PERIOD, parquet_bytes, manifest, source_manifest=om)
+    assert result.parquet_sha256 == __import__("hashlib").sha256(parquet_bytes).hexdigest()
+    assert backend.exists(_PERIOD)
+
+    # Final pair passes complete retrieval validation.
+    from archive.normalized import load_verified_normalized_archive_payload
+
+    m, b, recs = load_verified_normalized_archive_payload(backend, _PERIOD, source_manifest=om)
+    assert len(recs) == manifest.row_count
+
+
+def test_s3_recovery_conflicting_conditional_winner(tmp_path):
+    from botocore.exceptions import ClientError
+
+    from archive.normalized import S3NormalizedArchive, NormalizedArchiveExistsError
+
+    client = FakeS3Client()
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    manifest.parquet_object_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    om = _valid_original_manifest(_zip_bytes)
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    manifest_key = f"sec-archives/normalized/{_PERIOD}.json"
+    import json as _json
+
+    winner_bytes = b"winner-parquet-bytes"
+    client.store[parquet_key] = winner_bytes
+    client.store[manifest_key] = _json.dumps(manifest.to_dict(), indent=2).encode()
+
+    calls = {"n": 0}
+    original_exists = backend._object_exists
+
+    def fake_exists(key):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            return False
+        return original_exists(key)
+
+    backend._object_exists = fake_exists
+
+    def conditional_conflict(*args, **kwargs):
+        raise ClientError(
+            {"Error": {"Code": "PreconditionFailed"}, "ResponseMetadata": {"HTTPStatusCode": 412}},
+            "PutObject",
+        )
+
+    client.put_object = conditional_conflict
+
+    before = client.store[parquet_key]
+    with pytest.raises(NormalizedArchiveExistsError):
+        backend.recover(_PERIOD, parquet_bytes, manifest, source_manifest=om)
+    assert client.store[parquet_key] == before

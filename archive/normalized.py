@@ -126,10 +126,13 @@ class NormalizedArchiveManifest:
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
-        if not data.get("fields"):
-            data["fields"] = list(data.get("schema_fields", []))
-        if not data.get("schema_fields"):
-            data["schema_fields"] = list(data.get("fields", []))
+        # Preserve an explicitly supplied empty alias instead of silently
+        # normalizing it into schema_fields. Legacy omission is handled in
+        # from_dict(), where a missing or null fields value becomes the alias.
+        if data.get("fields") is None:
+            data["fields"] = list(data.get("schema_fields") or [])
+        if data.get("schema_fields") is None:
+            data["schema_fields"] = list(data.get("fields") or [])
         return data
 
     @classmethod
@@ -194,7 +197,13 @@ class NormalizedArchiveManifest:
             if not isinstance(data["fields"], list) or not all(isinstance(x, str) for x in data["fields"]):
                 raise ValueError("Normalized manifest field 'fields' must be a list of strings.")
             fields = list(data["fields"])
+            if fields != schema_fields:
+                raise ValueError(
+                    "Normalized manifest field 'fields' must match 'schema_fields'."
+                )
         else:
+            # Legacy compatibility: a genuinely omitted or null alias inherits
+            # schema_fields.
             fields = list(schema_fields)
         if not isinstance(data["record_identity_verified"], bool):
             raise ValueError("Normalized manifest field 'record_identity_verified' must be a boolean.")
@@ -1164,11 +1173,7 @@ def _validate_expected_normalized_manifest(manifest, period, parquet_sha, parque
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest schema_fields mismatch for period '{period}'."
         )
-    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
-        raise NormalizedArchiveIntegrityError(
-            f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
-        )
-    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
+    if getattr(manifest, "fields", None) is not None and manifest.fields != manifest.schema_fields:
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
         )
@@ -1243,7 +1248,7 @@ def _validate_normalized_manifest_for_recovery(manifest, period, parquet_sha, pa
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest schema_fields mismatch for period '{period}'."
         )
-    if getattr(manifest, "fields", None) and manifest.fields != manifest.schema_fields:
+    if getattr(manifest, "fields", None) is not None and manifest.fields != manifest.schema_fields:
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest fields/schema_fields mismatch for period '{period}'."
         )
@@ -1553,24 +1558,24 @@ def load_verified_normalized_archive_payload(
         )
     parquet_bytes = bytes(parquet_bytes)
 
-    # Resolve original SEC manifest for provenance verification
-    _original_manifest = source_manifest or original_manifest or kwargs.get("source_manifest") or kwargs.get("original_manifest")
-    if _original_manifest is None:
-        _backend = (
-            source_archive_backend
-            or original_archive_backend
-            or archive_backend
-            or kwargs.get("source_archive")
-            or kwargs.get("original_archive")
-            or kwargs.get("backend")
+    # Resolve original SEC manifest for provenance verification. Dicts are
+    # converted through the strict ArchiveMetadata parser.
+    try:
+        _original_manifest = _resolve_original_normalized_manifest(
+            norm_period,
+            source_manifest=source_manifest,
+            original_manifest=original_manifest,
+            source_archive_backend=source_archive_backend,
+            original_archive_backend=original_archive_backend,
+            archive_backend=archive_backend,
+            **kwargs,
         )
-        if _backend is not None:
-            try:
-                _original_manifest = _backend.metadata(norm_period)
-            except Exception as exc:
-                raise NormalizedArchiveIntegrityError(
-                    f"Original archive manifest retrieval failed for period '{norm_period}': {exc}"
-                ) from exc
+    except NormalizedArchiveIntegrityError:
+        raise
+    except Exception as exc:
+        raise NormalizedArchiveIntegrityError(
+            f"Original SEC manifest resolution failed for period '{norm_period}': {exc}"
+        ) from exc
     if _original_manifest is None:
         raise NormalizedArchiveIntegrityError(
             f"Original SEC manifest is required for provenance verification for period '{norm_period}'."
@@ -1620,37 +1625,31 @@ def load_verified_normalized_archive_payload(
             f"Normalized manifest period mismatch: {manifest.period} != {norm_period}."
         )
 
-    # Verify provenance against original SEC manifest (mandatory)
+    # Verify provenance against original SEC manifest (mandatory).
     om = _original_manifest
-    om_source = str(getattr(om, "source", "") or "").strip().upper()
-    if om_source != "SEC":
-        raise NormalizedArchiveIntegrityError(
-            f"Invalid original source '{om_source}' for period '{norm_period}'."
+    if not isinstance(om, ArchiveMetadata):
+        try:
+            om = ArchiveMetadata.from_dict(om) if isinstance(om, dict) else om
+        except Exception as exc:
+            raise NormalizedArchiveIntegrityError(
+                f"Invalid original SEC manifest for period '{norm_period}': {exc}"
+            ) from exc
+        _original_manifest = om
+    try:
+        validate_manifest_for_recovery(
+            om,
+            norm_period,
+            manifest.source_zip_sha256,
+            manifest.source_zip_size_bytes,
         )
-    om_status = str(getattr(om, "validation_status", "") or "").strip().lower()
-    if om_status != "validated":
+    except Exception as exc:
         raise NormalizedArchiveIntegrityError(
-            f"Invalid original validation status '{om_status}' for period '{norm_period}'."
-        )
-    om_period = _normalize_period(str(getattr(om, "period", "") or ""))
-    if om_period != norm_period:
-        raise NormalizedArchiveIntegrityError(
-            f"Original manifest period mismatch: {om_period} != {norm_period}."
-        )
+            f"Original SEC manifest validation failed for period '{norm_period}': {exc}"
+        ) from exc
     om_key = str(getattr(om, "archive_path", "") or "")
     if manifest.source_zip_object_key != om_key:
         raise NormalizedArchiveIntegrityError(
             f"Source ZIP object key mismatch for period '{norm_period}'."
-        )
-    om_sha = str(getattr(om, "sha256", "") or "").lower()
-    if manifest.source_zip_sha256.lower() != om_sha:
-        raise NormalizedArchiveIntegrityError(
-            f"Source ZIP SHA-256 mismatch for period '{norm_period}'."
-        )
-    om_size = getattr(om, "file_size_bytes", 0)
-    if manifest.source_zip_size_bytes != int(om_size):
-        raise NormalizedArchiveIntegrityError(
-            f"Source ZIP size mismatch for period '{norm_period}'."
         )
     om_identity = str(getattr(om, "source_url", "") or getattr(om, "source_identity", "") or "")
     if manifest.source_identity != om_identity:
@@ -1691,6 +1690,15 @@ def load_verified_normalized_archive_payload(
     if manifest.schema_fields != list(NORMALIZED_PARQUET_SCHEMA.names):
         raise NormalizedArchiveIntegrityError(
             f"Normalized manifest schema_fields mismatch for period '{norm_period}'."
+        )
+    if getattr(manifest, "fields", None) is not None and manifest.fields != manifest.schema_fields:
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized manifest fields/schema_fields mismatch for period '{norm_period}'."
+        )
+    canonical_parquet_key = normalized_archive.parquet_object_key(norm_period)
+    if canonical_parquet_key is not None and str(manifest.parquet_object_key).strip() != str(canonical_parquet_key).strip():
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized parquet object key mismatch for period '{norm_period}'."
         )
     if list(table.schema.names) != list(manifest.schema_fields):
         raise NormalizedArchiveIntegrityError(
