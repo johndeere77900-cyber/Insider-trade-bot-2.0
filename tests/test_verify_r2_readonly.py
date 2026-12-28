@@ -18,11 +18,16 @@ from storage.repository import store_provenance
 from scripts.verify_r2_readonly import (
     ArchiveWriteBlockedError,
     ReadOnlyArchive,
+    ReadOnlyDatabaseRoleError,
+    ReadOnlyPreflightError,
     ensure_readonly_session,
     fetch_neon_provenance,
+    preflight_check,
+    resolve_r2_credential_mode,
     self_check,
     verify_neon_provenance,
     verify_period,
+    verify_read_only_database_role,
 )
 
 _READ_OPERATIONS = (
@@ -249,7 +254,13 @@ def test_skip_ticker_universe_does_not_bypass_provenance(tmp_path, monkeypatch):
 
     monkeypatch.setattr("config.environment.load_environment", lambda: _Settings())
     monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", lambda: backend)
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("DATABASE_READ_ONLY_URL", db_url)
     monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("DATABASE_URL_SOURCE", "DATABASE_READ_ONLY_URL")
     rc = mod.main(
         [
             "--skip-ticker-universe",
@@ -283,7 +294,26 @@ def test_verify_neon_provenance_valid_passes(tmp_path):
     assert result["verified"] is True
 
 
-def _run_main_report(tmp_path, monkeypatch, env_overrides=None, extra_args=None):
+def _restricted_role_result():
+    return {
+        "database_role": "sec_archive_verify_ro",
+        "database_role_verified": True,
+        "database_role_restricted_permissions": True,
+        "database_role_objects_checked": 8,
+        "database_role_privileges_checked": [
+            "INSERT",
+            "UPDATE",
+            "DELETE",
+            "TRUNCATE",
+        ],
+        "postgres_transaction_read_only_verified": True,
+        "database_role_memberships_verified": True,
+    }
+
+
+def _run_main_report(
+    tmp_path, monkeypatch, env_overrides=None, extra_args=None, role_error=None
+):
     import scripts.verify_r2_readonly as mod
     import os
 
@@ -295,6 +325,19 @@ def _run_main_report(tmp_path, monkeypatch, env_overrides=None, extra_args=None)
 
     monkeypatch.setattr("config.environment.load_environment", lambda: _Settings())
     monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", lambda: backend)
+
+    # The archive fixtures use SQLite. Stub the PostgreSQL role verification so
+    # the archive, report and preflight paths can be tested. Individual tests
+    # override this stub to exercise role-verification failure.
+    role_calls = []
+
+    def _fake_role_check(url, *a, **k):
+        role_calls.append(url)
+        if role_error:
+            raise ReadOnlyDatabaseRoleError(role_error)
+        return _restricted_role_result()
+
+    monkeypatch.setattr(mod, "verify_read_only_database_role", _fake_role_check)
 
     # Clean reporting-related env to avoid leakage between tests.
     for key in (
@@ -309,12 +352,21 @@ def _run_main_report(tmp_path, monkeypatch, env_overrides=None, extra_args=None)
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "DATABASE_URL_MODE",
+        "DATABASE_URL_SOURCE",
         "DATABASE_READ_ONLY_URL",
         "DATABASE_URL",
     ):
         monkeypatch.delenv(key, raising=False)
 
+    # Default to a complete read-only configuration, matching the hardened
+    # workflow. Individual tests override or remove these keys as needed.
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("DATABASE_READ_ONLY_URL", db_url)
     monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("DATABASE_URL_SOURCE", "DATABASE_READ_ONLY_URL")
     if env_overrides:
         for key, value in env_overrides.items():
             if value is None:
@@ -327,7 +379,7 @@ def _run_main_report(tmp_path, monkeypatch, env_overrides=None, extra_args=None)
     if extra_args:
         args = extra_args + args
     rc = mod.main(args)
-    report = json.loads(report_path.read_text())
+    report = json.loads(report_path.read_text()) if report_path.exists() else None
     return rc, report, db_url, digest
 
 
@@ -336,11 +388,8 @@ def test_report_complete_r2_read_only_pair(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         {
-            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
-            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
             "R2_READ_ONLY_PAIR": "complete",
             "R2_CREDENTIAL_MODE": "read-only",
-            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
             "DATABASE_URL_MODE": "read-only",
         },
     )
@@ -358,69 +407,58 @@ def test_report_write_capable_fallback_explicit(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         {
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": None,
+            "AWS_SECRET_ACCESS_KEY": None,
+            "DATABASE_READ_ONLY_URL": None,
+            "DATABASE_URL_SOURCE": None,
             "R2_ACCESS_KEY_ID": "fb-key",
             "R2_SECRET_ACCESS_KEY": "fb-secret",
             "R2_CREDENTIAL_MODE": "write-capable-fallback",
             "DATABASE_URL": "sqlite:///fallback.db",
         },
     )
-    assert report["r2_credential_mode"] == "write_capable_fallback"
-    assert report["infrastructure_enforced_read_only"] is False
-    assert report["r2_read_only_pair"] is False
-    # The hardcoded "read-only" claim must not remain in the mode field.
-    assert report["mode"] != "read-only"
-    assert report["mode"] == "verification"
+    assert rc == 1
+    assert report is None
 
 
 def test_report_missing_or_incomplete_credentials_not_read_only(tmp_path, monkeypatch):
-    # Incomplete read-only pair (only one half) with no fallback.
+    # Incomplete read-only pair (only one half) must fail closed.
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
         {
-            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_SECRET_ACCESS_KEY": None,
         },
     )
-    assert report["r2_credential_mode"] == "unavailable"
-    assert report["infrastructure_enforced_read_only"] is False
+    assert rc == 1
+    assert report is None
 
 
 def test_report_database_url_source_accurate(tmp_path, monkeypatch):
-    rc, report, db_url, digest = _run_main_report(
-        tmp_path,
-        monkeypatch,
-        {
-            "R2_ACCESS_KEY_ID": "fb-key",
-            "R2_SECRET_ACCESS_KEY": "fb-secret",
-            "R2_CREDENTIAL_MODE": "write-capable-fallback",
-            "DATABASE_URL": "sqlite:///fallback.db",
-        },
-    )
-    assert report["database_url_mode"] == "fallback_url"
-    assert report["database_url_source"] == "DATABASE_URL"
+    rc, report, db_url, digest = _run_main_report(tmp_path, monkeypatch, {})
+    assert rc == 0
+    assert report["database_url_mode"] == "read_only_url"
+    assert report["database_url_source"] == "DATABASE_READ_ONLY_URL"
 
-    # read-only URL case
+    # A fallback database URL must be rejected.
+    (tmp_path / "x").mkdir()
     rc2, report2, db_url2, digest2 = _run_main_report(
         tmp_path / "x",
         monkeypatch,
         {
-            "R2_ACCESS_KEY_ID": "fb-key",
-            "R2_SECRET_ACCESS_KEY": "fb-secret",
-            "R2_CREDENTIAL_MODE": "write-capable-fallback",
-            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
+            "DATABASE_READ_ONLY_URL": None,
+            "DATABASE_URL_SOURCE": None,
             "DATABASE_URL": "sqlite:///fallback.db",
-            "DATABASE_URL_MODE": "read-only",
         },
     )
-    assert report2["database_url_mode"] == "read_only_url"
-    assert report2["database_url_source"] == "DATABASE_READ_ONLY_URL"
+    assert rc2 == 1
+    assert report2 is None
 
 
 def test_report_postgres_transaction_ro_distinct_from_role_claim(tmp_path, monkeypatch):
-    import scripts.verify_r2_readonly as mod
-
-    monkeypatch.setattr(mod, "ensure_readonly_session", lambda conn, url: False)
-
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
@@ -429,18 +467,13 @@ def test_report_postgres_transaction_ro_distinct_from_role_claim(tmp_path, monke
             "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
             "R2_READ_ONLY_PAIR": "complete",
             "R2_CREDENTIAL_MODE": "read-only",
-            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
             "DATABASE_URL_MODE": "read-only",
         },
+        role_error="transaction_read_only is not ON. The session is not read-only.",
     )
-    # Even with a "read-only URL" configured, the script does not claim that
-    # the database role has restricted permissions.
-    assert report["database_role_permissions_verified"] is False
-    assert report["database_role_restricted_permissions"] is False
-    # Transaction read-only verification is a separate field.
-    assert report["postgres_transaction_read_only_verified"] is False
-    assert "postgres_transaction_read_only_verified" in report
-    assert report["database_url_mode"] == "read_only_url"
+    # A failed read-only check aborts the run: no report and no archive checks.
+    assert rc == 1
+    assert report is None
 
 
 def test_report_no_infra_read_only_without_pair(tmp_path, monkeypatch):
@@ -448,12 +481,14 @@ def test_report_no_infra_read_only_without_pair(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         {
-            "R2_CREDENTIAL_MODE": "write-capable-fallback",
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": None,
+            "AWS_SECRET_ACCESS_KEY": None,
         },
     )
-    assert report["r2_credential_mode"] in ("write_capable_fallback", "unavailable")
-    assert report["infrastructure_enforced_read_only"] is False
-    assert report["r2_read_only_pair"] is False
+    assert rc == 1
+    assert report is None
 
 
 def test_resolve_r2_forged_mode_no_credentials():
@@ -511,12 +546,9 @@ def test_report_complete_pair_no_verified_infra(tmp_path, monkeypatch):
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
-        {
-            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
-            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
-            "R2_CREDENTIAL_MODE": "read-only",
-        },
+        {"R2_CREDENTIAL_MODE": "read-only"},
     )
+    assert rc == 0
     assert report["r2_credential_mode"] == "configured_read_only_credential_pair"
     assert report["infrastructure_permissions_verified"] is False
     assert report["infrastructure_enforced_read_only"] is None
@@ -527,10 +559,16 @@ def test_report_forged_mode_no_creds(tmp_path, monkeypatch):
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
-        {"R2_CREDENTIAL_MODE": "read-only"},
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": None,
+            "AWS_SECRET_ACCESS_KEY": None,
+            "R2_CREDENTIAL_MODE": "read-only",
+        },
     )
-    assert report["r2_credential_mode"] == "unavailable"
-    assert report["infrastructure_enforced_read_only"] is not True
+    assert rc == 1
+    assert report is None
 
 
 def test_report_forged_mode_one_cred(tmp_path, monkeypatch):
@@ -540,9 +578,13 @@ def test_report_forged_mode_one_cred(tmp_path, monkeypatch):
         {
             "R2_CREDENTIAL_MODE": "read-only",
             "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key-only",
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": "ro-key-only",
+            "AWS_SECRET_ACCESS_KEY": None,
         },
     )
-    assert report["r2_credential_mode"] == "unavailable"
+    assert rc == 1
+    assert report is None
 
 
 def test_report_forged_mode_fallback_creds(tmp_path, monkeypatch):
@@ -551,17 +593,37 @@ def test_report_forged_mode_fallback_creds(tmp_path, monkeypatch):
         monkeypatch,
         {
             "R2_CREDENTIAL_MODE": "read-only",
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": None,
+            "AWS_SECRET_ACCESS_KEY": None,
+            "DATABASE_READ_ONLY_URL": None,
+            "DATABASE_URL_SOURCE": None,
             "R2_ACCESS_KEY_ID": "fb-key",
             "R2_SECRET_ACCESS_KEY": "fb-secret",
+            "DATABASE_URL": "sqlite:///fallback.db",
         },
     )
-    assert report["r2_credential_mode"] == "write_capable_fallback"
-    assert report["infrastructure_enforced_read_only"] is not True
+    assert rc == 1
+    assert report is None
 
 
 def test_report_missing_credentials(tmp_path, monkeypatch):
-    rc, report, db_url, digest = _run_main_report(tmp_path, monkeypatch, {})
-    assert report["r2_credential_mode"] == "unavailable"
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_ACCESS_KEY_ID": None,
+            "AWS_SECRET_ACCESS_KEY": None,
+            "DATABASE_READ_ONLY_URL": None,
+            "DATABASE_URL_SOURCE": None,
+            "DATABASE_URL": None,
+        },
+    )
+    assert rc == 1
+    assert report is None
 
 
 def test_resolve_db_mode_ignores_forged_label():
@@ -618,36 +680,35 @@ def test_report_wrapper_separate_from_infra(tmp_path, monkeypatch):
 
 
 def test_report_postgres_ro_separate_from_role(tmp_path, monkeypatch):
-    import scripts.verify_r2_readonly as mod
-
-    monkeypatch.setattr(mod, "ensure_readonly_session", lambda conn, url: True)
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
-        {
-            "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
-            "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
-            "DATABASE_READ_ONLY_URL": "sqlite:///readonly.db",
-        },
+        {},
     )
-    assert report["database_role_permissions_verified"] is False
-    assert report["database_role_restricted_permissions"] is False
-    assert "postgres_transaction_read_only_verified" in report
+    assert rc == 0
+    # Role verification is reported separately from the configured URL source.
+    assert report["database_role_permissions_verified"] is True
+    assert report["database_role_restricted_permissions"] is True
+    assert report["database_role"] == "sec_archive_verify_ro"
+    assert report["postgres_transaction_read_only_verified"] is True
+    assert report["database_url_mode"] == "read_only_url"
+    assert report["database_url_source"] == "DATABASE_READ_ONLY_URL"
+    # R2 permissions stay unverified; no write test is attempted.
+    assert report["r2_permissions_verified"] is False
+    assert report["infrastructure_permissions_verified"] is False
 
 
 def test_workflow_env_read_only_url_source(tmp_path, monkeypatch):
-    # Mimic the workflow's actual exported variables after transfer.
+    # Mimic the hardened workflow's actual exported variables after transfer.
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
         monkeypatch,
         {
-            "R2_ACCESS_KEY_ID": "fb-key",
-            "R2_SECRET_ACCESS_KEY": "fb-secret",
-            "DATABASE_URL": "sqlite:///readonly.db",
             "DATABASE_URL_SOURCE": "DATABASE_READ_ONLY_URL",
             "DATABASE_URL_MODE": "fallback",  # forged label; must be ignored
         },
     )
+    assert rc == 0
     assert report["database_url_mode"] == "read_only_url"
     assert report["database_url_source"] == "DATABASE_READ_ONLY_URL"
 
@@ -657,15 +718,14 @@ def test_workflow_env_fallback_url_source(tmp_path, monkeypatch):
         tmp_path,
         monkeypatch,
         {
-            "R2_ACCESS_KEY_ID": "fb-key",
-            "R2_SECRET_ACCESS_KEY": "fb-secret",
+            "DATABASE_READ_ONLY_URL": None,
             "DATABASE_URL": "sqlite:///fallback.db",
             "DATABASE_URL_SOURCE": "DATABASE_URL",
             "DATABASE_URL_MODE": "read-only",  # forged label; must be ignored
         },
     )
-    assert report["database_url_mode"] == "fallback_url"
-    assert report["database_url_source"] == "DATABASE_URL"
+    assert rc == 1
+    assert report is None
 
 
 def test_resolve_db_source_workflow_read_only():
@@ -705,3 +765,510 @@ def test_removed_misleading_infra_fields(tmp_path, monkeypatch):
     assert report["infrastructure_enforced_read_only"] is None
     assert report["python_read_only_wrapper"] is True
     assert report["r2_credential_mode"] == "configured_read_only_credential_pair"
+
+
+def _complete_preflight_env():
+    return {
+        "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+        "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+        "AWS_ACCESS_KEY_ID": "ro-key",
+        "AWS_SECRET_ACCESS_KEY": "ro-secret",
+        "DATABASE_READ_ONLY_URL": "postgresql://readonly.example/db",
+        "DATABASE_URL": "postgresql://readonly.example/db",
+        "DATABASE_URL_SOURCE": "DATABASE_READ_ONLY_URL",
+    }
+
+
+def test_preflight_accepts_complete_read_only_pair():
+    result = preflight_check(_complete_preflight_env())
+    assert result["r2_credential_mode"] == "configured_read_only_credential_pair"
+    assert result["database_url_mode"] == "read_only_url"
+    assert result["database_url_source"] == "DATABASE_READ_ONLY_URL"
+    assert "ro-key" not in json.dumps(result)
+    assert "ro-secret" not in json.dumps(result)
+
+
+def test_preflight_rejects_missing_r2_key():
+    env = _complete_preflight_env()
+    env.pop("R2_READ_ONLY_ACCESS_KEY_ID")
+    env.pop("AWS_ACCESS_KEY_ID")
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_missing_r2_secret():
+    env = _complete_preflight_env()
+    env.pop("R2_READ_ONLY_SECRET_ACCESS_KEY")
+    env.pop("AWS_SECRET_ACCESS_KEY")
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_incomplete_read_only_pair():
+    env = _complete_preflight_env()
+    env.pop("R2_READ_ONLY_SECRET_ACCESS_KEY")
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_missing_database_read_only_url():
+    env = _complete_preflight_env()
+    env.pop("DATABASE_READ_ONLY_URL")
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_write_capable_fallback_r2_credentials():
+    env = _complete_preflight_env()
+    env.pop("R2_READ_ONLY_ACCESS_KEY_ID")
+    env.pop("R2_READ_ONLY_SECRET_ACCESS_KEY")
+    env.pop("AWS_ACCESS_KEY_ID")
+    env.pop("AWS_SECRET_ACCESS_KEY")
+    env["R2_ACCESS_KEY_ID"] = "write-key"
+    env["R2_SECRET_ACCESS_KEY"] = "write-secret"
+    assert resolve_r2_credential_mode(env) == "write_capable_fallback"
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_aws_write_fallback_credentials():
+    env = _complete_preflight_env()
+    env["AWS_ACCESS_KEY_ID"] = "write-key"
+    env["AWS_SECRET_ACCESS_KEY"] = "write-secret"
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_fallback_database_url():
+    env = _complete_preflight_env()
+    env.pop("DATABASE_READ_ONLY_URL")
+    env.pop("DATABASE_URL_SOURCE")
+    env["DATABASE_URL"] = "postgresql://write.example/db"
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_preflight_rejects_mismatched_database_url():
+    env = _complete_preflight_env()
+    env["DATABASE_URL"] = "postgresql://write.example/db"
+    with pytest.raises(ReadOnlyPreflightError):
+        preflight_check(env)
+
+
+def test_main_missing_r2_key_fails(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": None,
+            "AWS_ACCESS_KEY_ID": None,
+        },
+    )
+    assert rc == 1
+    assert report is None
+
+
+def test_main_missing_r2_secret_fails(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": None,
+            "AWS_SECRET_ACCESS_KEY": None,
+        },
+    )
+    assert rc == 1
+    assert report is None
+
+
+def test_main_missing_database_read_only_url_fails(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "DATABASE_READ_ONLY_URL": None,
+            "DATABASE_URL_SOURCE": None,
+        },
+    )
+    assert rc == 1
+    assert report is None
+
+
+def test_main_complete_read_only_credentials_selected(tmp_path, monkeypatch):
+    rc, report, db_url, digest = _run_main_report(tmp_path, monkeypatch, {})
+    assert rc == 0
+    assert report["r2_credential_mode"] == "configured_read_only_credential_pair"
+    assert report["r2_read_only_pair"] is True
+    assert report["infrastructure_permissions_verified"] is False
+    assert report["infrastructure_enforced_read_only"] is None
+
+
+def test_main_does_not_print_secret_values(tmp_path, monkeypatch, capsys):
+    secret_key = "RO-KEY-DO-NOT-PRINT-123"
+    secret_value = "RO-SECRET-DO-NOT-PRINT-456"
+    rc, report, db_url, digest = _run_main_report(
+        tmp_path,
+        monkeypatch,
+        {
+            "R2_READ_ONLY_ACCESS_KEY_ID": secret_key,
+            "R2_READ_ONLY_SECRET_ACCESS_KEY": secret_value,
+            "AWS_ACCESS_KEY_ID": secret_key,
+            "AWS_SECRET_ACCESS_KEY": secret_value,
+        },
+    )
+    captured = capsys.readouterr()
+    assert rc == 0
+    combined = captured.out + captured.err + json.dumps(report)
+    assert secret_key not in combined
+    assert secret_value not in combined
+
+
+class _FakeCursor:
+    def __init__(self, rows):
+        self._rows = list(rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakePGConnection:
+    """Scripted PostgreSQL connection for database-role checks."""
+
+    def __init__(
+        self,
+        *,
+        current_user="sec_archive_verify_ro",
+        attributes=(False, False, False, False),
+        table_rows=(),
+        column_rows=(),
+        schema_rows=(),
+        database_create=False,
+        read_only="on",
+        object_count=7,
+        membership_rows=(),
+        membership_error=False,
+    ):
+        self.current_user = current_user
+        self.attributes = attributes
+        self.table_rows = table_rows
+        self.column_rows = column_rows
+        self.schema_rows = schema_rows
+        self.database_create = database_create
+        self.read_only = read_only
+        self.object_count = object_count
+        self.membership_rows = membership_rows
+        self.membership_error = membership_error
+        self.statements = []
+        self.commits = 0
+
+    def execute(self, sql, *args, **kwargs):
+        self.statements.append(" ".join(str(sql).split()))
+        text = " ".join(str(sql).split()).lower()
+        if "from pg_auth_members" in text:
+            if self.membership_error:
+                raise RuntimeError("pg_auth_members is not readable")
+            return _FakeCursor(self.membership_rows)
+        if "from pg_roles" in text:
+            rows = [self.attributes] if self.attributes is not None else []
+            return _FakeCursor(rows)
+        if "has_database_privilege" in text:
+            return _FakeCursor([(self.database_create,)])
+        if "from pg_attribute" in text:
+            return _FakeCursor(self.column_rows)
+        if "from pg_class" in text and "has_table_privilege" in text:
+            return _FakeCursor(self.table_rows)
+        if "from pg_namespace" in text:
+            return _FakeCursor(self.schema_rows)
+        if "select count(*)" in text:
+            return _FakeCursor([(self.object_count,)])
+        if text.startswith("show transaction_read_only"):
+            return _FakeCursor([(self.read_only,)])
+        if text.startswith("set default_transaction_read_only"):
+            return _FakeCursor([])
+        if "select current_user" in text:
+            return _FakeCursor([(self.current_user,)])
+        raise AssertionError(f"Unexpected SQL in role check: {text}")
+
+    def commit(self):
+        self.commits += 1
+
+    def close(self):
+        pass
+
+
+def test_role_verification_rejects_owner_role():
+    conn = _FakePGConnection(current_user="postgres")
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "sec_archive_verify_ro" in str(excinfo.value)
+    assert "postgres" in str(excinfo.value)
+
+
+def test_role_verification_rejects_missing_role_row():
+    conn = _FakePGConnection(attributes=None)
+    with pytest.raises(ReadOnlyDatabaseRoleError):
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+
+
+def test_role_verification_rejects_superuser():
+    conn = _FakePGConnection(attributes=(True, False, False, False))
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "rolsuper" in str(excinfo.value)
+
+
+def test_role_verification_rejects_role_creation():
+    conn = _FakePGConnection(attributes=(False, True, False, False))
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "rolcreaterole" in str(excinfo.value)
+
+
+def test_role_verification_rejects_database_creation():
+    conn = _FakePGConnection(attributes=(False, False, True, False))
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "rolcreatedb" in str(excinfo.value)
+
+
+def test_role_verification_rejects_rls_bypass():
+    conn = _FakePGConnection(attributes=(False, False, False, True))
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "rolbypassrls" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "row, privilege",
+    [
+        (("public", "provenance", True, False, False, False), "INSERT"),
+        (("public", "provenance", False, True, False, False), "UPDATE"),
+        (("public", "provenance", False, False, True, False), "DELETE"),
+        (("public", "provenance", False, False, False, True), "TRUNCATE"),
+    ],
+)
+def test_role_verification_rejects_table_write_privilege(row, privilege):
+    conn = _FakePGConnection(table_rows=[row])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert privilege in str(excinfo.value)
+    assert "provenance" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "row, privilege",
+    [
+        ({"nspname": "public", "relname": "provenance", "can_insert": False,
+          "can_update": False, "can_delete": False, "can_truncate": True}, "TRUNCATE"),
+        ({"nspname": "public", "relname": "provenance", "can_insert": False,
+          "can_update": True, "can_delete": False, "can_truncate": False}, "UPDATE"),
+    ],
+)
+def test_role_verification_rejects_mapping_style_table_write_privilege(
+    row, privilege
+):
+    conn = _FakePGConnection(table_rows=[row])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert privilege in str(excinfo.value)
+    assert "provenance" in str(excinfo.value)
+
+
+def test_table_privilege_query_uses_explicit_aliases():
+    import scripts.verify_r2_readonly as mod
+
+    query = mod._TABLE_PRIVILEGE_QUERY.lower()
+    for alias in ("can_insert", "can_update", "can_delete", "can_truncate"):
+        assert f"as {alias}" in query
+    assert mod._BLOCKED_PRIVILEGES == ("INSERT", "UPDATE", "DELETE", "TRUNCATE")
+
+
+def test_role_verification_accepts_mapping_style_row_without_write():
+    conn = _FakePGConnection(
+        table_rows=[
+            {"nspname": "public", "relname": "provenance", "can_insert": False,
+             "can_update": False, "can_delete": False, "can_truncate": False}
+        ]
+    )
+    result = verify_read_only_database_role(
+        "postgresql://ro.example/db", connection=conn
+    )
+    assert result["database_role_verified"] is True
+
+
+def test_role_verification_rejects_membership_with_set_role():
+    conn = _FakePGConnection(membership_rows=[("pg_write_all_data", False)])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    message = str(excinfo.value)
+    assert "pg_write_all_data" in message
+    assert "SET ROLE" in message
+
+
+def test_role_verification_rejects_membership_with_inherited_privileges():
+    conn = _FakePGConnection(membership_rows=[("prod_owner", True)])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "prod_owner" in str(excinfo.value)
+    assert "ADMIN" in str(excinfo.value)
+
+
+def test_role_verification_fails_closed_when_membership_query_fails():
+    conn = _FakePGConnection(membership_error=True)
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "pg_auth_members" in str(excinfo.value)
+    assert conn.commits == 0
+
+
+def test_role_verification_rejects_column_write_privilege():
+    conn = _FakePGConnection(
+        column_rows=[("public", "provenance", "checksum", "INSERT")]
+    )
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "INSERT" in str(excinfo.value)
+    assert "provenance.checksum" in str(excinfo.value)
+
+
+def test_role_verification_rejects_schema_create():
+    conn = _FakePGConnection(schema_rows=[("public",)])
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "CREATE" in str(excinfo.value)
+
+
+def test_role_verification_rejects_database_create():
+    conn = _FakePGConnection(database_create=True)
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "database:CREATE" in str(excinfo.value)
+
+
+def test_role_verification_rejects_transaction_not_read_only():
+    conn = _FakePGConnection(read_only="off")
+    with pytest.raises(ReadOnlyDatabaseRoleError) as excinfo:
+        verify_read_only_database_role("postgresql://ro.example/db", connection=conn)
+    assert "transaction_read_only" in str(excinfo.value)
+    assert conn.commits == 1
+
+
+def test_role_verification_rejects_non_postgresql_url():
+    with pytest.raises(ReadOnlyDatabaseRoleError):
+        verify_read_only_database_role("sqlite:///local.db")
+
+
+def test_role_verification_rejects_missing_url():
+    with pytest.raises(ReadOnlyDatabaseRoleError):
+        verify_read_only_database_role("")
+
+
+def test_role_verification_rejects_connection_failure(monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    def _boom(url):
+        raise RuntimeError("could not connect")
+
+    monkeypatch.setattr(mod, "_database_connection", _boom)
+    with pytest.raises(ReadOnlyDatabaseRoleError):
+        verify_read_only_database_role("postgresql://ro.example/db")
+
+
+def test_role_verification_accepts_restricted_role():
+    conn = _FakePGConnection()
+    result = verify_read_only_database_role(
+        "postgresql://ro.example/db", connection=conn
+    )
+    assert result["database_role"] == "sec_archive_verify_ro"
+    assert result["database_role_verified"] is True
+    assert result["database_role_restricted_permissions"] is True
+    assert result["postgres_transaction_read_only_verified"] is True
+    assert result["database_role_memberships_verified"] is True
+    assert any(
+        "from pg_auth_members" in sql.lower() for sql in conn.statements
+    )
+    assert result["database_role_objects_checked"] == 7
+    assert "ro.example" not in json.dumps(result)
+    assert "postgresql://" not in json.dumps(result)
+
+
+def test_main_aborts_when_role_verification_fails(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    calls = []
+
+    def _fake_role_check(url, *a, **k):
+        calls.append(url)
+        raise ReadOnlyDatabaseRoleError("Role has forbidden attributes: rolsuper.")
+
+    def _backend():
+        raise AssertionError("archive backend must not be built on role failure")
+
+    monkeypatch.setattr(mod, "verify_read_only_database_role", _fake_role_check)
+    monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", _backend)
+    for key, value in _complete_preflight_env().items():
+        monkeypatch.setenv(key, value)
+
+    rc = mod.main(
+        [
+            "--skip-ticker-universe",
+            "--periods",
+            "2024-Q1",
+            "--json-output",
+            str(tmp_path / "report.json"),
+        ]
+    )
+    assert rc == 1
+    assert calls == ["postgresql://readonly.example/db"]
+    assert not (tmp_path / "report.json").exists()
+
+
+def test_main_role_check_uses_database_read_only_url(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    seen = []
+
+    def _fake_role_check(url, *a, **k):
+        seen.append(url)
+        raise ReadOnlyDatabaseRoleError("stop after URL capture")
+
+    monkeypatch.setattr(mod, "verify_read_only_database_role", _fake_role_check)
+    env = _complete_preflight_env()
+    env["DATABASE_READ_ONLY_URL"] = "postgresql://ro-only.example/db"
+    env["DATABASE_URL"] = "postgresql://ro-only.example/db"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    rc = mod.main(
+        ["--skip-ticker-universe", "--periods", "2024-Q1", "--json-output", str(tmp_path / "r.json")]
+    )
+    assert rc == 1
+    assert seen == ["postgresql://ro-only.example/db"]
+
+
+def test_main_never_falls_back_to_database_url(tmp_path, monkeypatch):
+    import scripts.verify_r2_readonly as mod
+
+    env = _complete_preflight_env()
+    env["DATABASE_READ_ONLY_URL"] = "postgresql://ro-only.example/db"
+    env["DATABASE_URL"] = "postgresql://write.example/db"
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(tmp_path / "r.json")])
+    assert rc == 1
+    assert not (tmp_path / "r.json").exists()
+
+
+def test_workflow_requires_read_only_secrets_and_has_no_write_fallback():
+    workflow = Path(".github/workflows/r2-readonly-verification.yml").read_text()
+    assert "secrets.R2_READ_ONLY_ACCESS_KEY_ID" in workflow
+    assert "secrets.R2_READ_ONLY_SECRET_ACCESS_KEY" in workflow
+    assert "secrets.DATABASE_READ_ONLY_URL" in workflow
+    assert "secrets.R2_ACCESS_KEY_ID" not in workflow
+    assert "secrets.R2_SECRET_ACCESS_KEY" not in workflow
+    assert "secrets.DATABASE_URL }}" not in workflow
+    assert "write_capable_fallback" not in workflow

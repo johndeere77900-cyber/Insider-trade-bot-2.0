@@ -8,6 +8,14 @@ name: R2 Read-Only Archive Verification
 #   blocks every write-capable operation (put, delete, client access).
 # - No R2 PUT, DELETE, overwrite, lifecycle, retention or bucket-lock change.
 # - No Neon write, migration or DDL. The database is used with SELECT only.
+# - Before any archive read, the job proves the database role is
+#   sec_archive_verify_ro, is not superuser, cannot create roles or databases,
+#   cannot bypass RLS, holds no INSERT, UPDATE, DELETE, TRUNCATE or schema
+#   CREATE privilege, and has transaction_read_only ON. Any failed check aborts
+#   the job.
+# - Requires the dedicated read-only secrets R2_READ_ONLY_ACCESS_KEY_ID,
+#   R2_READ_ONLY_SECRET_ACCESS_KEY and DATABASE_READ_ONLY_URL. There is no
+#   fallback to write-capable R2 or database credentials.
 # - No secret value is printed. The report contains period, object key,
 #   manifest identity, checksum result, ZIP result and outcome only.
 # - Any manifest, checksum, size, ZIP or provenance mismatch fails the job.
@@ -50,6 +58,32 @@ jobs:
         env:
           CONFIRM_READ_ONLY: ${{ inputs.confirm_read_only }}
 
+      - name: Require read-only secrets
+        run: |
+          set -eu
+          missing=0
+          if [ -z "${R2_RO_KEY:-}" ]; then
+            echo "::error::R2_READ_ONLY_ACCESS_KEY_ID secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_RO_SECRET:-}" ]; then
+            echo "::error::R2_READ_ONLY_SECRET_ACCESS_KEY secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${DB_RO_URL:-}" ]; then
+            echo "::error::DATABASE_READ_ONLY_URL secret is missing or empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Required read-only secrets are missing. Failing before any archive or database access."
+            exit 1
+          fi
+          echo "PASS: required read-only secrets are present."
+        env:
+          R2_RO_KEY: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_RO_SECRET: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          DB_RO_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -66,70 +100,45 @@ jobs:
       - name: Prove the read-only archive guard blocks write operations
         run: python scripts/verify_r2_readonly.py --self-check
 
-      - name: Resolve R2 credentials as a paired read-only credential
+      - name: Configure the read-only R2 credential pair
         run: |
           set -eu
           ro_key="${R2_RO_KEY:-}"
           ro_secret="${R2_RO_SECRET:-}"
-          fb_key="${R2_FB_KEY:-}"
-          fb_secret="${R2_FB_SECRET:-}"
-          if [ -n "$ro_key" ] && [ -n "$ro_secret" ]; then
-            echo "R2_READ_ONLY_ACCESS_KEY_ID=$ro_key" >> "$GITHUB_ENV"
-            echo "R2_READ_ONLY_SECRET_ACCESS_KEY=$ro_secret" >> "$GITHUB_ENV"
-            echo "R2_CREDENTIAL_MODE=configured_read_only_credential_pair" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=$ro_key" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=$ro_secret" >> "$GITHUB_ENV"
-            echo "R2_READ_ONLY_PAIR=complete" >> "$GITHUB_ENV"
-            echo "PASS: complete read-only R2 credential pair configured."
-          elif [ -z "$ro_key" ] && [ -z "$ro_secret" ]; then
-            if [ -z "$fb_key" ] || [ -z "$fb_secret" ]; then
-              echo "::warning::No R2 credentials configured; R2 access will be reported as unavailable."
-            fi
-            echo "R2_ACCESS_KEY_ID=$fb_key" >> "$GITHUB_ENV"
-            echo "R2_SECRET_ACCESS_KEY=$fb_secret" >> "$GITHUB_ENV"
-            echo "R2_CREDENTIAL_MODE=write_capable_fallback" >> "$GITHUB_ENV"
-            echo "AWS_ACCESS_KEY_ID=$fb_key" >> "$GITHUB_ENV"
-            echo "AWS_SECRET_ACCESS_KEY=$fb_secret" >> "$GITHUB_ENV"
-            echo "R2_READ_ONLY_PAIR=none" >> "$GITHUB_ENV"
-            echo "::warning::No complete read-only R2 credential pair is configured; using the existing write-capable credential. Infrastructure-enforced read-only is not in effect."
-          else
-            echo "::error::Exactly one read-only R2 credential is configured; read-only credentials must be provided as a complete pair."
+          if [ -z "$ro_key" ] || [ -z "$ro_secret" ]; then
+            echo "::error::A complete read-only R2 credential pair is required. Write-capable fallback credentials are not allowed."
             exit 1
           fi
+          {
+            echo "R2_READ_ONLY_ACCESS_KEY_ID=$ro_key"
+            echo "R2_READ_ONLY_SECRET_ACCESS_KEY=$ro_secret"
+            echo "AWS_ACCESS_KEY_ID=$ro_key"
+            echo "AWS_SECRET_ACCESS_KEY=$ro_secret"
+            echo "R2_CREDENTIAL_MODE=configured_read_only_credential_pair"
+            echo "R2_READ_ONLY_PAIR=complete"
+          } >> "$GITHUB_ENV"
+          echo "PASS: complete read-only R2 credential pair configured."
         env:
           R2_RO_KEY: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
           R2_RO_SECRET: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
-          R2_FB_KEY: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_FB_SECRET: ${{ secrets.R2_SECRET_ACCESS_KEY }}
 
-      - name: Resolve and preflight database URL
+      - name: Preflight the read-only database URL
         run: |
           set -eu
-          ro_url="${DB_RO_URL:-}"
-          fb_url="${DB_FB_URL:-}"
-          if [ -n "$ro_url" ]; then
-            db_url="$ro_url"
-            db_mode="read_only_url"
-            db_source="DATABASE_READ_ONLY_URL"
-          elif [ -n "$fb_url" ]; then
-            db_url="$fb_url"
-            db_mode="fallback_url"
-            db_source="DATABASE_URL"
-          else
-            echo "::error::No database URL configured (neither DATABASE_READ_ONLY_URL nor DATABASE_URL)."
-            exit 1
-          fi
+          db_url="${DB_RO_URL:-}"
           if [ -z "$db_url" ]; then
-            echo "::error::Resolved database URL is empty."
+            echo "::error::DATABASE_READ_ONLY_URL secret is missing or empty."
             exit 1
           fi
-          echo "DATABASE_URL=$db_url" >> "$GITHUB_ENV"
-          echo "DATABASE_URL_MODE=$db_mode" >> "$GITHUB_ENV"
-          echo "DATABASE_URL_SOURCE=$db_source" >> "$GITHUB_ENV"
-          echo "PASS: non-empty database URL configured ($db_mode, source=$db_source)."
+          {
+            echo "DATABASE_READ_ONLY_URL=$db_url"
+            echo "DATABASE_URL=$db_url"
+            echo "DATABASE_URL_MODE=read_only_url"
+            echo "DATABASE_URL_SOURCE=DATABASE_READ_ONLY_URL"
+          } >> "$GITHUB_ENV"
+          echo "PASS: read-only database URL configured (source=DATABASE_READ_ONLY_URL)."
         env:
           DB_RO_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
-          DB_FB_URL: ${{ secrets.DATABASE_URL }}
 
       - name: Verify selected periods through the read-only archive path
         run: |

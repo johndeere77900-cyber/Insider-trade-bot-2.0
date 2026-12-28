@@ -357,6 +357,289 @@ def is_session_readonly(connection: Any, database_url: str = "") -> bool:
         return False
 
 
+class ReadOnlyDatabaseRoleError(RuntimeError):
+    """Raised when the database role is not provably read-only.
+
+    This error is fatal. A caller must abort, not continue with a warning.
+    """
+
+
+# The only database role allowed to run this verification.
+EXPECTED_READ_ONLY_ROLE = "sec_archive_verify_ro"
+
+# Privileges that would let the role change production data or schema.
+_BLOCKED_PRIVILEGES = ("INSERT", "UPDATE", "DELETE", "TRUNCATE")
+
+_NON_SYSTEM_SCHEMA_SQL = (
+    "n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "AND n.nspname NOT LIKE 'pg\\_%'"
+)
+
+_TABLE_PRIVILEGE_QUERY = f"""
+SELECT n.nspname, c.relname,
+       has_table_privilege(c.oid, 'INSERT') AS can_insert,
+       has_table_privilege(c.oid, 'UPDATE') AS can_update,
+       has_table_privilege(c.oid, 'DELETE') AS can_delete,
+       has_table_privilege(c.oid, 'TRUNCATE') AS can_truncate
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND {_NON_SYSTEM_SCHEMA_SQL}
+ORDER BY 1, 2
+"""
+
+_COLUMN_PRIVILEGE_QUERY = f"""
+SELECT n.nspname, c.relname, a.attname, p.priv
+FROM pg_attribute a
+JOIN pg_class c ON c.oid = a.attrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN (VALUES ('INSERT'), ('UPDATE')) AS p(priv)
+WHERE a.attnum > 0
+  AND NOT a.attisdropped
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND {_NON_SYSTEM_SCHEMA_SQL}
+  AND has_column_privilege(c.oid, a.attnum, p.priv)
+ORDER BY 1, 2, 3, 4
+"""
+
+_SCHEMA_CREATE_QUERY = f"""
+SELECT n.nspname
+FROM pg_namespace n
+WHERE {_NON_SYSTEM_SCHEMA_SQL}
+  AND has_schema_privilege(n.oid, 'CREATE')
+ORDER BY 1
+"""
+
+_DATABASE_CREATE_QUERY = (
+    "SELECT has_database_privilege(current_user, current_database(), 'CREATE')"
+)
+
+# Column names of the blocked table privileges, in query order.
+_TABLE_PRIVILEGE_COLUMNS = (
+    ("can_insert", "INSERT"),
+    ("can_update", "UPDATE"),
+    ("can_delete", "DELETE"),
+    ("can_truncate", "TRUNCATE"),
+)
+
+# Every membership of current_user is rejected: a member role can inherit the
+# granted role's privileges and can switch to it with SET ROLE.
+_ROLE_MEMBERSHIP_QUERY = """
+SELECT granted.rolname, membership.admin_option
+FROM pg_auth_members AS membership
+JOIN pg_roles AS granted ON granted.oid = membership.roleid
+JOIN pg_roles AS member ON member.oid = membership.member
+WHERE member.rolname = current_user
+ORDER BY 1
+"""
+
+
+def _fetch_scalar(connection: Any, sql: str) -> Any:
+    row = connection.execute(sql).fetchone()
+    if row is None:
+        return None
+    return _row_value(row, "", 0)
+
+
+def _fetch_current_user(connection: Any) -> str:
+    value = _fetch_scalar(connection, "SELECT current_user")
+    return str(value or "").strip()
+
+
+def _fetch_role_attributes(connection: Any) -> tuple[bool, bool, bool, bool]:
+    row = connection.execute(
+        "SELECT rolsuper, rolcreaterole, rolcreatedb, rolbypassrls "
+        "FROM pg_roles WHERE rolname = current_user"
+    ).fetchone()
+    if row is None:
+        raise ReadOnlyDatabaseRoleError(
+            "The current database role is not present in pg_roles."
+        )
+    return tuple(  # type: ignore[return-value]
+        bool(_row_value(row, name, index))
+        for index, name in enumerate(
+            ("rolsuper", "rolcreaterole", "rolcreatedb", "rolbypassrls")
+        )
+    )
+
+
+def _apply_and_verify_transaction_read_only(connection: Any) -> bool:
+    connection.execute("SET default_transaction_read_only = on")
+    connection.commit()
+    value = _fetch_scalar(connection, "SHOW transaction_read_only")
+    if str(value or "").strip().lower() != "on":
+        raise ReadOnlyDatabaseRoleError(
+            "transaction_read_only is not ON. The session is not read-only."
+        )
+    return True
+
+
+def _fetch_write_privileges(connection: Any) -> list[str]:
+    """Return every table or column write privilege held by the role."""
+
+    found: list[str] = []
+    for row in connection.execute(_TABLE_PRIVILEGE_QUERY).fetchall():
+        schema = str(_row_value(row, "nspname", 0) or "")
+        table = str(_row_value(row, "relname", 1) or "")
+        for index, (column, privilege) in enumerate(_TABLE_PRIVILEGE_COLUMNS, start=2):
+            if _row_value(row, column, index):
+                found.append(f"{schema}.{table}:{privilege}")
+    for row in connection.execute(_COLUMN_PRIVILEGE_QUERY).fetchall():
+        schema = str(_row_value(row, "nspname", 0) or "")
+        table = str(_row_value(row, "relname", 1) or "")
+        column = str(_row_value(row, "attname", 2) or "")
+        privilege = str(_row_value(row, "priv", 3) or "")
+        found.append(f"{schema}.{table}.{column}:{privilege}")
+    return sorted(set(found))
+
+
+def _fetch_create_privileges(connection: Any) -> list[str]:
+    """Return schema and database CREATE privileges held by the role."""
+
+    found: list[str] = []
+    for row in connection.execute(_SCHEMA_CREATE_QUERY).fetchall():
+        schema = str(_row_value(row, "nspname", 0) or "")
+        found.append(f"schema {schema}:CREATE")
+    if _fetch_scalar(connection, _DATABASE_CREATE_QUERY):
+        found.append("database:CREATE")
+    return found
+
+
+def _fetch_role_memberships(connection: Any) -> list[str]:
+    """Return memberships of the role that allow inheritance or SET ROLE."""
+
+    try:
+        rows = connection.execute(_ROLE_MEMBERSHIP_QUERY).fetchall()
+    except Exception as exc:
+        raise ReadOnlyDatabaseRoleError(
+            "Could not read role memberships from pg_auth_members: "
+            f"{type(exc).__name__}."
+        ) from None
+    found: list[str] = []
+    for row in rows:
+        granted = str(_row_value(row, "rolname", 0) or "unknown")
+        admin = bool(_row_value(row, "admin_option", 1))
+        suffix = ":ADMIN" if admin else ""
+        found.append(f"{granted}{suffix}")
+    return sorted(set(found))
+
+
+def _count_checked_objects(connection: Any) -> int:
+    row = connection.execute(
+        "SELECT count(*) FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f') "
+        f"AND {_NON_SYSTEM_SCHEMA_SQL}"
+    ).fetchone()
+    try:
+        return int(_row_value(row, "count", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def verify_read_only_database_role(
+    database_url: str, connection: Any = None
+) -> dict[str, Any]:
+    """Verify the database role is the expected restricted read-only role.
+
+    The connection is opened from ``database_url``, which the caller must take
+    from ``DATABASE_READ_ONLY_URL``. Any failed check raises
+    ``ReadOnlyDatabaseRoleError``: callers must abort. The returned mapping
+    holds non-secret verification metadata only.
+    """
+
+    url = str(database_url or "").strip()
+    if not url:
+        raise ReadOnlyDatabaseRoleError(
+            "DATABASE_READ_ONLY_URL is required for role verification."
+        )
+    if not _is_postgresql(url):
+        raise ReadOnlyDatabaseRoleError(
+            "Database role verification requires a PostgreSQL read-only URL."
+        )
+
+    owns_connection = connection is None
+    if owns_connection:
+        try:
+            connection = _database_connection(url)
+        except Exception as exc:
+            raise ReadOnlyDatabaseRoleError(
+                f"Could not connect to the read-only database: {type(exc).__name__}."
+            ) from None
+
+    try:
+        current_user = _fetch_current_user(connection)
+        if current_user != EXPECTED_READ_ONLY_ROLE:
+            raise ReadOnlyDatabaseRoleError(
+                f"current_user is '{current_user or 'unknown'}', not "
+                f"'{EXPECTED_READ_ONLY_ROLE}'."
+            )
+
+        superuser, create_role, create_db, bypass_rls = _fetch_role_attributes(
+            connection
+        )
+        blocked_attributes = [
+            name
+            for name, value in (
+                ("rolsuper", superuser),
+                ("rolcreaterole", create_role),
+                ("rolcreatedb", create_db),
+                ("rolbypassrls", bypass_rls),
+            )
+            if value
+        ]
+        if blocked_attributes:
+            raise ReadOnlyDatabaseRoleError(
+                "Role has forbidden attributes: "
+                + ", ".join(blocked_attributes)
+                + "."
+            )
+
+        memberships = _fetch_role_memberships(connection)
+        if memberships:
+            raise ReadOnlyDatabaseRoleError(
+                "Role is a member of another role, which permits inherited "
+                "privileges or SET ROLE: "
+                + ", ".join(memberships[:10])
+                + "."
+            )
+
+        write_privileges = _fetch_write_privileges(connection)
+        if write_privileges:
+            raise ReadOnlyDatabaseRoleError(
+                "Role holds write privileges: "
+                + ", ".join(write_privileges[:10])
+                + "."
+            )
+
+        create_privileges = _fetch_create_privileges(connection)
+        if create_privileges:
+            raise ReadOnlyDatabaseRoleError(
+                "Role can create schema objects: "
+                + ", ".join(create_privileges[:10])
+                + "."
+            )
+
+        _apply_and_verify_transaction_read_only(connection)
+        objects_checked = _count_checked_objects(connection)
+    finally:
+        if owns_connection:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    return {
+        "database_role": EXPECTED_READ_ONLY_ROLE,
+        "database_role_verified": True,
+        "database_role_restricted_permissions": True,
+        "database_role_objects_checked": objects_checked,
+        "database_role_privileges_checked": list(_BLOCKED_PRIVILEGES),
+        "database_role_memberships_verified": True,
+        "postgres_transaction_read_only_verified": True,
+    }
+
+
 def _row_value(row: Any, column: str, index: int) -> Any:
     try:
         from storage.repository import _row_value as _rv
@@ -662,13 +945,18 @@ def _norm_key(value):
     return str(value or "").strip()
 
 
+class ReadOnlyPreflightError(RuntimeError):
+    """Raised when fail-closed read-only preflight validation fails."""
+
+
 def resolve_r2_credential_mode(env=None, source=None):
     """Resolve the R2 credential mode from actual credential presence.
 
     Environment labels such as ``R2_CREDENTIAL_MODE`` or ``R2_READ_ONLY_PAIR``
     are never trusted as proof of credential availability or permissions.
-    Only the actual presence of a complete read-only credential pair or a
-    complete write-capable fallback pair is used.
+    Only the exact read-only credential pair is accepted. A complete legacy
+    write-capable pair is reported so callers can reject it; it is never
+    selected for a run.
 
     Returns one of: configured_read_only_credential_pair,
     write_capable_fallback, unavailable.
@@ -677,27 +965,94 @@ def resolve_r2_credential_mode(env=None, source=None):
     # Read-only credentials (never trust labels; require both halves).
     ro_key = _norm_key(s.get("R2_READ_ONLY_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     ro_secret = _norm_key(s.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
-    if not ro_key:
-        ro_key = _norm_key(s.get("R2_RO_KEY", "") if hasattr(s, "get") else "")
-    if not ro_secret:
-        ro_secret = _norm_key(s.get("R2_RO_SECRET", "") if hasattr(s, "get") else "")
+    if ro_key and ro_secret:
+        return "configured_read_only_credential_pair"
+    if ro_key or ro_secret:
+        return "unavailable"
 
-    # Fallback (write-capable) credentials.
+    # Legacy write-capable credentials. Detected only so preflight can reject
+    # them; they are never used as a fallback.
     fb_key = _norm_key(s.get("R2_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     fb_secret = _norm_key(s.get("R2_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
     if not fb_key:
         fb_key = _norm_key(s.get("AWS_ACCESS_KEY_ID", "") if hasattr(s, "get") else "")
     if not fb_secret:
         fb_secret = _norm_key(s.get("AWS_SECRET_ACCESS_KEY", "") if hasattr(s, "get") else "")
-
-    # Reject incomplete read-only pairs.
-    if ro_key or ro_secret:
-        if ro_key and ro_secret:
-            return "configured_read_only_credential_pair"
-        return "unavailable"
     if fb_key and fb_secret:
         return "write_capable_fallback"
     return "unavailable"
+
+
+def preflight_check(env=None, source=None) -> dict[str, str]:
+    """Fail-closed validation of read-only R2 and database configuration.
+
+    Returns only non-secret metadata. Secret values are never included in the
+    returned mapping or in any error message.
+    """
+    s = _source(env, source)
+
+    def _get(name: str) -> str:
+        return _norm_key(s.get(name, "") if hasattr(s, "get") else "")
+
+    ro_key = _get("R2_READ_ONLY_ACCESS_KEY_ID")
+    ro_secret = _get("R2_READ_ONLY_SECRET_ACCESS_KEY")
+    if not ro_key and not ro_secret:
+        raise ReadOnlyPreflightError(
+            "R2_READ_ONLY_ACCESS_KEY_ID and R2_READ_ONLY_SECRET_ACCESS_KEY "
+            "are required. Write-capable fallback credentials are not allowed."
+        )
+    if not ro_key:
+        raise ReadOnlyPreflightError("R2_READ_ONLY_ACCESS_KEY_ID is required.")
+    if not ro_secret:
+        raise ReadOnlyPreflightError(
+            "R2_READ_ONLY_SECRET_ACCESS_KEY is required."
+        )
+
+    # Reject legacy or AWS SDK credentials that do not match the read-only
+    # pair. A matching AWS SDK pair is allowed because the workflow maps the
+    # validated read-only pair into it.
+    for name in ("R2_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"):
+        value = _get(name)
+        if value and value != ro_key:
+            raise ReadOnlyPreflightError(
+                f"{name} does not match the read-only R2 credential. "
+                "Write-capable fallback credentials are not allowed."
+            )
+    for name in ("R2_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"):
+        value = _get(name)
+        if value and value != ro_secret:
+            raise ReadOnlyPreflightError(
+                f"{name} does not match the read-only R2 credential. "
+                "Write-capable fallback credentials are not allowed."
+            )
+
+    db_ro = _get("DATABASE_READ_ONLY_URL")
+    if not db_ro:
+        raise ReadOnlyPreflightError("DATABASE_READ_ONLY_URL is required.")
+    db_selected = _get("DATABASE_URL")
+    if db_selected and db_selected != db_ro:
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL does not match DATABASE_READ_ONLY_URL. "
+            "Fallback database URLs are not allowed."
+        )
+    db_source = _get("DATABASE_URL_SOURCE")
+    if db_source and db_source != "DATABASE_READ_ONLY_URL":
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL_SOURCE must be DATABASE_READ_ONLY_URL."
+        )
+
+    return {
+        "r2_credential_mode": "configured_read_only_credential_pair",
+        "database_url_mode": "read_only_url",
+        "database_url_source": "DATABASE_READ_ONLY_URL",
+    }
+
+
+# Compatibility aliases.
+preflight = preflight_check
+validate_preflight = preflight_check
+validate_readonly_preflight = preflight_check
+preflight_validate = preflight_check
 
 
 def resolve_database_url_mode(env=None, source=None):
@@ -803,6 +1158,32 @@ def main(args: list[str] | None = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        preflight_result = preflight_check()
+    except ReadOnlyPreflightError as exc:
+        print(f"ERROR: Read-only preflight failed: {exc}", file=sys.stderr)
+        return 1
+
+    # Map the validated read-only pair into the AWS SDK environment and use
+    # the read-only database URL exclusively. No fallback is accepted.
+    ro_key = os.environ.get("R2_READ_ONLY_ACCESS_KEY_ID", "").strip()
+    ro_secret = os.environ.get("R2_READ_ONLY_SECRET_ACCESS_KEY", "").strip()
+    db_ro = os.environ.get("DATABASE_READ_ONLY_URL", "").strip()
+    os.environ["AWS_ACCESS_KEY_ID"] = ro_key
+    os.environ["AWS_SECRET_ACCESS_KEY"] = ro_secret
+    os.environ["DATABASE_URL"] = db_ro
+
+    # Verify the database role before any archive or database read. A failed
+    # check aborts the run; it is never downgraded to a warning.
+    try:
+        role_result = verify_read_only_database_role(db_ro)
+    except ReadOnlyDatabaseRoleError as exc:
+        print(
+            f"ERROR: Read-only database role verification failed: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+
     from config.environment import load_environment
     from scripts.verify_ingestion import build_archive_backend
 
@@ -815,32 +1196,11 @@ def main(args: list[str] | None = None) -> int:
 
     guard = ReadOnlyArchive(backend)
 
-    r2_mode = resolve_r2_credential_mode()
-    db_mode = resolve_database_url_mode()
-    db_source = resolve_database_url_source()
+    r2_mode = preflight_result["r2_credential_mode"]
+    db_mode = preflight_result["database_url_mode"]
+    db_source = preflight_result["database_url_source"]
 
     _configured_pair = r2_mode == "configured_read_only_credential_pair"
-
-    # Best-effort verification of the PostgreSQL transaction read-only setting.
-    # This is reported separately from the configured database URL source and
-    # from any claim about database-role permissions, which this script never
-    # verifies.
-    postgres_transaction_read_only_verified = None
-    _db_url_for_session = os.environ.get("DATABASE_URL", "").strip()
-    if _db_url_for_session:
-        try:
-            _conn = _database_connection(_db_url_for_session)
-            try:
-                postgres_transaction_read_only_verified = bool(
-                    ensure_readonly_session(_conn, _db_url_for_session)
-                )
-            finally:
-                try:
-                    _conn.close()
-                except Exception:
-                    pass
-        except Exception:
-            postgres_transaction_read_only_verified = False
 
     report: dict[str, Any] = {
         "mode": "verification",
@@ -849,11 +1209,28 @@ def main(args: list[str] | None = None) -> int:
         "infrastructure_enforced_read_only": None if _configured_pair else False,
         "r2_credential_mode": r2_mode,
         "r2_read_only_pair": _configured_pair,
+        # R2 permissions are never claimed here. No write test is performed.
+        "r2_permissions_verified": False,
         "database_url_mode": db_mode,
         "database_url_source": db_source,
-        "database_role_permissions_verified": False,
-        "database_role_restricted_permissions": False,
-        "postgres_transaction_read_only_verified": postgres_transaction_read_only_verified,
+        # Database-role checks are verified against the live PostgreSQL role
+        # and are reported separately from the configured URL presence.
+        "database_role": role_result["database_role"],
+        "database_role_permissions_verified": role_result[
+            "database_role_verified"
+        ],
+        "database_role_restricted_permissions": role_result[
+            "database_role_restricted_permissions"
+        ],
+        "database_role_objects_checked": role_result[
+            "database_role_objects_checked"
+        ],
+        "postgres_transaction_read_only_verified": role_result[
+            "postgres_transaction_read_only_verified"
+        ],
+        "database_role_memberships_verified": role_result[
+            "database_role_memberships_verified"
+        ],
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "archive_backend": type(backend).__name__,
         "periods": [],
@@ -907,11 +1284,22 @@ def main(args: list[str] | None = None) -> int:
     print(f"Infrastructure perms verified:{report['infrastructure_permissions_verified']}")
     print(f"Database URL mode:            {db_mode}")
     print(f"Database URL source:          {db_source}")
+    print(f"R2 permissions verified:      {report['r2_permissions_verified']}")
+    print(
+        "Database role verified:       "
+        f"{report['database_role_permissions_verified']} "
+        f"(role={report['database_role']}, "
+        f"objects checked={report['database_role_objects_checked']})"
+    )
+    print(
+        "Role restricted permissions:  "
+        f"{report['database_role_restricted_permissions']} "
+        f"(denied: {', '.join(_BLOCKED_PRIVILEGES)}, schema CREATE)"
+    )
     print(
         "PostgreSQL transaction RO:    "
-        f"{postgres_transaction_read_only_verified}"
+        f"{report['postgres_transaction_read_only_verified']}"
     )
-    print("Database role permissions:    not verified (no claim made)")
     if r2_mode != "configured_read_only_credential_pair":
         print(
             "WARNING: No complete read-only R2 credential pair is configured; "
