@@ -17,6 +17,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -544,6 +545,7 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
     def __init__(self, base_path: str = "data/normalized_archive") -> None:
         self.base_path = os.path.abspath(base_path)
         os.makedirs(self.base_path, exist_ok=True)
+        self._publish_lock = threading.Lock()
 
     def _normalize_period(self, period: str) -> str:
         return _normalize_period(period)
@@ -618,15 +620,6 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
         calc_sha = _sha256_bytes(parquet_bytes)
         calc_size = len(parquet_bytes)
 
-        parquet_exists = os.path.exists(parquet_path)
-        manifest_exists = os.path.exists(manifest_path)
-
-        # Detect one-sided (partial) object state before any idempotency handling.
-        if parquet_exists != manifest_exists:
-            raise NormalizedArchiveIntegrityError(
-                f"Incomplete normalized archive pair for period '{norm_period}'."
-            )
-
         # Prepare incoming manifest copy with keys/checksums
         _incoming_dict = manifest.to_dict()
         _incoming_dict["parquet_object_key"] = f"{norm_period}.parquet"
@@ -634,89 +627,99 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
         _incoming_dict["parquet_size_bytes"] = calc_size
         incoming = NormalizedArchiveManifest.from_dict(_incoming_dict)
 
-        # Idempotency / conflict handling
-        if parquet_exists or manifest_exists:
-            existing_sha = None
-            if parquet_exists:
-                with open(parquet_path, "rb") as f:
-                    existing_bytes = f.read()
-                existing_sha = _sha256_bytes(existing_bytes)
-                if existing_sha != calc_sha:
-                    raise NormalizedArchiveExistsError(
-                        f"Normalized parquet for period '{norm_period}' already exists "
-                        f"with different SHA-256 ({existing_sha} vs {calc_sha})."
-                    )
-            existing_manifest = None
-            if manifest_exists:
-                with open(manifest_path, "r", encoding="utf-8") as f:
-                    existing_manifest = NormalizedArchiveManifest.from_dict(json.load(f))
-            if existing_manifest is not None:
-                _exist = {k: v for k, v in existing_manifest.to_dict().items() if k != "created_at"}
-                _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-                if _exist == _incoming:
-                    return existing_manifest
-                raise NormalizedArchiveExistsError(
-                    f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
-                )
-        # Stage locally first
-        stage_dir = tempfile.mkdtemp(prefix="normalized_stage_", dir=self.base_path)
-        stage_parquet = os.path.join(stage_dir, f"{norm_period}.parquet")
-        stage_manifest = os.path.join(stage_dir, f"{norm_period}.json")
-        try:
-            with open(stage_parquet, "wb") as f:
-                f.write(parquet_bytes)
-            # validate staged parquet
-            staged_table = pq.read_table(stage_parquet)
-            if staged_table.num_rows != incoming.row_count:
+        with self._publish_lock:
+            parquet_exists = os.path.exists(parquet_path)
+            manifest_exists = os.path.exists(manifest_path)
+
+            # Detect one-sided (partial) object state before any idempotency handling.
+            if parquet_exists != manifest_exists:
                 raise NormalizedArchiveIntegrityError(
-                    "Staged parquet row count does not match manifest."
+                    f"Incomplete normalized archive pair for period '{norm_period}'."
                 )
-            if not staged_table.schema.equals(NORMALIZED_PARQUET_SCHEMA):
-                raise NormalizedArchiveIntegrityError(
-                    "Staged parquet schema does not match expected schema."
-                )
-            with open(stage_manifest, "w", encoding="utf-8") as f:
-                json.dump(incoming.to_dict(), f, indent=2)
-            # no-clobber publish: never replace an existing final object
-            try:
-                os.link(stage_parquet, parquet_path)
-            except FileExistsError:
-                with open(parquet_path, "rb") as _f:
-                    _existing_bytes = _f.read()
-                if _sha256_bytes(_existing_bytes) != calc_sha:
+
+            # Idempotency / conflict handling
+            if parquet_exists or manifest_exists:
+                existing_sha = None
+                if parquet_exists:
+                    with open(parquet_path, "rb") as f:
+                        existing_bytes = f.read()
+                    existing_sha = _sha256_bytes(existing_bytes)
+                    if existing_sha != calc_sha:
+                        raise NormalizedArchiveExistsError(
+                            f"Normalized parquet for period '{norm_period}' already exists "
+                            f"with different SHA-256 ({existing_sha} vs {calc_sha})."
+                        )
+                existing_manifest = None
+                if manifest_exists:
+                    with open(manifest_path, "r", encoding="utf-8") as f:
+                        existing_manifest = NormalizedArchiveManifest.from_dict(json.load(f))
+                if existing_manifest is not None:
+                    _exist = {k: v for k, v in existing_manifest.to_dict().items() if k != "created_at"}
+                    _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
+                    if _exist == _incoming:
+                        return existing_manifest
                     raise NormalizedArchiveExistsError(
-                        f"Normalized parquet for period '{norm_period}' already exists "
-                        f"with different SHA-256."
+                        f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
                     )
+            # Stage locally first
+            stage_dir = tempfile.mkdtemp(prefix="normalized_stage_", dir=self.base_path)
+            stage_parquet = os.path.join(stage_dir, f"{norm_period}.parquet")
+            stage_manifest = os.path.join(stage_dir, f"{norm_period}.json")
             try:
-                os.link(stage_manifest, manifest_path)
-            except FileExistsError:
-                with open(manifest_path, "r", encoding="utf-8") as _f:
-                    _competing_manifest = NormalizedArchiveManifest.from_dict(json.load(_f))
-                _exist = {k: v for k, v in _competing_manifest.to_dict().items() if k != "created_at"}
-                _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-                if _exist == _incoming:
-                    return _competing_manifest
-                raise NormalizedArchiveExistsError(
-                    f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
-                )
-        except NormalizedArchiveIntegrityError:
-            raise
-        except Exception as exc:
-            raise NormalizedArchiveIntegrityError(f"Staged validation/publish failed: {exc}") from exc
-        finally:
-            for pth in (stage_parquet, stage_manifest):
+                with open(stage_parquet, "wb") as f:
+                    f.write(parquet_bytes)
+                # validate staged parquet
+                staged_table = pq.read_table(stage_parquet)
+                if staged_table.num_rows != incoming.row_count:
+                    raise NormalizedArchiveIntegrityError(
+                        "Staged parquet row count does not match manifest."
+                    )
+                if not staged_table.schema.equals(NORMALIZED_PARQUET_SCHEMA):
+                    raise NormalizedArchiveIntegrityError(
+                        "Staged parquet schema does not match expected schema."
+                    )
+                with open(stage_manifest, "w", encoding="utf-8") as f:
+                    json.dump(incoming.to_dict(), f, indent=2)
+                # no-clobber publish: never replace an existing final object
                 try:
-                    if os.path.exists(pth):
-                        os.remove(pth)
+                    os.link(stage_parquet, parquet_path)
+                except FileExistsError:
+                    with open(parquet_path, "rb") as _f:
+                        _existing_bytes = _f.read()
+                    if _sha256_bytes(_existing_bytes) != calc_sha:
+                        raise NormalizedArchiveExistsError(
+                            f"Normalized parquet for period '{norm_period}' already exists "
+                            f"with different SHA-256."
+                        )
+                try:
+                    os.link(stage_manifest, manifest_path)
+                except FileExistsError:
+                    with open(manifest_path, "r", encoding="utf-8") as _f:
+                        _competing_manifest = NormalizedArchiveManifest.from_dict(json.load(_f))
+                    _exist = {k: v for k, v in _competing_manifest.to_dict().items() if k != "created_at"}
+                    _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
+                    if _exist == _incoming:
+                        return _competing_manifest
+                    raise NormalizedArchiveExistsError(
+                        f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
+                    )
+            except NormalizedArchiveIntegrityError:
+                raise
+            except Exception as exc:
+                raise NormalizedArchiveIntegrityError(f"Staged validation/publish failed: {exc}") from exc
+            finally:
+                for pth in (stage_parquet, stage_manifest):
+                    try:
+                        if os.path.exists(pth):
+                            os.remove(pth)
+                    except OSError:
+                        pass
+                try:
+                    os.rmdir(stage_dir)
                 except OSError:
                     pass
-            try:
-                os.rmdir(stage_dir)
-            except OSError:
-                pass
 
-        return incoming
+            return incoming
 
 class S3NormalizedArchive(NormalizedArchiveInterface):
     """S3/R2 backend for normalized Parquet archives."""

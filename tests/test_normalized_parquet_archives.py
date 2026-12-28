@@ -822,23 +822,101 @@ def test_filesystem_concurrent_identical_publication(tmp_path):
     assert na.exists(_PERIOD) is True
 
 
-def test_filesystem_concurrent_conflicting_provenance(tmp_path):
-    from archive.normalized import NormalizedArchiveExistsError, NormalizedArchiveManifest
+def test_filesystem_controlled_identical_publication_interleaving(tmp_path, monkeypatch):
+    from archive.normalized import NormalizedArchiveIntegrityError
 
     _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
     na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
-    na.put(_PERIOD, parquet_bytes, manifest)
 
-    conflicting_dict = manifest.to_dict()
+    original_link = os.link
+    first_done = threading.Event()
+
+    def controlled_link(src, dst):
+        # Simulate a slow first (Parquet) publication to force overlap attempts.
+        result = original_link(src, dst)
+        # Identify Parquet link by destination suffix.
+        if str(dst).endswith(".parquet"):
+            first_done.set()
+            # Give the other publisher a chance to observe/attempt publication.
+            time.sleep(0.05)
+        return result
+
+    import time
+
+    monkeypatch.setattr("os.link", controlled_link)
+
+    barrier = threading.Barrier(4)
+    errors = []
+
+    def worker():
+        barrier.wait()
+        try:
+            na.put(_PERIOD, parquet_bytes, manifest)
+        except Exception as exc:
+            errors.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == [], errors
+    assert na.exists(_PERIOD) is True
+    # Readers never see a partially published archive as complete.
+    assert na.get_parquet(_PERIOD) == parquet_bytes
+    import hashlib
+
+    assert na.get_manifest(_PERIOD).parquet_sha256 == hashlib.sha256(parquet_bytes).hexdigest()
+
+
+def test_filesystem_concurrent_conflicting_provenance(tmp_path):
+    from archive.normalized import NormalizedArchiveExistsError, NormalizedArchiveManifest
+
+    _zip_bytes, _meta, parquet_bytes, manifest_a = _build_parquet_and_manifest(tmp_path)
+    conflicting_dict = manifest_a.to_dict()
     conflicting_dict["source_zip_sha256"] = "b" * 64
     conflicting_dict["parquet_object_key"] = f"{_PERIOD}.parquet"
     conflicting_dict["created_at"] = "2026-12-02T00:00:00+00:00"
-    conflicting_manifest = NormalizedArchiveManifest.from_dict(conflicting_dict)
+    manifest_b = NormalizedArchiveManifest.from_dict(conflicting_dict)
 
-    with pytest.raises(NormalizedArchiveExistsError):
-        na.put(_PERIOD, parquet_bytes, conflicting_manifest)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
 
-    assert na.get_manifest(_PERIOD).source_zip_sha256 == manifest.source_zip_sha256
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def worker(label, manifest):
+        barrier.wait()
+        try:
+            na.put(_PERIOD, parquet_bytes, manifest)
+            outcomes[label] = "ok"
+        except NormalizedArchiveExistsError:
+            outcomes[label] = "conflict"
+        except Exception as exc:  # pragma: no cover
+            outcomes[label] = type(exc).__name__
+
+    threads = [
+        threading.Thread(target=worker, args=("a", manifest_a)),
+        threading.Thread(target=worker, args=("b", manifest_b)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(outcomes.values()) == ["conflict", "ok"]
+    winning = na.get_manifest(_PERIOD)
+    assert winning.source_zip_sha256 in {
+        manifest_a.source_zip_sha256,
+        manifest_b.source_zip_sha256,
+    }
+    assert na.get_parquet(_PERIOD) == parquet_bytes
+    # The losing provenance did not overwrite the winner.
+    assert winning.source_zip_sha256 != (
+        manifest_b.source_zip_sha256
+        if outcomes["a"] == "ok"
+        else manifest_a.source_zip_sha256
+    )
 
 
 def test_filesystem_interruption_after_parquet_before_manifest(tmp_path):
@@ -857,6 +935,44 @@ def test_filesystem_interruption_after_parquet_before_manifest(tmp_path):
         na.get_parquet(_PERIOD)
     with pytest.raises(NormalizedArchiveIntegrityError):
         na.get_manifest(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.put(_PERIOD, parquet_bytes, manifest)
+
+
+def test_filesystem_real_interruption_after_parquet_before_manifest(tmp_path, monkeypatch):
+    from archive.normalized import NormalizedArchiveIntegrityError
+
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+
+    original_link = os.link
+    call_count = {"n": 0}
+
+    def failing_link(src, dst):
+        call_count["n"] += 1
+        # First link (Parquet) succeeds; second (manifest) fails.
+        if call_count["n"] == 2:
+            raise RuntimeError("injected interruption")
+        return original_link(src, dst)
+
+    monkeypatch.setattr("os.link", failing_link)
+
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.put(_PERIOD, parquet_bytes, manifest)
+
+    # Parquet landed, manifest did not.
+    assert os.path.exists(na._parquet_path(_PERIOD))
+    assert not os.path.exists(na._manifest_path(_PERIOD))
+    assert na.is_incomplete(_PERIOD) is True
+    assert na.exists(_PERIOD) is False
+
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        na.get_manifest(_PERIOD)
+
+    # Restore link and attempt repair; incomplete state must not be silently accepted.
+    monkeypatch.undo()
     with pytest.raises(NormalizedArchiveIntegrityError):
         na.put(_PERIOD, parquet_bytes, manifest)
 
@@ -975,3 +1091,222 @@ def test_retention_routing_three_years(tmp_path):
         db_url, za, "2023-Q3", "2023-Q3", reference_period=ref, retention_years=ry
     )
     assert any(r.ticker == "ARCHIVE" for r in r2_recs)
+
+
+def test_retention_routing_backend_calls(tmp_path, monkeypatch):
+    import research.research_data_access as rda
+
+    db_url = f"sqlite:///{tmp_path}/retention2.db"
+    initialize_database(db_url)
+
+    from archive.filesystem import FilesystemSECArchive
+
+    original_archive = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    normalized_archive = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+
+    # Completed Neon periods (inside retention window, including boundary)
+    with connect(db_url) as conn:
+        for period, ticker, accession, filing_date in [
+            ("2026-Q2", "NEON", "neon-1", "2026-05-10"),
+            ("2023-Q4", "BOUNDARY", "boundary-1", "2023-11-10"),
+        ]:
+            conn.execute(
+                "INSERT INTO ingestion_state (period, status, completed_at) VALUES (?, ?, ?)",
+                (period, "COMPLETED", "2026-01-01T00:00:00+00:00"),
+            )
+            conn.execute(
+                "INSERT INTO insider_transactions "
+                "(accession_number, issuer_cik, ticker, filing_date, source, record_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    accession,
+                    "0000320193",
+                    ticker,
+                    filing_date,
+                    "SEC",
+                    accession,
+                    "2026-01-01T00:00:00+00:00",
+                ),
+            )
+        conn.commit()
+
+    # Archived R2 period (outside retention window) with original SEC zip + normalized archive.
+    r2_period = "2023-Q3"
+    rows = [{"ticker": "ARCHIVE", "accession": f"acc-{r2_period}"}]
+    zip_bytes = _build_zip(rows)
+    meta = ArchiveMetadata(
+        period=r2_period,
+        source="SEC",
+        source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{r2_period}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    original_archive.put(r2_period, zip_bytes, meta)
+
+    # Build normalized archive with mandatory original provenance.
+    from archive.normalized import build_normalized_parquet, export_period_to_normalized_archive
+
+    na_meta = ArchiveMetadata(
+        period=r2_period,
+        source="SEC",
+        source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{r2_period}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    export_period_to_normalized_archive(
+        r2_period,
+        zip_bytes,
+        na_meta,
+        normalized_archive,
+        source_zip_object_key=f"{r2_period}.zip",
+        source_zip_sha256=na_meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+
+    # Instrumented proxies.
+    orig_calls = {}
+    norm_calls = {}
+
+    class OrigProxy:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def exists(self, period):
+            orig_calls.setdefault("exists", []).append(period)
+            return self.wrapped.exists(period)
+
+        def metadata(self, period):
+            orig_calls.setdefault("metadata", []).append(period)
+            return self.wrapped.metadata(period)
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+    class NormProxy:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+
+        def exists(self, period):
+            norm_calls.setdefault("exists", []).append(period)
+            return self.wrapped.exists(period)
+
+        def is_incomplete(self, period):
+            norm_calls.setdefault("is_incomplete", []).append(period)
+            return self.wrapped.is_incomplete(period)
+
+        def get_manifest(self, period):
+            norm_calls.setdefault("get_manifest", []).append(period)
+            return self.wrapped.get_manifest(period)
+
+        def get_parquet(self, period):
+            norm_calls.setdefault("get_parquet", []).append(period)
+            return self.wrapped.get_parquet(period)
+
+        def __getattr__(self, name):
+            return getattr(self.wrapped, name)
+
+    orig_proxy = OrigProxy(original_archive)
+    norm_proxy = NormProxy(normalized_archive)
+
+    db_calls = {"connect": 0}
+    real_connect = rda.connect
+
+    def counted_connect(*args, **kwargs):
+        db_calls["connect"] += 1
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(rda, "connect", counted_connect)
+
+    ref = "2026-Q3"
+    ry = 3
+
+    # 2026-Q2 reads from Neon: DB queried, archive not queried.
+    db_calls["connect"] = 0
+    orig_calls.clear()
+    norm_calls.clear()
+    before = db_calls["connect"]
+    recs = get_historical_transactions(
+        db_url,
+        orig_proxy,
+        "2026-Q2",
+        "2026-Q2",
+        reference_period=ref,
+        retention_years=ry,
+        normalized_archive_backend=norm_proxy,
+        prefer_normalized=True,
+    )
+    assert any(r.ticker == "NEON" for r in recs)
+    assert db_calls["connect"] > before
+    assert orig_calls.get("exists", []) == []
+    assert norm_calls.get("exists", []) == []
+    assert norm_calls.get("get_parquet", []) == []
+
+    # 2023-Q4 inclusive boundary reads from Neon.
+    db_calls["connect"] = 0
+    orig_calls.clear()
+    norm_calls.clear()
+    before = db_calls["connect"]
+    recs = get_historical_transactions(
+        db_url,
+        orig_proxy,
+        "2023-Q4",
+        "2023-Q4",
+        reference_period=ref,
+        retention_years=ry,
+        normalized_archive_backend=norm_proxy,
+        prefer_normalized=True,
+    )
+    assert any(r.ticker == "BOUNDARY" for r in recs)
+    assert db_calls["connect"] > before
+    assert orig_calls.get("exists", []) == []
+    assert norm_calls.get("exists", []) == []
+    assert norm_calls.get("get_parquet", []) == []
+
+    # 2023-Q3 reads from R2 via normalized Parquet with original SEC manifest verification.
+    db_calls["connect"] = 0
+    orig_calls.clear()
+    norm_calls.clear()
+    recs = get_historical_transactions(
+        db_url,
+        orig_proxy,
+        "2023-Q3",
+        "2023-Q3",
+        reference_period=ref,
+        retention_years=ry,
+        normalized_archive_backend=norm_proxy,
+        prefer_normalized=True,
+        source_archive_backend=orig_proxy,
+    )
+    assert any(r.ticker == "ARCHIVE" for r in recs)
+    assert db_calls["connect"] == 0
+    assert r2_period in orig_calls.get("exists", [])
+    assert r2_period in orig_calls.get("metadata", [])
+    assert r2_period in norm_calls.get("exists", [])
+    assert r2_period in norm_calls.get("is_incomplete", [])
+    assert r2_period in norm_calls.get("get_manifest", [])
+    assert r2_period in norm_calls.get("get_parquet", [])
+
+    # 2022-Q4 missing from both fails closed.
+    orig_calls.clear()
+    norm_calls.clear()
+    db_calls["connect"] = 0
+    with pytest.raises(rda.PeriodNotFoundError):
+        get_historical_transactions(
+            db_url,
+            orig_proxy,
+            "2022-Q4",
+            "2022-Q4",
+            reference_period=ref,
+            retention_years=ry,
+            normalized_archive_backend=norm_proxy,
+            prefer_normalized=True,
+            source_archive_backend=orig_proxy,
+        )
+    assert db_calls["connect"] == 0
