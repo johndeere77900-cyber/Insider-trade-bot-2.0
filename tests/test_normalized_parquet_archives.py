@@ -1310,3 +1310,164 @@ def test_retention_routing_backend_calls(tmp_path, monkeypatch):
             source_archive_backend=orig_proxy,
         )
     assert db_calls["connect"] == 0
+
+
+# ---------------------------------------------------------------------------
+# S3/R2 normalized publication recovery tests
+# ---------------------------------------------------------------------------
+
+def test_s3_first_upload_failure(tmp_path, monkeypatch):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+
+    original_put = client.put_object
+    calls = {"n": 0}
+
+    def failing_put(Bucket, Key, Body, IfNoneMatch=None):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("upload failed")
+        return original_put(Bucket, Key, Body, IfNoneMatch=IfNoneMatch)
+
+    monkeypatch.setattr(client, "put_object", failing_put)
+
+    with pytest.raises(Exception):
+        backend.put(_PERIOD, parquet_bytes, manifest)
+
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    manifest_key = f"sec-archives/normalized/{_PERIOD}.json"
+    assert parquet_key not in client.store
+    assert manifest_key not in client.store
+    assert backend.exists(_PERIOD) is False
+
+
+def test_s3_second_upload_failure(tmp_path, monkeypatch):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive, NormalizedArchiveIntegrityError
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+
+    original_put = client.put_object
+    calls = {"n": 0}
+
+    def failing_put(Bucket, Key, Body, IfNoneMatch=None):
+        calls["n"] += 1
+        # First upload (parquet) succeeds; second (manifest) fails.
+        if calls["n"] == 2:
+            raise RuntimeError("manifest upload failed")
+        return original_put(Bucket, Key, Body, IfNoneMatch=IfNoneMatch)
+
+    monkeypatch.setattr(client, "put_object", failing_put)
+
+    with pytest.raises(Exception):
+        backend.put(_PERIOD, parquet_bytes, manifest)
+
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    manifest_key = f"sec-archives/normalized/{_PERIOD}.json"
+    assert parquet_key in client.store
+    assert manifest_key not in client.store
+    assert backend.is_incomplete(_PERIOD) is True
+    assert backend.exists(_PERIOD) is False
+
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        backend.get_parquet(_PERIOD)
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        backend.get_manifest(_PERIOD)
+
+    # Normal writes must still reject the incomplete pair.
+    with pytest.raises(NormalizedArchiveIntegrityError):
+        backend.put(_PERIOD, parquet_bytes, manifest)
+
+
+def test_s3_safe_retry_recovery(tmp_path):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    # Simulate successful parquet upload followed by failed manifest upload.
+    client.store[parquet_key] = bytes(parquet_bytes)
+
+    assert backend.is_incomplete(_PERIOD) is True
+    assert backend.exists(_PERIOD) is False
+
+    recovered = backend.recover(_PERIOD, parquet_bytes, manifest)
+    assert backend.exists(_PERIOD) is True
+    assert backend.is_incomplete(_PERIOD) is False
+    assert backend.get_parquet(_PERIOD) == parquet_bytes
+    assert recovered.parquet_sha256 == __import__("hashlib").sha256(parquet_bytes).hexdigest()
+
+    # Idempotent recovery returns the same completed archive.
+    recovered2 = backend.recover(_PERIOD, parquet_bytes, manifest)
+    assert recovered2.parquet_sha256 == recovered.parquet_sha256
+
+
+def test_s3_conflicting_existing_manifest(tmp_path):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive, NormalizedArchiveExistsError
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    manifest_key = f"sec-archives/normalized/{_PERIOD}.json"
+    client.store[parquet_key] = bytes(parquet_bytes)
+
+    conflicting_dict = manifest.to_dict()
+    conflicting_dict["source_zip_sha256"] = "b" * 64
+    conflicting_dict["parquet_object_key"] = parquet_key
+    conflicting_dict["created_at"] = "2026-12-02T00:00:00+00:00"
+    from archive.normalized import NormalizedArchiveManifest
+    conflicting_manifest = NormalizedArchiveManifest.from_dict(conflicting_dict)
+    client.store[manifest_key] = json.dumps(conflicting_manifest.to_dict(), indent=2).encode("utf-8")
+
+    with pytest.raises(NormalizedArchiveExistsError):
+        backend.recover(_PERIOD, parquet_bytes, manifest)
+
+    # Conflicting manifest must remain unchanged.
+    stored = json.loads(client.store[manifest_key].decode("utf-8"))
+    assert stored["source_zip_sha256"] == "b" * 64
+
+
+def test_s3_concurrent_competing_recovery(tmp_path):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive, NormalizedArchiveExistsError
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    _zip_bytes, _meta, parquet_bytes, manifest = _build_parquet_and_manifest(tmp_path)
+
+    parquet_key = f"sec-archives/normalized/{_PERIOD}.parquet"
+    client.store[parquet_key] = bytes(parquet_bytes)
+
+    conflicting_dict = manifest.to_dict()
+    conflicting_dict["source_zip_sha256"] = "c" * 64
+    conflicting_dict["parquet_object_key"] = parquet_key
+    conflicting_dict["created_at"] = "2026-12-02T00:00:00+00:00"
+    from archive.normalized import NormalizedArchiveManifest
+    conflicting_manifest = NormalizedArchiveManifest.from_dict(conflicting_dict)
+
+    barrier = threading.Barrier(2)
+    outcomes = {}
+
+    def worker(label, man):
+        barrier.wait()
+        try:
+            backend.recover(_PERIOD, parquet_bytes, man)
+            outcomes[label] = "ok"
+        except NormalizedArchiveExistsError:
+            outcomes[label] = "conflict"
+        except Exception as exc:  # pragma: no cover
+            outcomes[label] = type(exc).__name__
+
+    threads = [
+        threading.Thread(target=worker, args=("a", manifest)),
+        threading.Thread(target=worker, args=("b", conflicting_manifest)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert sorted(outcomes.values()) == ["conflict", "ok"]
+    assert backend.exists(_PERIOD) is True
