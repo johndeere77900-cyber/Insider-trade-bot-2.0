@@ -50,6 +50,21 @@ def get_archive_backend(
         raise ValueError(f"Unsupported archive backend type: '{backend_type}'")
 
 
+from archive.normalized import (
+    FilesystemNormalizedArchive,
+    NormalizedArchiveError,
+    NormalizedArchiveExistsError,
+    NormalizedArchiveIntegrityError,
+    NormalizedArchiveInterface,
+    NormalizedArchiveManifest,
+    NormalizedArchiveNotFoundError,
+    S3NormalizedArchive,
+    get_archive_backend_normalized,
+    build_normalized_parquet,
+    export_period_to_normalized_archive,
+    load_verified_normalized_archive_payload,
+)
+
 __all__ = [
     "ArchiveMetadata",
     "ArchiveError",
@@ -62,4 +77,16 @@ __all__ = [
     "get_archive_backend",
     "validate_zip_bytes_for_recovery",
     "validate_zip_file_for_acquisition",
+    "FilesystemNormalizedArchive",
+    "NormalizedArchiveError",
+    "NormalizedArchiveExistsError",
+    "NormalizedArchiveIntegrityError",
+    "NormalizedArchiveInterface",
+    "NormalizedArchiveManifest",
+    "NormalizedArchiveNotFoundError",
+    "S3NormalizedArchive",
+    "get_archive_backend_normalized",
+    "build_normalized_parquet",
+    "export_period_to_normalized_archive",
+    "load_verified_normalized_archive_payload",
 ]
