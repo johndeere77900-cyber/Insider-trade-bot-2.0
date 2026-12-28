@@ -18,6 +18,14 @@ from archive.interface import (
     validate_manifest_for_recovery,
     validate_zip_bytes_for_recovery,
 )
+try:
+    from archive.normalized import (
+        NormalizedArchiveIntegrityError,
+        load_verified_normalized_archive_payload,
+    )
+except Exception:  # pragma: no cover
+    NormalizedArchiveIntegrityError = Exception
+    load_verified_normalized_archive_payload = None
 from data.acquisition_state import AcquisitionStateManager
 from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,
@@ -212,11 +220,14 @@ def resolve_period_storage_location(
     """
     norm_period = AcquisitionStateManager.normalize_period(period)
 
-    within_retention = AcquisitionStateManager.is_within_operational_retention(
-        norm_period,
-        reference_period=reference_period,
-        retention_years=retention_years,
-    )
+    try:
+        within_retention = AcquisitionStateManager.is_within_operational_retention(
+            norm_period,
+            reference_period=reference_period,
+            retention_years=retention_years,
+        )
+    except ValueError:
+        within_retention = False
 
     is_neon_completed = False
     if within_retention:
@@ -477,6 +488,13 @@ def get_historical_transactions(
     limit: Optional[int] = None,
     reference_period: Optional[str] = None,
     retention_years: int = 3,
+    normalized_archive_backend: Any = None,
+    prefer_normalized: bool = True,
+    normalized_only: bool = False,
+    source_archive_backend: Any = None,
+    original_archive_backend: Any = None,
+    source_manifest: Any = None,
+    original_manifest: Any = None,
 ) -> List[NormalizedBulkTransaction]:
     """
     Retrieve historical SEC transactions across a range of periods [start_period, end_period].
@@ -484,15 +502,26 @@ def get_historical_transactions(
     period_tuples = AcquisitionStateManager.parse_period_range(start_period, end_period)
     periods = [p[2] for p in period_tuples]
 
+    effective_archive = archive_backend
+    if effective_archive is None and normalized_archive_backend is not None:
+        effective_archive = normalized_archive_backend
+
+    effective_source_archive = (
+        source_archive_backend
+        or original_archive_backend
+        or archive_backend
+    )
+
     location_map = {}
     missing_periods = []
     for period in periods:
         loc = resolve_period_storage_location(
             database_url,
-            archive_backend,
+            effective_archive,
             period,
             reference_period=reference_period,
             retention_years=retention_years,
+            initialize_state=False,
         )
         location_map[period] = loc
         if loc == "MISSING":
@@ -527,25 +556,63 @@ def get_historical_transactions(
             all_records.extend(period_records)
 
         elif loc == "R2":
-            manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
-            for raw_rec in parse_dataset_zip(
-                zip_bytes, source_url=manifest.source_url
-            ):
-                norm_tx = normalize_bulk_record(raw_rec)
-                val_res = validate_bulk_record(norm_tx)
-                if not val_res.is_valid:
-                    continue
+            used_normalized = False
+            if normalized_archive_backend is not None and prefer_normalized:
+                if normalized_archive_backend.is_incomplete(period):
+                    raise NormalizedArchiveIntegrityError(
+                        f"Incomplete normalized archive pair for period '{period}'."
+                    )
+                if normalized_archive_backend.exists(period):
+                    used_normalized = True
 
-                if t_set and (not norm_tx.ticker or norm_tx.ticker.upper() not in t_set):
-                    continue
-                if tc_set and (not norm_tx.transaction_code or norm_tx.transaction_code.upper() not in tc_set):
-                    continue
-                if ad_val and (not norm_tx.acquired_disposed or norm_tx.acquired_disposed.upper() != ad_val):
-                    continue
-                if ot_set and (not norm_tx.ownership_type or norm_tx.ownership_type.upper() not in ot_set):
-                    continue
+            if used_normalized:
+                n_manifest, _nb, n_records = load_verified_normalized_archive_payload(
+                    normalized_archive_backend,
+                    period,
+                    source_archive_backend=effective_source_archive,
+                    source_manifest=source_manifest,
+                    original_manifest=original_manifest,
+                )
+                for norm_tx in n_records:
+                    norm_tx.source_period = norm_tx.source_period or period
+                    val_res = validate_bulk_record(norm_tx)
+                    if not val_res.is_valid:
+                        continue
 
-                all_records.append(norm_tx)
+                    if t_set and (not norm_tx.ticker or norm_tx.ticker.upper() not in t_set):
+                        continue
+                    if tc_set and (not norm_tx.transaction_code or norm_tx.transaction_code.upper() not in tc_set):
+                        continue
+                    if ad_val and (not norm_tx.acquired_disposed or norm_tx.acquired_disposed.upper() != ad_val):
+                        continue
+                    if ot_set and (not norm_tx.ownership_type or norm_tx.ownership_type.upper() not in ot_set):
+                        continue
+
+                    all_records.append(norm_tx)
+            elif normalized_only:
+                raise PeriodNotFoundError(
+                    f"Normalized archive missing for period '{period}'."
+                )
+            else:
+                manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
+                for raw_rec in parse_dataset_zip(
+                    zip_bytes, source_url=manifest.source_url
+                ):
+                    norm_tx = normalize_bulk_record(raw_rec)
+                    val_res = validate_bulk_record(norm_tx)
+                    if not val_res.is_valid:
+                        continue
+
+                    if t_set and (not norm_tx.ticker or norm_tx.ticker.upper() not in t_set):
+                        continue
+                    if tc_set and (not norm_tx.transaction_code or norm_tx.transaction_code.upper() not in tc_set):
+                        continue
+                    if ad_val and (not norm_tx.acquired_disposed or norm_tx.acquired_disposed.upper() != ad_val):
+                        continue
+                    if ot_set and (not norm_tx.ownership_type or norm_tx.ownership_type.upper() not in ot_set):
+                        continue
+
+                    all_records.append(norm_tx)
 
     all_records.sort(key=lambda x: (x.transaction_date or "", x.filing_date or "", x.accession_number or ""))
 
@@ -553,6 +620,55 @@ def get_historical_transactions(
         return all_records[:limit]
 
     return all_records
+
+
+def get_normalized_historical_transactions(
+    database_url: str,
+    normalized_archive_backend: Any,
+    start_period: str,
+    end_period: str,
+    *,
+    tickers: Optional[Union[str, List[str]]] = None,
+    transaction_codes: Optional[Union[str, List[str]]] = None,
+    acquired_disposed: Optional[str] = None,
+    ownership_types: Optional[Union[str, List[str]]] = None,
+    limit: Optional[int] = None,
+    reference_period: Optional[str] = None,
+    retention_years: int = 3,
+    source_archive_backend: Any = None,
+    original_archive_backend: Any = None,
+    source_manifest: Any = None,
+    original_manifest: Any = None,
+) -> List[NormalizedBulkTransaction]:
+    """Retrieve historical transactions using only normalized Parquet archives."""
+    return get_historical_transactions(
+        database_url,
+        None,
+        start_period,
+        end_period,
+        tickers=tickers,
+        transaction_codes=transaction_codes,
+        acquired_disposed=acquired_disposed,
+        ownership_types=ownership_types,
+        limit=limit,
+        reference_period=reference_period,
+        retention_years=retention_years,
+        normalized_archive_backend=normalized_archive_backend,
+        prefer_normalized=True,
+        normalized_only=True,
+        source_archive_backend=source_archive_backend,
+        original_archive_backend=original_archive_backend,
+        source_manifest=source_manifest,
+        original_manifest=original_manifest,
+    )
+
+
+def get_historical_transactions_from_normalized(*args, **kwargs):
+    return get_normalized_historical_transactions(*args, **kwargs)
+
+
+def load_verified_normalized_payload(normalized_archive_backend, period, *args, **kwargs):
+    return load_verified_normalized_archive_payload(normalized_archive_backend, period, *args, **kwargs)
 
 
 def get_market_prices_for_ticker(

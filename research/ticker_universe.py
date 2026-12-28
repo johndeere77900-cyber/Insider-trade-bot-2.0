@@ -46,7 +46,12 @@ from research.research_data_access import (
     PeriodNotFoundError,
     _quarter_date_range,
     load_verified_archive_payload,
+    load_verified_normalized_archive_payload,
     resolve_period_storage_location,
+)
+from archive.normalized import (
+    NormalizedArchiveIntegrityError,
+    NormalizedArchiveNotFoundError,
 )
 
 
@@ -240,12 +245,34 @@ def _query_neon_null_filing_date_rows(
 def _query_archive_period_rows(
     archive_backend: Any,
     period: str,
+    *,
+    normalized_archive_backend: Any = None,
 ) -> list[tuple[Any, Any, Any, Any]]:
     """Read candidate rows for one historical quarter from the verified R2 archive."""
+    if normalized_archive_backend is not None:
+        if normalized_archive_backend.is_incomplete(period):
+            raise NormalizedArchiveIntegrityError(
+                f"Incomplete normalized archive pair for period '{period}'."
+            )
+        if normalized_archive_backend.exists(period):
+            n_manifest, _nb, n_records = load_verified_normalized_archive_payload(
+                normalized_archive_backend, period, source_archive_backend=archive_backend
+            )
+            rows: list[tuple[Any, Any, Any, Any]] = []
+            for transaction in n_records:
+                rows.append(
+                    (
+                        transaction.ticker,
+                        transaction.filing_date,
+                        transaction.transaction_date,
+                        transaction.record_hash,
+                    )
+                )
+            return rows
     manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
     source_url = manifest.source_url or _SOURCE_URL_DEFAULT
 
-    rows: list[tuple[Any, Any, Any, Any]] = []
+    rows = []
     for raw_record in parse_dataset_zip(zip_bytes, source_url=source_url):
         transaction = normalize_bulk_record(raw_record)
         rows.append(
@@ -475,6 +502,7 @@ def get_ticker_universe(
     end_date: str | None = None,
     *,
     archive_backend: Any = None,
+    normalized_archive_backend: Any = None,
     reference_period: Optional[str] = None,
     retention_years: int = 3,
 ) -> TickerUniverseResult:
@@ -528,7 +556,11 @@ def get_ticker_universe(
           query. Eligible rows from all sources are deduplicated by
           ``record_hash``, so a record present more than once is counted once.
     """
-    use_archive = archive_backend is not None
+    if archive_backend is None and normalized_archive_backend is not None:
+        archive_backend = normalized_archive_backend
+    use_archive = archive_backend is not None or normalized_archive_backend is not None
+    if normalized_archive_backend is not None and archive_backend is None:
+        archive_backend = normalized_archive_backend
 
     if use_archive:
         if start_date is None or end_date is None:
@@ -583,7 +615,7 @@ def get_ticker_universe(
                 if location_map[period] == "NEON":
                     rows.extend(_query_neon_period_rows(database_url, period))
                 else:
-                    rows.extend(_query_archive_period_rows(archive_backend, period))
+                    rows.extend(_query_archive_period_rows(archive_backend, period, normalized_archive_backend=normalized_archive_backend))
                 continue
 
             # A quarter outside the requested window can still hold a matching
@@ -596,7 +628,7 @@ def get_ticker_universe(
                 retention_years,
             )
             if source == "R2":
-                rows.extend(_query_archive_period_rows(archive_backend, period))
+                rows.extend(_query_archive_period_rows(archive_backend, period, normalized_archive_backend=normalized_archive_backend))
             else:
                 rows.extend(_query_neon_period_rows(database_url, period))
 
