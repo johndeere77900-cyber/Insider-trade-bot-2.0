@@ -490,6 +490,14 @@ def test_diagnostic_workflow_does_not_mutate_production_data() -> None:
     assert "read-only" in text
 
 
+def test_diagnostic_workflow_uses_python_3_12() -> None:
+    """Diagnostic workflow must use Python 3.12 to match the verified test env."""
+    text = _workflow_text("agent-diagnostic.yml")
+
+    assert 'python-version: "3.12"' in text
+    assert 'python-version: "3.14"' not in text
+
+
 # ---------------------------------------------------------------------------
 # 5. Lean-storage validation must use isolated resources only
 # ---------------------------------------------------------------------------
