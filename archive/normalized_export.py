@@ -2,8 +2,8 @@
 
 This module discovers SEC periods from the authoritative original archive
 catalog, validates each source ZIP and manifest, builds deterministic
-normalized Parquet payloads without writing in dry-run mode, and produces a
-machine-readable JSON report plus a concise human-readable summary.
+normalized Parquet payloads, and produces a machine-readable JSON report plus
+a concise human-readable summary.
 """
 
 from __future__ import annotations
@@ -13,6 +13,17 @@ import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from archive import get_archive_backend, get_archive_backend_normalized
+from archive.normalized import (
+    NormalizedArchiveError,
+    NormalizedArchiveExistsError,
+    NormalizedArchiveIntegrityError,
+    build_normalized_parquet,
+    export_period_to_normalized_archive,
+    load_verified_normalized_archive_payload,
+)
+
 
 def _acquisition_state():
     from data.acquisition_state import AcquisitionStateManager
@@ -27,29 +38,7 @@ def _load_verified_archive_payload():
 
 
 def _load_verified_normalized_payload():
-    from archive.normalized import load_verified_normalized_archive_payload
-
     return load_verified_normalized_archive_payload
-
-# Import late to avoid circular imports with archive.normalized.
-def _normalized_imports():
-    from archive.normalized import (
-        NormalizedArchiveIntegrityError,
-        build_normalized_parquet,
-        export_period_to_normalized_archive,
-    )
-    return NormalizedArchiveIntegrityError, build_normalized_parquet, export_period_to_normalized_archive
-
-
-NormalizedArchiveIntegrityError = None
-build_normalized_parquet = None
-export_period_to_normalized_archive = None
-
-try:
-    from archive import get_archive_backend, get_archive_backend_normalized
-except Exception:  # pragma: no cover
-    get_archive_backend = None
-    get_archive_backend_normalized = None
 
 
 def _normalize_period(value: Any) -> str:
@@ -64,14 +53,11 @@ def _quarter_periods(start_period: str, end_period: str) -> List[str]:
 
 def _available_source_periods(archive_backend: Any) -> set[str]:
     if archive_backend is None or not hasattr(archive_backend, "list"):
-        return set()
-    try:
-        return {_normalize_period(period) for period in archive_backend.list()}
-    except Exception:
-        return set()
+        raise ValueError("Original archive backend is required for period discovery.")
+    return {_normalize_period(period) for period in archive_backend.list()}
 
 
-def _source_manifest_fields(manifest: Any) -> Tuple[str, str, str]:
+def _source_manifest_fields(manifest: Any) -> Tuple[str, str, str, int]:
     source_identity = str(
         getattr(manifest, "source_url", "")
         or getattr(manifest, "source_identity", "")
@@ -97,6 +83,59 @@ def _classify_build_error(exc: Exception) -> str:
     if "duplicate" in text:
         return "duplicate_records"
     return "failed"
+
+
+def _construct_backends_from_environment(dry_run: bool = False) -> Tuple[Any, Any]:
+    """Construct real source and normalized backends from configuration.
+
+    Backend construction failures propagate. No objects are written here.
+    """
+    from config.environment import load_environment
+
+    settings = load_environment()
+    source_kwargs: Dict[str, Any] = {}
+    if getattr(settings, "sec_archive_bucket", None):
+        source_kwargs["bucket"] = settings.sec_archive_bucket
+    if getattr(settings, "sec_archive_endpoint_url", None):
+        source_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
+    source_kwargs["region_name"] = (
+        os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
+    )
+    source_prefix = os.getenv("SEC_ARCHIVE_PREFIX")
+    if source_prefix is not None:
+        source_kwargs["prefix"] = source_prefix
+
+    source_backend = get_archive_backend(
+        backend_type=getattr(settings, "sec_archive_backend", "filesystem"),
+        archive_path=getattr(settings, "sec_archive_path", "data/archive"),
+        environment=getattr(settings, "environment", None),
+        **source_kwargs,
+    )
+
+    normalized_archive_path = os.getenv(
+        "SEC_NORMALIZED_ARCHIVE_PATH",
+        os.path.join(getattr(settings, "sec_archive_path", "data/archive"), "normalized"),
+    )
+    normalized_kwargs: Dict[str, Any] = {}
+    if getattr(settings, "sec_archive_bucket", None):
+        normalized_kwargs["bucket"] = settings.sec_archive_bucket
+    if getattr(settings, "sec_archive_endpoint_url", None):
+        normalized_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
+    normalized_kwargs["region_name"] = (
+        os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
+    )
+    normalized_prefix = os.getenv("SEC_NORMALIZED_ARCHIVE_PREFIX")
+    if normalized_prefix is not None:
+        normalized_kwargs["prefix"] = normalized_prefix
+
+    normalized_backend = get_archive_backend_normalized(
+        backend_type=getattr(settings, "sec_archive_backend", "filesystem"),
+        archive_path=normalized_archive_path,
+        environment=getattr(settings, "environment", None),
+        **normalized_kwargs,
+    )
+
+    return source_backend, normalized_backend
 
 
 def run_normalized_archive_export(
@@ -126,58 +165,19 @@ def run_normalized_archive_export(
     if archive_backend is None:
         archive_backend = source_archive_backend
 
-    # Optional backend construction from environment for CLI/production use.
-    if archive_backend is None and get_archive_backend is not None:
-        try:
-            import os
+    # Construct real backends from configuration in both dry-run and execute
+    # mode. Dry-run uses only read operations after construction.
+    if source_archive_backend is None and archive_backend is None:
+        constructed_source, constructed_normalized = _construct_backends_from_environment(dry_run)
+        archive_backend = constructed_source
+        source_archive_backend = constructed_source
+        if normalized_archive_backend is None:
+            normalized_archive_backend = constructed_normalized
+    elif normalized_archive_backend is None:
+        _, constructed_normalized = _construct_backends_from_environment(dry_run)
+        normalized_archive_backend = constructed_normalized
 
-            from config.environment import load_environment
-
-            settings = load_environment()
-            archive_kwargs = {}
-            if getattr(settings, "sec_archive_bucket", None):
-                archive_kwargs["bucket"] = settings.sec_archive_bucket
-            if getattr(settings, "sec_archive_endpoint_url", None):
-                archive_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
-            archive_kwargs["region_name"] = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
-            archive_backend = get_archive_backend(
-                backend_type=getattr(settings, "sec_archive_backend", "filesystem"),
-                archive_path=getattr(settings, "sec_archive_path", "data/archive"),
-                **archive_kwargs,
-            )
-            source_archive_backend = archive_backend
-        except Exception:
-            archive_backend = None
-            source_archive_backend = None
-
-    if normalized_archive_backend is None and get_archive_backend_normalized is not None and not dry_run:
-        try:
-            import os
-
-            from config.environment import load_environment
-
-            settings = load_environment()
-            archive_kwargs = {}
-            if getattr(settings, "sec_archive_bucket", None):
-                archive_kwargs["bucket"] = settings.sec_archive_bucket
-            if getattr(settings, "sec_archive_endpoint_url", None):
-                archive_kwargs["endpoint_url"] = settings.sec_archive_endpoint_url
-            archive_kwargs["region_name"] = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or "auto"
-            normalized_archive_backend = get_archive_backend_normalized(
-                backend_type=getattr(settings, "sec_archive_backend", "filesystem"),
-                archive_path=getattr(settings, "sec_archive_path", "data/normalized_archive"),
-                **archive_kwargs,
-            )
-        except Exception:
-            normalized_archive_backend = None
-
-    try:
-        _nai, _bnp, _epna = _normalized_imports()
-        globals()["NormalizedArchiveIntegrityError"] = _nai
-        globals()["build_normalized_parquet"] = _bnp
-        globals()["export_period_to_normalized_archive"] = _epna
-    except Exception:
-        pass
+    # Imported at module load; names are already available.
 
     candidate_periods = _quarter_periods(start_period, end_period)
     available_sources = _available_source_periods(archive_backend)
@@ -195,7 +195,9 @@ def run_normalized_archive_export(
             "status": "skipped",
             "row_count": None,
             "parquet_bytes": None,
+            "manifest_bytes": None,
             "estimated_parquet_bytes": None,
+            "estimated_manifest_bytes": None,
             "source_zip_sha256": None,
             "source_zip_size_bytes": None,
             "source_zip_object_key": None,
@@ -224,18 +226,12 @@ def run_normalized_archive_export(
             period_reports.append(report)
             continue
 
-        # Inspect normalized backend state.
+        # Inspect normalized backend state using read-only operations.
         normalized_exists = False
         normalized_incomplete = False
         if normalized_archive_backend is not None:
-            try:
-                normalized_exists = bool(normalized_archive_backend.exists(period))
-            except Exception as exc:
-                report["error"] = f"Normalized exists check failed: {exc}"
-            try:
-                normalized_incomplete = bool(normalized_archive_backend.is_incomplete(period))
-            except Exception:
-                normalized_incomplete = False
+            normalized_exists = bool(normalized_archive_backend.exists(period))
+            normalized_incomplete = bool(normalized_archive_backend.is_incomplete(period))
 
         report["normalized_exists"] = normalized_exists
         report["normalized_incomplete"] = normalized_incomplete
@@ -259,16 +255,20 @@ def run_normalized_archive_export(
                 report["status"] = "already_normalized"
                 report["row_count"] = int(getattr(n_manifest, "row_count", len(n_records)))
                 report["parquet_bytes"] = len(n_parquet)
+                report["manifest_bytes"] = len(
+                    json.dumps(n_manifest.to_dict(), indent=2).encode("utf-8")
+                )
                 report["estimated_parquet_bytes"] = 0
+                report["estimated_manifest_bytes"] = 0
                 period_reports.append(report)
                 continue
-            except Exception as exc:
+            except (NormalizedArchiveError, NormalizedArchiveIntegrityError, ValueError, OSError) as exc:
                 report["status"] = "conflict"
                 report["conflict_detail"] = str(exc)
                 period_reports.append(report)
                 continue
 
-        # Build normalized payload without writing (dry-run safe).
+        # Build normalized payload without writing.
         try:
             identity, zip_key, sha256, size = _source_manifest_fields(manifest)
             parquet_bytes, norm_manifest = build_normalized_parquet(
@@ -286,9 +286,12 @@ def run_normalized_archive_export(
             period_reports.append(report)
             continue
 
+        manifest_bytes = len(json.dumps(norm_manifest.to_dict(), indent=2).encode("utf-8"))
         report["row_count"] = int(getattr(norm_manifest, "row_count", 0))
         report["parquet_bytes"] = len(parquet_bytes)
+        report["manifest_bytes"] = manifest_bytes
         report["estimated_parquet_bytes"] = len(parquet_bytes)
+        report["estimated_manifest_bytes"] = manifest_bytes
 
         if dry_run:
             report["status"] = "eligible"
@@ -312,14 +315,26 @@ def run_normalized_archive_export(
                     report["status"] = "converted"
                     report["row_count"] = int(getattr(result_manifest, "row_count", report["row_count"]))
                     report["parquet_bytes"] = int(getattr(result_manifest, "parquet_size_bytes", len(parquet_bytes)))
+                    report["manifest_bytes"] = len(
+                        json.dumps(result_manifest.to_dict(), indent=2).encode("utf-8")
+                    )
                     report["estimated_parquet_bytes"] = 0
-                except Exception as exc:
+                    report["estimated_manifest_bytes"] = 0
+                except NormalizedArchiveExistsError as exc:
+                    report["status"] = "conflict"
+                    report["conflict_detail"] = str(exc)
+                except NormalizedArchiveIntegrityError as exc:
+                    if "incomplete" in str(exc).lower():
+                        report["status"] = "incomplete_pair"
+                    else:
+                        report["status"] = "conflict"
+                    report["conflict_detail"] = str(exc)
+                except (NormalizedArchiveError, ValueError, OSError) as exc:
                     report["status"] = "failed"
                     report["error"] = str(exc)
 
         period_reports.append(report)
 
-    # Aggregate counts.
     def _count(statuses: set[str]) -> int:
         return sum(1 for item in period_reports if item["status"] in statuses)
 
@@ -334,19 +349,14 @@ def run_normalized_archive_export(
     incomplete_count = _count({"incomplete_pair"})
 
     estimated_parquet_bytes = sum(
-        int(item.get("estimated_parquet_bytes") or item.get("parquet_bytes") or 0)
+        int(item.get("estimated_parquet_bytes") or 0)
         for item in period_reports
-        if item["status"] in {"eligible"}
+        if item["status"] in {"eligible", "converted"}
     )
-    # In dry-run, eligible periods contribute estimated bytes.
-    if dry_run:
-        estimated_parquet_bytes = sum(
-            int(item.get("parquet_bytes") or 0)
-            for item in period_reports
-            if item["status"] == "eligible"
-        )
     estimated_manifest_bytes = sum(
-        2048 for item in period_reports if item["status"] in {"eligible", "converted"}
+        int(item.get("estimated_manifest_bytes") or 0)
+        for item in period_reports
+        if item["status"] in {"eligible", "converted"}
     )
     estimated_storage_bytes = estimated_parquet_bytes + estimated_manifest_bytes
 
@@ -370,6 +380,7 @@ def run_normalized_archive_export(
         "periods_missing_sources": missing_source_count,
         "periods_incomplete_pairs": incomplete_count,
         "estimated_parquet_bytes": estimated_parquet_bytes,
+        "estimated_manifest_bytes": estimated_manifest_bytes,
         "estimated_storage_bytes": estimated_storage_bytes,
         "estimated_storage_requirements_bytes": estimated_storage_bytes,
         "periods": period_reports,

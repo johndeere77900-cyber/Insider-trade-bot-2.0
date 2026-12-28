@@ -34,7 +34,7 @@ from archive.interface import (
 )
 try:
     from archive.s3 import _is_not_found_exception
-except Exception:  # pragma: no cover
+except ImportError:  # pragma: no cover
     def _is_not_found_exception(exc):
         return False
 from data.sec_dataset_pipeline import (
@@ -1761,7 +1761,7 @@ def export_period_to_normalized_archive(
         manifest.parquet_object_key = normalized_archive.parquet_object_key(
             _normalize_period(period)
         ) or manifest.parquet_object_key
-    except Exception:
+    except NormalizedArchiveError:
         pass
 
     # Ensure incoming manifest has keys consistent with built parquet
@@ -1781,7 +1781,7 @@ def export_period_to_normalized_archive(
             )
     except NormalizedArchiveExistsError:
         raise
-    except Exception:
+    except NormalizedArchiveError:
         pass
 
     return normalized_archive.put(_normalize_period(period), parquet_bytes, manifest)
@@ -1828,16 +1828,19 @@ __all__ = [
 ]
 
 
-# Historical export runner aliases (implemented in archive.normalized_export).
-try:
-    from archive.normalized_export import (
-        run_normalized_archive_export,
-        build_normalized_archive_export_report,
-        build_normalized_export_report,
-        run_normalized_parquet_export,
-        run_historical_normalized_export,
-        export_normalized_archives,
-        export_historical_normalized_archives,
-    )
-except Exception:  # pragma: no cover
-    pass
+# Historical export runner aliases are resolved lazily to avoid a circular
+# import during package initialization. Import failures propagate.
+def __getattr__(name: str):
+    if name in {
+        "run_normalized_archive_export",
+        "build_normalized_archive_export_report",
+        "build_normalized_export_report",
+        "run_normalized_parquet_export",
+        "run_historical_normalized_export",
+        "export_normalized_archives",
+        "export_historical_normalized_archives",
+    }:
+        from archive import normalized_export
+
+        return getattr(normalized_export, name)
+    raise AttributeError(name)

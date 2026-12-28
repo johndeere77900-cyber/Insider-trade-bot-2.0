@@ -207,6 +207,9 @@ def resolve_period_storage_location(
     retention_years: int = 3,
     *,
     initialize_state: bool = True,
+    r2_only: bool = False,
+    normalized_only: bool = False,
+    force_r2: bool = False,
 ) -> str:
     """
     Determine whether a requested SEC quarter is:
@@ -215,6 +218,20 @@ def resolve_period_storage_location(
     - 'MISSING': missing from both Neon and R2 archive
     """
     norm_period = AcquisitionStateManager.normalize_period(period)
+
+    r2_only_mode = bool(r2_only or normalized_only or force_r2)
+
+    # R2-only research must never consult Neon, even when the period is marked
+    # COMPLETED in ingestion_state.
+    if r2_only_mode:
+        if archive_backend is not None:
+            if hasattr(archive_backend, "is_incomplete") and archive_backend.is_incomplete(norm_period):
+                raise NormalizedArchiveIntegrityError(
+                    f"Incomplete normalized archive pair for period '{norm_period}'."
+                )
+            if archive_backend.exists(norm_period):
+                return "R2"
+        return "MISSING"
 
     try:
         within_retention = AcquisitionStateManager.is_within_operational_retention(
@@ -518,6 +535,7 @@ def get_historical_transactions(
             reference_period=reference_period,
             retention_years=retention_years,
             initialize_state=False,
+            r2_only=normalized_only,
         )
         location_map[period] = loc
         if loc == "MISSING":
