@@ -1631,3 +1631,39 @@ def test_normalized_self_check():
     from scripts.verify_normalized_r2_readonly import self_check
 
     assert self_check() == 0
+
+
+def test_normalized_self_check_catches_source_violation():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    bad_source = "backend.put(period, payload)\n"
+    assert self_check(source=bad_source) == 1
+
+
+def test_normalized_self_check_catches_env_violation():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {
+        "R2_ACCESS_KEY_ID": "write-key",
+        "R2_SECRET_ACCESS_KEY": "write-secret",
+    }
+    assert self_check(env=env) == 1
+
+
+def test_normalized_self_check_passes_valid_env():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {
+        "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+        "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+        "AWS_ACCESS_KEY_ID": "ro-key",
+        "AWS_SECRET_ACCESS_KEY": "ro-secret",
+    }
+    assert self_check(env=env) == 0
+
+
+def test_normalized_self_check_catches_forged_mode():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {"R2_CREDENTIAL_MODE": "read-only"}
+    assert self_check(env=env) == 1
