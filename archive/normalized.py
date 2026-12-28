@@ -24,7 +24,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from archive.interface import ArchiveError, ArchiveExistsError
+from archive.interface import (
+    ArchiveError,
+    ArchiveExistsError,
+    validate_manifest_for_recovery,
+)
 try:
     from archive.s3 import _is_not_found_exception
 except Exception:  # pragma: no cover
@@ -129,9 +133,49 @@ class NormalizedArchiveManifest:
     def from_dict(cls, data: Dict[str, Any]) -> "NormalizedArchiveManifest":
         if not isinstance(data, dict):
             raise ValueError("Normalized manifest must be a JSON object.")
+        required = [
+            "period",
+            "manifest_format",
+            "manifest_version",
+            "source",
+            "source_zip_object_key",
+            "source_zip_sha256",
+            "source_zip_size_bytes",
+            "parser_version",
+            "normalized_schema_version",
+            "parquet_object_key",
+            "parquet_sha256",
+            "parquet_size_bytes",
+            "row_count",
+            "record_identity_verified",
+            "record_identity_verification",
+        ]
+        for key in required:
+            if key not in data:
+                raise ValueError(f"Normalized manifest missing required field '{key}'.")
         fields_list = data.get("schema_fields", data.get("fields", []))
         if not isinstance(fields_list, list):
-            fields_list = []
+            raise ValueError("Normalized manifest field 'schema_fields' must be a list.")
+        # validate sha256 formats
+        import re as _re
+        if not _re.fullmatch(r"[0-9a-f]{64}", str(data["source_zip_sha256"]).lower()):
+            raise ValueError("Invalid source_zip_sha256.")
+        if not _re.fullmatch(r"[0-9a-f]{64}", str(data["parquet_sha256"]).lower()):
+            raise ValueError("Invalid parquet_sha256.")
+        for size_key in ("source_zip_size_bytes", "parquet_size_bytes"):
+            v = data[size_key]
+            if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+                raise ValueError(f"Invalid {size_key}.")
+        if isinstance(data["row_count"], bool) or not isinstance(data["row_count"], int) or data["row_count"] < 0:
+            raise ValueError("Invalid row_count.")
+        if not isinstance(data["record_identity_verified"], bool):
+            raise ValueError("Invalid record_identity_verified.")
+        if str(data["source_zip_object_key"]).strip() == "":
+            raise ValueError("Invalid source_zip_object_key.")
+        if str(data["parquet_object_key"]).strip() == "":
+            raise ValueError("Invalid parquet_object_key.")
+        if str(data["period"]).strip() == "":
+            raise ValueError("Invalid period.")
         return cls(
             period=str(data.get("period", "")),
             manifest_format=str(data.get("manifest_format", NORMALIZED_MANIFEST_FORMAT)),
@@ -274,6 +318,18 @@ def build_normalized_parquet(
         source_zip_size_bytes = len(zip_bytes)
     if source_zip_sha256 == "":
         source_zip_sha256 = actual_sha
+
+    # Validate original SEC source manifest against period, SHA and size.
+    if source_manifest is None:
+        raise NormalizedArchiveIntegrityError(
+            f"Source manifest is required for period '{norm_period}'."
+        )
+    try:
+        validate_manifest_for_recovery(
+            source_manifest, norm_period, actual_sha, len(zip_bytes)
+        )
+    except Exception as exc:
+        raise NormalizedArchiveIntegrityError(str(exc)) from exc
 
     # ZIP CRC / structure
     from archive.interface import validate_zip_bytes_for_recovery
@@ -856,6 +912,24 @@ def load_verified_normalized_archive_payload(
         raise NormalizedArchiveIntegrityError(
             f"Unsupported normalized schema version '{manifest.normalized_schema_version}'."
         )
+    if manifest.parser_version != PARSER_VERSION:
+        raise NormalizedArchiveIntegrityError(
+            f"Unsupported parser version '{manifest.parser_version}'."
+        )
+    if manifest.source != "SEC":
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid source '{manifest.source}'."
+        )
+    if not manifest.record_identity_verified:
+        raise NormalizedArchiveIntegrityError(
+            "Record identity verification did not pass."
+        )
+    if manifest.record_identity_verification != "passed":
+        raise NormalizedArchiveIntegrityError(
+            f"Invalid record identity verification status '{manifest.record_identity_verification}'."
+        )
+    if manifest.row_count < 0:
+        raise NormalizedArchiveIntegrityError("Invalid row_count.")
 
     # Source period linkage
     if _normalize_period(manifest.period) != norm_period:
@@ -888,19 +962,25 @@ def load_verified_normalized_archive_payload(
             f"{table.num_rows} != {manifest.row_count}."
         )
 
-    # Schema version check via metadata? Already manifest. Also verify schema fields
+    # Full Arrow schema equality
+    if not table.schema.equals(NORMALIZED_PARQUET_SCHEMA):
+        raise NormalizedArchiveIntegrityError(
+            f"Normalized parquet schema mismatch for period '{norm_period}'."
+        )
     if manifest.schema_fields:
-        if list(table.schema.names) != list(manifest.schema_fields) and list(table.schema.names) != list(manifest.fields):
-            # allow if either matches
-            if list(table.schema.names) != list(manifest.schema_fields):
-                raise NormalizedArchiveIntegrityError(
-                    f"Normalized parquet schema fields mismatch for period '{norm_period}'."
-                )
+        if list(table.schema.names) != list(manifest.schema_fields):
+            raise NormalizedArchiveIntegrityError(
+                f"Normalized parquet schema fields mismatch for period '{norm_period}'."
+            )
 
     records = _table_to_records(table, norm_period)
 
     # Record identity verification
-    hashes = [r.record_hash for r in records if r.record_hash]
+    if any(not r.record_hash for r in records):
+        raise NormalizedArchiveIntegrityError(
+            f"Missing record_hash in normalized parquet for period '{norm_period}'."
+        )
+    hashes = [r.record_hash for r in records]
     if len(hashes) != len(set(hashes)):
         raise NormalizedArchiveIntegrityError(
             f"Duplicate record identity in normalized parquet for period '{norm_period}'."

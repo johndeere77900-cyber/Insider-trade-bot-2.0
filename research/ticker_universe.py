@@ -49,6 +49,7 @@ from research.research_data_access import (
     load_verified_normalized_archive_payload,
     resolve_period_storage_location,
 )
+from archive.normalized import NormalizedArchiveNotFoundError
 
 
 @dataclass(frozen=True)
@@ -261,7 +262,7 @@ def _query_archive_period_rows(
                     )
                 )
             return rows
-        except Exception:
+        except NormalizedArchiveNotFoundError:
             pass
     manifest, zip_bytes = load_verified_archive_payload(archive_backend, period)
     source_url = manifest.source_url or _SOURCE_URL_DEFAULT

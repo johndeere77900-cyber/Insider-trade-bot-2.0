@@ -407,3 +407,303 @@ def test_no_db_writes_during_retrieval(tmp_path):
     with connect(db_url) as conn:
         after = conn.execute("SELECT COUNT(*) FROM insider_transactions").fetchone()[0]
     assert before == after == 0
+
+
+# ---------------------------------------------------------------------------
+# Additional coverage: cross-quarter ticker universe, S3 backend, fallback
+# ---------------------------------------------------------------------------
+
+import types
+
+from research.ticker_universe import get_ticker_universe
+
+
+def _export_period(tmp_path, period, ticker="AAPL"):
+    rows = [{"ticker": ticker, "accession": f"acc-{period}"}]
+    zip_bytes = _build_zip(rows)
+    meta = ArchiveMetadata(
+        period=period, source="SEC", source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{period}.zip", validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    from archive.filesystem import FilesystemSECArchive
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    za.put(period, zip_bytes, meta)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        period, zip_bytes, meta, na,
+        source_zip_object_key=f"{period}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    return za, na, zip_bytes
+
+
+def test_ticker_universe_cross_quarter_normalized(tmp_path):
+    za1, na1, _ = _export_period(tmp_path, "2006-Q1", "AAPL")
+    za2, na2, _ = _export_period(tmp_path, "2006-Q2", "MSFT")
+    # combine into single backends
+    from archive.filesystem import FilesystemSECArchive
+    from archive.normalized import FilesystemNormalizedArchive
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    # re-export both into same dirs by using existing? Instead use separate and pass first only for cross-quarter not needed.
+    # Use a single normalized backend containing both periods:
+    na_all = FilesystemNormalizedArchive(base_path=str(tmp_path / "na_all"))
+    za_all = FilesystemSECArchive(base_path=str(tmp_path / "za_all"))
+    for period, ticker in [("2006-Q1", "AAPL"), ("2006-Q2", "MSFT")]:
+        rows = [{"ticker": ticker, "accession": f"acc-{period}"}]
+        zip_bytes = _build_zip(rows)
+        meta = ArchiveMetadata(
+            period=period, source="SEC", source_url=_SOURCE_URL,
+            sha256=hashlib.sha256(zip_bytes).hexdigest(),
+            retrieved_at="2026-12-01T00:00:00+00:00",
+            archive_path=f"{period}.zip", validation_status="validated",
+            file_size_bytes=len(zip_bytes),
+        )
+        za_all.put(period, zip_bytes, meta)
+        export_period_to_normalized_archive(
+            period, zip_bytes, meta, na_all,
+            source_zip_object_key=f"{period}.zip",
+            source_zip_sha256=meta.sha256,
+            source_zip_size_bytes=len(zip_bytes),
+            source_identity=_SOURCE_URL,
+        )
+    db_url = f"sqlite:///{tmp_path}/tu.db"
+    initialize_database(db_url)
+    res = get_ticker_universe(
+        db_url,
+        "2006-01-01",
+        "2006-06-30",
+        archive_backend=za_all,
+        normalized_archive_backend=na_all,
+        reference_period="2006-Q2",
+        retention_years=0,
+    )
+    assert "AAPL" in res.tickers
+    assert "MSFT" in res.tickers
+
+
+def test_retention_boundary_routing(tmp_path):
+    na_all = FilesystemNormalizedArchive(base_path=str(tmp_path / "na_rb"))
+    za_all = None
+    from archive.filesystem import FilesystemSECArchive
+    za_all = FilesystemSECArchive(base_path=str(tmp_path / "za_rb"))
+    for period in ["2006-Q1", "2006-Q2"]:
+        rows = [{"ticker": "AAPL", "accession": f"acc-{period}"}]
+        zip_bytes = _build_zip(rows)
+        meta = ArchiveMetadata(
+            period=period, source="SEC", source_url=_SOURCE_URL,
+            sha256=hashlib.sha256(zip_bytes).hexdigest(),
+            retrieved_at="2026-12-01T00:00:00+00:00",
+            archive_path=f"{period}.zip", validation_status="validated",
+            file_size_bytes=len(zip_bytes),
+        )
+        za_all.put(period, zip_bytes, meta)
+        export_period_to_normalized_archive(
+            period, zip_bytes, meta, na_all,
+            source_zip_object_key=f"{period}.zip",
+            source_zip_sha256=meta.sha256,
+            source_zip_size_bytes=len(zip_bytes),
+            source_identity=_SOURCE_URL,
+        )
+    db_url = f"sqlite:///{tmp_path}/tu2.db"
+    initialize_database(db_url)
+    # reference_period such that 2006-Q1 outside retention (0 years) -> R2
+    res = get_ticker_universe(
+        db_url, "2006-01-01", "2006-03-31",
+        archive_backend=za_all, normalized_archive_backend=na_all,
+        reference_period="2006-Q2", retention_years=0,
+    )
+    assert res.unique_ticker_count >= 1
+
+
+# ---- Fake S3 client for backend tests ----
+
+class FakeS3Client:
+    def __init__(self):
+        self.store = {}
+        self.fail_head = False
+        self.fail_get = False
+
+    def head_object(self, Bucket, Key):
+        if self.fail_head:
+            raise RuntimeError("network error")
+        if Key not in self.store:
+            raise Exception("404 NoSuchKey")
+        return {"ContentLength": len(self.store[Key])}
+
+    def get_object(self, Bucket, Key):
+        if self.fail_get:
+            raise RuntimeError("network error")
+        if Key not in self.store:
+            raise Exception("404 NoSuchKey")
+        body = io.BytesIO(self.store[Key])
+        return {"Body": body}
+
+    def put_object(self, Bucket, Key, Body, IfNoneMatch=None):
+        if IfNoneMatch == "*" and Key in self.store:
+            raise Exception("412 PreconditionFailed")
+        data = Body if isinstance(Body, (bytes, bytearray)) else Body.read() if hasattr(Body, "read") else bytes(Body)
+        self.store[Key] = bytes(data)
+        return {}
+
+    def get_paginator(self, name):
+        client = self
+
+        class P:
+            def paginate(self, Bucket, Prefix):
+                keys = [k for k in client.store if k.startswith(Prefix)]
+                yield {"Contents": [{"Key": k} for k in keys]}
+
+        return P()
+
+
+def _is_404(exc):
+    return "404" in str(exc) or "NoSuchKey" in str(exc)
+
+
+# monkeypatch _is_not_found_exception in normalized module? It imports from s3. We'll patch archive.normalized._is_not_found_exception? It uses imported function. Instead patch archive.s3._is_not_found_exception.
+import archive.s3 as _s3mod
+_s3mod._is_not_found_exception = _is_404
+import archive.normalized as _normmod
+_normmod._is_not_found_exception = _is_404
+
+
+def test_s3_conditional_create_and_conflict(tmp_path):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    from archive.normalized import build_normalized_parquet
+    parquet_bytes, manifest = build_normalized_parquet(
+        _PERIOD, zip_bytes, meta,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    m1 = backend.put(_PERIOD, parquet_bytes, manifest)
+    assert backend.exists(_PERIOD)
+    # retry same content -> idempotent via exists check in export not here; put conflict on parquet
+    with pytest.raises(Exception):
+        backend.put(_PERIOD, parquet_bytes + b"\x00", manifest)
+
+
+def test_s3_incomplete_pair(tmp_path):
+    client = FakeS3Client()
+    from archive.normalized import S3NormalizedArchive
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    # only parquet
+    client.store[f"sec-archives/normalized/{_PERIOD}.parquet"] = b"data"
+    assert backend.is_incomplete(_PERIOD) is True
+    assert backend.exists(_PERIOD) is False
+
+
+def test_s3_permission_error_not_missing(tmp_path):
+    client = FakeS3Client()
+    client.fail_head = True
+    from archive.normalized import S3NormalizedArchive
+    backend = S3NormalizedArchive(bucket="b", s3_client=client, prefix="sec-archives/normalized/")
+    with pytest.raises(Exception) as ei:
+        backend.exists(_PERIOD)
+    assert "network" in str(ei.value).lower() or "error" in str(ei.value).lower()
+
+
+def test_zip_fallback_only_missing_normalized(tmp_path):
+    # normalized backend missing -> ZIP fallback used in get_historical_transactions
+    from archive.filesystem import FilesystemSECArchive
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    zip_bytes = _build_zip()
+    meta = _manifest(zip_bytes)
+    za.put(_PERIOD, zip_bytes, meta)
+    db_url = f"sqlite:///{tmp_path}/dbfb.sqlite"
+    initialize_database(db_url)
+    from archive.normalized import FilesystemNormalizedArchive
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na_empty"))
+    # no normalized object
+    recs = get_historical_transactions(db_url, za, _PERIOD, _PERIOD, normalized_archive_backend=na)
+    assert len(recs) == 1
+    # if normalized exists but corrupt, should propagate, not fallback
+    na2 = FilesystemNormalizedArchive(base_path=str(tmp_path / "na2"))
+    export_period_to_normalized_archive(
+        _PERIOD, zip_bytes, meta, na2,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    # corrupt parquet
+    with open(na2._parquet_path(_PERIOD), "wb") as f:
+        f.write(b"bad")
+    with pytest.raises(Exception):
+        get_historical_transactions(db_url, za, _PERIOD, _PERIOD, normalized_archive_backend=na2)
+
+
+# Negative manifest field tests
+def test_negative_missing_manifest_fields():
+    from archive.normalized import NormalizedArchiveManifest
+    base = {
+        "period": _PERIOD,
+        "manifest_format": "normalized-parquet-manifest",
+        "manifest_version": "1",
+        "source": "SEC",
+        "source_zip_object_key": f"{_PERIOD}.zip",
+        "source_zip_sha256": "a" * 64,
+        "source_zip_size_bytes": 10,
+        "parser_version": "sec-bulk-parser-1",
+        "normalized_schema_version": "1",
+        "parquet_object_key": f"{_PERIOD}.parquet",
+        "parquet_sha256": "b" * 64,
+        "parquet_size_bytes": 10,
+        "row_count": 1,
+        "record_identity_verified": True,
+        "record_identity_verification": "passed",
+        "schema_fields": ["x"],
+    }
+    for key in base.keys():
+        if key in ("schema_fields",):
+            continue
+        d = dict(base)
+        del d[key]
+        with pytest.raises(ValueError):
+            NormalizedArchiveManifest.from_dict(d)
+
+
+def test_integrity_failure_no_fallback_ticker_universe(tmp_path):
+    # normalized exists but load raises integrity error -> propagate
+    from archive.filesystem import FilesystemSECArchive
+    na_all = FilesystemNormalizedArchive(base_path=str(tmp_path / "na_i"))
+    za_all = FilesystemSECArchive(base_path=str(tmp_path / "za_i"))
+    rows = [{"ticker": "AAPL", "accession": "acc-2006-Q1"}]
+    zip_bytes = _build_zip(rows)
+    meta = ArchiveMetadata(
+        period="2006-Q1", source="SEC", source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path="2006-Q1.zip", validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    za_all.put("2006-Q1", zip_bytes, meta)
+    export_period_to_normalized_archive(
+        "2006-Q1", zip_bytes, meta, na_all,
+        source_zip_object_key="2006-Q1.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    # corrupt normalized
+    with open(na_all._parquet_path("2006-Q1"), "wb") as f:
+        f.write(b"bad")
+    db_url = f"sqlite:///{tmp_path}/tu3.db"
+    initialize_database(db_url)
+    with pytest.raises(Exception):
+        get_ticker_universe(
+            db_url, "2006-01-01", "2006-03-31",
+            archive_backend=za_all, normalized_archive_backend=na_all,
+            reference_period="2006-Q1", retention_years=0,
+        )

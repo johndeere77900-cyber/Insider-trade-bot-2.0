@@ -511,6 +511,7 @@ def get_historical_transactions(
             period,
             reference_period=reference_period,
             retention_years=retention_years,
+            initialize_state=False,
         )
         location_map[period] = loc
         if loc == "MISSING":
