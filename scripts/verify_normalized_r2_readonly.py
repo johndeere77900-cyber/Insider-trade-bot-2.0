@@ -57,6 +57,16 @@ EXPECTED_PERIODS: List[str] = _expected_period_list()
 assert len(EXPECTED_PERIODS) == 83, len(EXPECTED_PERIODS)
 
 
+class _ExpectedPeriods(list):
+    """List of expected periods that is also callable for compatibility."""
+
+    def __call__(self) -> List[str]:
+        return list(self)
+
+
+expected_periods = _ExpectedPeriods(EXPECTED_PERIODS)
+
+
 def _normalize_period(period: str) -> str:
     try:
         from data.acquisition_state import AcquisitionStateManager
@@ -126,28 +136,19 @@ def _side_exists(normalized_backend: Any, kind: str, period: str, key: str) -> b
     if kind == "parquet":
         pth = getattr(normalized_backend, "_parquet_path", None)
         if callable(pth):
-            try:
-                return bool(os.path.exists(pth(period)))
-            except Exception:
-                pass
+            return bool(os.path.exists(pth(period)))
     if kind == "manifest":
         pth = getattr(normalized_backend, "_manifest_path", None)
         if callable(pth):
-            try:
-                return bool(os.path.exists(pth(period)))
-            except Exception:
-                pass
+            return bool(os.path.exists(pth(period)))
     # Fallback: infer from exists/is_incomplete.
     exists_all = getattr(normalized_backend, "exists", None)
     incomplete = getattr(normalized_backend, "is_incomplete", None)
     if callable(exists_all) and callable(incomplete):
-        try:
-            if exists_all(period):
-                return True
-            if incomplete(period):
-                # one side exists; determine which via get
-                pass
-        except Exception:
+        if exists_all(period):
+            return True
+        if incomplete(period):
+            # one side exists; cannot tell which from aggregate methods alone
             pass
     return False
 
@@ -176,21 +177,22 @@ import archive.normalized as _normmod
 
 
 def _resolve_source_manifest(period, source_backend=None, source_manifest=None):
+    """Retrieve the original SEC manifest without suppressing retrieval errors."""
     if source_manifest is not None:
         if isinstance(source_manifest, dict):
-            try:
-                return ArchiveMetadata.from_dict(source_manifest)
-            except Exception:
-                return source_manifest
+            return ArchiveMetadata.from_dict(source_manifest)
         return source_manifest
     if source_backend is not None:
         for meth in ("metadata", "get_manifest", "get_metadata"):
             fn = getattr(source_backend, meth, None)
             if callable(fn):
-                try:
-                    return fn(period)
-                except Exception:
-                    continue
+                result = fn(period)
+                if isinstance(result, dict):
+                    return ArchiveMetadata.from_dict(result)
+                return result
+        raise NormalizedArchiveIntegrityError(
+            f"Original SEC manifest is required for provenance verification for period '{period}'."
+        )
     return None
 
 
@@ -257,8 +259,14 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
         "manifest_format": None,
         "manifest_version": None,
         "normalized_schema_version": None,
+        "manifest_schema_version": None,
+        "schema_fields": None,
+        "manifest_schema_fields": None,
+        "normalized_schema_fields": None,
         "parser_version": None,
         "parquet_compression_manifest": None,
+        "parquet_compression": None,
+        "manifest_compression": None,
         "record_identity_verified": None,
         "record_identity_verification": None,
         "row_count_manifest": None,
@@ -300,51 +308,20 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
     p_exists, p_err = _side_exists_safe(normalized_backend, "parquet", norm_period, parquet_key)
     m_exists, m_err = _side_exists_safe(normalized_backend, "manifest", norm_period, manifest_key)
 
-    if p_err is not None:
-        if _is_permission_error(p_err):
+    # Permission errors fail closed immediately.
+    for err in (p_err, m_err):
+        if err is not None and _is_permission_error(err):
             result["status"] = "PERMISSION_FAILURE"
-            result["error"] = f"{type(p_err).__name__}: {p_err}"
+            result["error"] = f"{type(err).__name__}: {err}"
             result["error_classification"] = "PERMISSION_FAILURE"
             return result
-        # fallback to get attempt
-        p_exists = None
-    if m_err is not None:
-        if _is_permission_error(m_err):
-            result["status"] = "PERMISSION_FAILURE"
-            result["error"] = f"{type(m_err).__name__}: {m_err}"
-            result["error_classification"] = "PERMISSION_FAILURE"
+    # Unexpected storage errors fail closed.
+    for err in (p_err, m_err):
+        if err is not None:
+            result["status"] = "READ_FAILURE"
+            result["error"] = f"{type(err).__name__}: {err}"
+            result["error_classification"] = "READ_FAILURE"
             return result
-        m_exists = None
-
-    # If existence unknown (no _object_exists / no fs path), try get.
-    if p_exists is None:
-        try:
-            normalized_backend.get_parquet(norm_period)
-            p_exists = True
-        except Exception as exc:
-            if _is_permission_error(exc):
-                result["status"] = "PERMISSION_FAILURE"
-                result["error"] = f"{type(exc).__name__}: {exc}"
-                result["error_classification"] = "PERMISSION_FAILURE"
-                return result
-            if _is_not_found(exc):
-                p_exists = False
-            else:
-                p_exists = True  # exists but unreadable
-    if m_exists is None:
-        try:
-            normalized_backend.get_manifest(norm_period)
-            m_exists = True
-        except Exception as exc:
-            if _is_permission_error(exc):
-                result["status"] = "PERMISSION_FAILURE"
-                result["error"] = f"{type(exc).__name__}: {exc}"
-                result["error_classification"] = "PERMISSION_FAILURE"
-                return result
-            if _is_not_found(exc):
-                m_exists = False
-            else:
-                m_exists = True
 
     result["parquet_exists"] = bool(p_exists)
     result["manifest_exists"] = bool(m_exists)
@@ -385,9 +362,9 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
             result["error"] = f"Manifest retrieval failed: {manifest_raw_error}"
             result["error_classification"] = "MISSING_MANIFEST"
             return result
-        result["status"] = "INTEGRITY_FAILURE"
-        result["error"] = f"Invalid manifest: {manifest_raw_error}"
-        result["error_classification"] = "INTEGRITY_FAILURE"
+        result["status"] = "READ_FAILURE"
+        result["error"] = f"Manifest read failed: {manifest_raw_error}"
+        result["error_classification"] = "READ_FAILURE"
         return result
 
     # manifest is NormalizedArchiveManifest expected
@@ -436,8 +413,14 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
     result["manifest_format"] = manifest.manifest_format
     result["manifest_version"] = manifest.manifest_version
     result["normalized_schema_version"] = manifest.normalized_schema_version
+    result["manifest_schema_version"] = manifest.normalized_schema_version
+    result["schema_fields"] = list(manifest.schema_fields)
+    result["manifest_schema_fields"] = list(manifest.schema_fields)
+    result["normalized_schema_fields"] = list(manifest.schema_fields)
     result["parser_version"] = manifest.parser_version
     result["parquet_compression_manifest"] = manifest.parquet_compression
+    result["parquet_compression"] = manifest.parquet_compression
+    result["manifest_compression"] = manifest.parquet_compression
     result["record_identity_verified"] = manifest.record_identity_verified
     result["record_identity_verification"] = manifest.record_identity_verification
     result["row_count_manifest"] = manifest.row_count
@@ -632,37 +615,61 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
         pass
 
     # Phase 4: source provenance against original SEC manifest.
-    om = _resolve_source_manifest(norm_period, source_backend=source_backend, source_manifest=source_manifest)
     result["source_zip_object_key_original"] = None
     result["source_zip_sha256_original"] = None
     result["source_zip_size_original"] = None
     result["source_identity_original"] = None
-    if om is not None:
-        try:
-            result["source_zip_object_key_original"] = str(getattr(om, "archive_path", "") or "")
-            result["source_zip_sha256_original"] = str(getattr(om, "sha256", "") or "")
-            result["source_zip_size_original"] = int(getattr(om, "file_size_bytes", 0) or 0)
-            result["source_identity_original"] = str(
-                getattr(om, "source_url", "") or getattr(om, "source_identity", "") or ""
-            )
-        except Exception:
-            pass
 
+    om = None
     provenance_failed = False
     provenance_error = ""
     try:
+        try:
+            om = _resolve_source_manifest(
+                norm_period, source_backend=source_backend, source_manifest=source_manifest
+            )
+        except Exception as exc:
+            if _is_permission_error(exc):
+                result["status"] = "PERMISSION_FAILURE"
+                result["error"] = f"{type(exc).__name__}: {exc}"
+                result["error_classification"] = "PERMISSION_FAILURE"
+                return result
+            if _is_not_found(exc):
+                raise NormalizedArchiveIntegrityError(
+                    f"Original SEC manifest missing for period '{norm_period}': {exc}"
+                ) from exc
+            from archive.interface import ArchiveError, ArchiveNotFoundError
+
+            if isinstance(exc, ArchiveNotFoundError):
+                raise NormalizedArchiveIntegrityError(
+                    f"Original SEC manifest missing for period '{norm_period}': {exc}"
+                ) from exc
+            if isinstance(exc, ArchiveError):
+                raise RuntimeError(f"Original SEC manifest retrieval failed: {exc}") from exc
+            raise
+
+        if om is not None:
+            try:
+                result["source_zip_object_key_original"] = str(getattr(om, "archive_path", "") or "")
+                result["source_zip_sha256_original"] = str(getattr(om, "sha256", "") or "")
+                result["source_zip_size_original"] = int(getattr(om, "file_size_bytes", 0) or 0)
+                result["source_identity_original"] = str(
+                    getattr(om, "source_url", "") or getattr(om, "source_identity", "") or ""
+                )
+            except Exception:
+                pass
+
         if om is None:
             raise NormalizedArchiveIntegrityError(
                 f"Original SEC manifest is required for provenance verification for period '{norm_period}'."
             )
         if not isinstance(om, ArchiveMetadata):
-            try:
-                om = ArchiveMetadata.from_dict(om) if isinstance(om, dict) else om
-            except Exception as exc:
+            if isinstance(om, dict):
+                om = ArchiveMetadata.from_dict(om)
+            else:
                 raise NormalizedArchiveIntegrityError(
-                    f"Invalid original SEC manifest for period '{norm_period}': {exc}"
-                ) from exc
-        # validate_manifest_for_recovery
+                    f"Invalid original SEC manifest type for period '{norm_period}'."
+                )
         from archive.interface import validate_manifest_for_recovery as _vmfr
 
         _vmfr(om, norm_period, manifest.source_zip_sha256, manifest.source_zip_size_bytes)
@@ -676,7 +683,6 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
             raise NormalizedArchiveIntegrityError(
                 f"Source identity mismatch for period '{norm_period}'."
             )
-        # sha/size already validated by validate_manifest_for_recovery against manifest's declared source sha/size.
     except Exception as exc:
         provenance_failed = True
         provenance_error = str(exc)
@@ -685,11 +691,17 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
             result["error"] = f"{type(exc).__name__}: {exc}"
             result["error_classification"] = "PERMISSION_FAILURE"
             return result
-        if _is_not_found(exc):
-            result["status"] = "PROVENANCE_FAILURE"
-            result["error"] = f"Original SEC manifest missing: {exc}"
-            result["error_classification"] = "PROVENANCE_FAILURE"
+        if isinstance(exc, RuntimeError):
+            result["status"] = "READ_FAILURE"
+            result["error"] = str(exc)
+            result["error_classification"] = "READ_FAILURE"
             return result
+        # Missing/invalid manifests and provenance mismatches.
+        result["status"] = "PROVENANCE_FAILURE"
+        result["error"] = provenance_error
+        result["error_classification"] = "PROVENANCE_FAILURE"
+        result["provenance_verified"] = False
+        return result
 
     if provenance_failed:
         result["status"] = "PROVENANCE_FAILURE"
@@ -824,6 +836,7 @@ def main(args: Optional[List[str]] = None) -> int:
             "bucket": None,
             "prefix": None,
             "expected_period_count": len(EXPECTED_PERIODS),
+            "requested_period_count": len(periods),
             "inspected_period_count": 0,
             "verified_count": 0,
             "failure_counts": {},
@@ -855,8 +868,19 @@ def main(args: Optional[List[str]] = None) -> int:
 
     # Overall status
     expected_count = len(EXPECTED_PERIODS)
+    requested_count = len(periods)
+    duplicate_periods = requested_count != len(set(periods))
+    invalid_period_format = any(
+        not _QUARTER_PERIOD_PATTERN.fullmatch(p) for p in periods
+    )
+    unexpected_periods = any(p not in EXPECTED_PERIODS for p in periods)
+    missing_expected = set(EXPECTED_PERIODS) - set(periods)
     if (
-        len(periods) == expected_count
+        not duplicate_periods
+        and not invalid_period_format
+        and not unexpected_periods
+        and not missing_expected
+        and requested_count == expected_count
         and verified_count == expected_count
         and not failure_counts
         and len(results) == expected_count
@@ -871,7 +895,8 @@ def main(args: Optional[List[str]] = None) -> int:
         "bucket": bucket,
         "prefix": prefix,
         "expected_period_count": expected_count,
-        "inspected_period_count": len(periods),
+        "requested_period_count": len(periods),
+        "inspected_period_count": len(results),
         "verified_count": verified_count,
         "failure_counts": failure_counts,
         "overall_status": overall_status,

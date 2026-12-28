@@ -1402,3 +1402,232 @@ def test_workflow_requires_read_only_secrets_and_has_no_write_fallback():
     assert "secrets.R2_SECRET_ACCESS_KEY" not in workflow
     assert "secrets.DATABASE_URL }}" not in workflow
     assert "write_capable_fallback" not in workflow
+
+
+# ---------------------------------------------------------------------------
+# Normalized R2 read-only verifier (appended; no new test file)
+# ---------------------------------------------------------------------------
+
+
+def _make_normalized_pair(tmp_path):
+    import hashlib
+    from tests.test_normalized_parquet_archives import _build_zip, _PERIOD, _SOURCE_URL
+    from archive.interface import ArchiveMetadata
+    from archive.filesystem import FilesystemSECArchive
+    from archive.normalized import FilesystemNormalizedArchive, export_period_to_normalized_archive
+
+    zip_bytes = _build_zip()
+    meta = ArchiveMetadata(
+        period=_PERIOD,
+        source="SEC",
+        source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{_PERIOD}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    za.put(_PERIOD, zip_bytes, meta)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        _PERIOD,
+        zip_bytes,
+        meta,
+        na,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    return _PERIOD, za, na, meta, zip_bytes
+
+
+def test_normalized_verify_period_valid(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "VERIFIED"
+    assert entry["provenance_verified"] is True
+
+
+def test_normalized_verify_period_missing_parquet(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    parquet_path = tmp_path / "na" / f"{period}.parquet"
+    shutil.move(str(parquet_path), str(tmp_path / "parquet.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "MISSING_PARQUET"
+    shutil.move(str(tmp_path / "parquet.bak"), str(parquet_path))
+
+
+def test_normalized_verify_period_missing_manifest(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    manifest_path = tmp_path / "na" / f"{period}.json"
+    shutil.move(str(manifest_path), str(tmp_path / "manifest.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "MISSING_MANIFEST"
+    shutil.move(str(tmp_path / "manifest.bak"), str(manifest_path))
+
+
+def test_normalized_verify_period_both_missing(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    parquet_path = tmp_path / "na" / f"{period}.parquet"
+    manifest_path = tmp_path / "na" / f"{period}.json"
+    shutil.move(str(parquet_path), str(tmp_path / "parquet.bak"))
+    shutil.move(str(manifest_path), str(tmp_path / "manifest.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "INCOMPLETE_PAIR"
+    shutil.move(str(tmp_path / "parquet.bak"), str(parquet_path))
+    shutil.move(str(tmp_path / "manifest.bak"), str(manifest_path))
+
+
+def test_normalized_verify_period_head_permission(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    orig = getattr(na, "_object_exists", None)
+    na._object_exists = lambda key: (_ for _ in ()).throw(PermissionError("access denied 403"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "PERMISSION_FAILURE"
+    if orig is None:
+        del na._object_exists
+    else:
+        na._object_exists = orig
+
+
+def test_normalized_verify_period_get_permission(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    orig = na.get_manifest
+    na.get_manifest = lambda p: (_ for _ in ()).throw(PermissionError("access denied"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "PERMISSION_FAILURE"
+    na.get_manifest = orig
+
+
+def test_normalized_verify_period_missing_source_manifest(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    entry = verify_period(na, period, source_backend=None, source_manifest=None)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_key_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}_other.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_sha_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256="f" * 64,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_size_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes + 1,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_identity_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url="https://other",
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_main_subset_cannot_pass(tmp_path, monkeypatch):
+    import os
+    from scripts.verify_normalized_r2_readonly import main
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(tmp_path / "za"))
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PATH", str(tmp_path / "na"))
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+    rc = main(["--periods", period, "--json-output", str(tmp_path / "r.json")])
+    assert rc == 1
+    import json
+
+    rep = json.loads((tmp_path / "r.json").read_text())
+    assert rep["overall_status"] != "PASS"
+    assert rep["requested_period_count"] == 1
+
+
+def test_normalized_expected_periods_count():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, expected_periods
+
+    assert len(EXPECTED_PERIODS) == 83
+    assert len(expected_periods) == 83
+    assert expected_periods() == EXPECTED_PERIODS
+
+
+def test_normalized_self_check():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    assert self_check() == 0
