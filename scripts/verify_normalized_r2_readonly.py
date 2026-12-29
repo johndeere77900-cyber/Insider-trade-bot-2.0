@@ -996,6 +996,83 @@ def _git_sha() -> str:
         return ""
 
 
+def _compute_overall_status(periods: List[str], results: List[Dict[str, Any]]) -> str:
+    """Classify the overall run as PASS, PARTIAL, FAIL, or BLOCKED."""
+    expected_count = len(EXPECTED_PERIODS)
+    requested_count = len(periods)
+    duplicate_periods = requested_count != len(set(periods))
+    invalid_period_format = any(
+        not _QUARTER_PERIOD_PATTERN.fullmatch(str(p)) for p in periods
+    )
+    unexpected_periods = any(p not in EXPECTED_PERIODS for p in periods)
+    missing_expected = set(EXPECTED_PERIODS) - set(periods)
+    request_valid = (
+        not duplicate_periods
+        and not invalid_period_format
+        and not unexpected_periods
+        and not missing_expected
+        and requested_count == expected_count
+        and len(results) == expected_count
+    )
+    statuses = [r.get("status") for r in results]
+    verified_count = sum(1 for s in statuses if s == "VERIFIED")
+    failures = [s for s in statuses if s != "VERIFIED"]
+    integrity_failures = sum(
+        1 for s in failures if s in ("INTEGRITY_FAILURE", "PROVENANCE_FAILURE")
+    )
+    blocked_failures = sum(
+        1 for s in failures if s in ("PERMISSION_FAILURE", "READ_FAILURE")
+    )
+    missing_failures = sum(
+        1
+        for s in failures
+        if s in ("INCOMPLETE_PAIR", "MISSING_PARQUET", "MISSING_MANIFEST")
+    )
+    unknown_failures = len(failures) - integrity_failures - blocked_failures - missing_failures
+    if request_valid and verified_count == expected_count and not failures:
+        return "PASS"
+    if integrity_failures or unknown_failures:
+        return "FAIL"
+    if blocked_failures:
+        return "BLOCKED"
+    if not request_valid:
+        return "FAIL"
+    if verified_count > 0 and missing_failures > 0:
+        return "PARTIAL"
+    return "FAIL"
+
+
+def _write_step_summary(report: Dict[str, Any]) -> None:
+    """Write a readable GitHub Actions summary when the runner provides one."""
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not summary_path:
+        return
+    try:
+        lines = [
+            "## Normalized R2 Read-Only Archive Verification",
+            "",
+            f"- Overall: **{report.get('overall_status')}**",
+            f"- Bucket: `{report.get('bucket')}`",
+            f"- Prefix: `{report.get('prefix')}`",
+            f"- Verified: {report.get('verified_count')} / {report.get('expected_period_count')}",
+            f"- Failures: {report.get('failure_counts') or {}}",
+            "",
+            "| Period | Parquet | Manifest | Status | Detail |",
+            "| --- | --- | --- | --- | --- |",
+        ]
+        for entry in report.get("period_results") or []:
+            detail = str(entry.get("error") or "").replace("|", "\\|").replace("\n", " ")
+            lines.append(
+                f"| {entry.get('period')} | {entry.get('parquet_exists')} | "
+                f"{entry.get('manifest_exists')} | {entry.get('status')} | {detail} |"
+            )
+        lines.append("")
+        with open(summary_path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+    except Exception:
+        pass
+
+
 def main(args: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Read-only verification of the normalized R2 SEC archive."
@@ -1048,6 +1125,7 @@ def main(args: Optional[List[str]] = None) -> int:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2)
+        _write_step_summary(report)
         print(f"ERROR: backend construction failed: {exc}", file=sys.stderr)
         return 1
 
@@ -1068,26 +1146,7 @@ def main(args: Optional[List[str]] = None) -> int:
 
     # Overall status
     expected_count = len(EXPECTED_PERIODS)
-    requested_count = len(periods)
-    duplicate_periods = requested_count != len(set(periods))
-    invalid_period_format = any(
-        not _QUARTER_PERIOD_PATTERN.fullmatch(p) for p in periods
-    )
-    unexpected_periods = any(p not in EXPECTED_PERIODS for p in periods)
-    missing_expected = set(EXPECTED_PERIODS) - set(periods)
-    if (
-        not duplicate_periods
-        and not invalid_period_format
-        and not unexpected_periods
-        and not missing_expected
-        and requested_count == expected_count
-        and verified_count == expected_count
-        and not failure_counts
-        and len(results) == expected_count
-    ):
-        overall_status = "PASS"
-    else:
-        overall_status = "FAIL"
+    overall_status = _compute_overall_status(periods, results)
 
     report = {
         "inspected_git_sha": _git_sha(),
@@ -1107,6 +1166,7 @@ def main(args: Optional[List[str]] = None) -> int:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
+    _write_step_summary(report)
 
     print("NORMALIZED R2 READ-ONLY VERIFICATION")
     print(f"Bucket: {bucket}")

@@ -1667,3 +1667,72 @@ def test_normalized_self_check_catches_forged_mode():
 
     env = {"R2_CREDENTIAL_MODE": "read-only"}
     assert self_check(env=env) == 1
+
+
+def _normalized_all_periods_results(status_by_period=None):
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS
+
+    status_by_period = status_by_period or {}
+    return [
+        {"period": p, "status": status_by_period.get(p, "VERIFIED"), "error": ""}
+        for p in EXPECTED_PERIODS
+    ]
+
+
+def test_normalized_overall_status_partial_for_missing_periods():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results({periods[0]: "MISSING_PARQUET"})
+    assert _compute_overall_status(periods, results) == "PARTIAL"
+
+
+def test_normalized_overall_status_blocked_for_permission_failure():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results({periods[0]: "PERMISSION_FAILURE"})
+    assert _compute_overall_status(periods, results) == "BLOCKED"
+
+
+def test_normalized_overall_status_fail_beats_blocked_for_integrity_failure():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results(
+        {periods[0]: "INTEGRITY_FAILURE", periods[1]: "PERMISSION_FAILURE"}
+    )
+    assert _compute_overall_status(periods, results) == "FAIL"
+
+
+def test_normalized_overall_status_pass_requires_all_83_verified():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results()
+    assert _compute_overall_status(periods, results) == "PASS"
+    assert _compute_overall_status(periods[:1], results[:1]) == "FAIL"
+
+
+def test_normalized_step_summary_written(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import _write_step_summary
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    _write_step_summary(
+        {
+            "overall_status": "PARTIAL",
+            "bucket": "bucket",
+            "prefix": "sec-archives/normalized/",
+            "verified_count": 1,
+            "expected_period_count": 2,
+            "failure_counts": {"MISSING_MANIFEST": 1},
+            "period_results": [
+                {"period": "2024-Q1", "parquet_exists": True, "manifest_exists": False, "status": "MISSING_MANIFEST", "error": "Manifest object is missing."}
+            ],
+        }
+    )
+    text = summary.read_text()
+    assert "PARTIAL" in text
+    assert "2024-Q1" in text
+    assert "MISSING_MANIFEST" in text
