@@ -1434,7 +1434,7 @@ def main(args: Optional[List[str]] = None) -> int:
                 "inspected_period_count": 0,
                 "verified_count": 0,
                 "failure_counts": {},
-                "overall_status": "BLOCKED",
+                "overall_status": "FAIL",
                 "period_results": [],
                 "inventory": {
                     "inventory_complete": False,
@@ -1500,7 +1500,7 @@ def main(args: Optional[List[str]] = None) -> int:
                 "inspected_period_count": 0,
                 "verified_count": 0,
                 "failure_counts": {},
-                "overall_status": "BLOCKED",
+                "overall_status": "FAIL",
                 "period_results": [],
                 "inventory": {
                     "inventory_complete": False,

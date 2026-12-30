@@ -1771,8 +1771,7 @@ def test_normalized_wrong_bucket_rejected_before_r2_access(tmp_path, monkeypatch
     assert rc == 1
     assert constructed == []
     report = json.loads(out.read_text())
-    assert report["overall_status"] in ("FAIL", "BLOCKED")
-    assert report["overall_status"] != "PASS"
+    assert report["overall_status"] == "FAIL"
     assert report["target_verified"] is False
     assert report["bucket"] == "wrong-bucket"
     assert "ProductionTargetError" in report["error"]
@@ -1820,8 +1819,95 @@ def test_normalized_wrong_endpoint_rejected_before_r2_access(tmp_path, monkeypat
     assert rc == 1
     assert constructed == []
     report = json.loads(out.read_text())
-    assert report["overall_status"] != "PASS"
+    assert report["overall_status"] == "FAIL"
     assert report["target_verified"] is False
+
+
+def test_normalized_invalid_prefix_reports_fail_before_r2_access(tmp_path, monkeypatch):
+    import json
+    from scripts import verify_normalized_r2_readonly as mod
+
+    constructed = []
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: constructed.append(True),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", "sec-archives/other/")
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    assert constructed == []
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["prefix"] == "sec-archives/other/"
+    assert "ProductionTargetError" in report["error"]
+
+
+def test_normalized_constructed_backend_mismatch_reports_fail(tmp_path, monkeypatch):
+    import json
+    import types
+    from scripts import verify_normalized_r2_readonly as mod
+
+    fake_backend = types.SimpleNamespace(
+        bucket="other-bucket",
+        prefix=mod.PRODUCTION_NORMALIZED_PREFIX,
+    )
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: (fake_backend, fake_backend),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["bucket"] == "other-bucket"
+    assert "does not match" in report["error"]
+
+
+def test_normalized_constructed_backend_prefix_mismatch_reports_fail(tmp_path, monkeypatch):
+    import json
+    import types
+    from scripts import verify_normalized_r2_readonly as mod
+
+    fake_backend = types.SimpleNamespace(
+        bucket=mod.PRODUCTION_R2_BUCKET,
+        prefix="sec-archives/other/",
+    )
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: (fake_backend, fake_backend),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["prefix"] == "sec-archives/other/"
+    assert "does not match" in report["error"]
 
 
 def test_normalized_correct_bucket_and_endpoint_accepted(tmp_path, monkeypatch):
