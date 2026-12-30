@@ -1402,3 +1402,802 @@ def test_workflow_requires_read_only_secrets_and_has_no_write_fallback():
     assert "secrets.R2_SECRET_ACCESS_KEY" not in workflow
     assert "secrets.DATABASE_URL }}" not in workflow
     assert "write_capable_fallback" not in workflow
+
+
+# ---------------------------------------------------------------------------
+# Normalized R2 read-only verifier (appended; no new test file)
+# ---------------------------------------------------------------------------
+
+
+def _make_normalized_pair(tmp_path):
+    import hashlib
+    from tests.test_normalized_parquet_archives import _build_zip, _PERIOD, _SOURCE_URL
+    from archive.interface import ArchiveMetadata
+    from archive.filesystem import FilesystemSECArchive
+    from archive.normalized import FilesystemNormalizedArchive, export_period_to_normalized_archive
+
+    zip_bytes = _build_zip()
+    meta = ArchiveMetadata(
+        period=_PERIOD,
+        source="SEC",
+        source_url=_SOURCE_URL,
+        sha256=hashlib.sha256(zip_bytes).hexdigest(),
+        retrieved_at="2026-12-01T00:00:00+00:00",
+        archive_path=f"{_PERIOD}.zip",
+        validation_status="validated",
+        file_size_bytes=len(zip_bytes),
+    )
+    za = FilesystemSECArchive(base_path=str(tmp_path / "za"))
+    za.put(_PERIOD, zip_bytes, meta)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        _PERIOD,
+        zip_bytes,
+        meta,
+        na,
+        source_zip_object_key=f"{_PERIOD}.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=_SOURCE_URL,
+    )
+    return _PERIOD, za, na, meta, zip_bytes
+
+
+def test_normalized_verify_period_valid(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "VERIFIED"
+    assert entry["provenance_verified"] is True
+
+
+def test_normalized_verify_period_missing_parquet(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    parquet_path = tmp_path / "na" / f"{period}.parquet"
+    shutil.move(str(parquet_path), str(tmp_path / "parquet.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "MISSING_PARQUET"
+    shutil.move(str(tmp_path / "parquet.bak"), str(parquet_path))
+
+
+def test_normalized_verify_period_missing_manifest(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    manifest_path = tmp_path / "na" / f"{period}.json"
+    shutil.move(str(manifest_path), str(tmp_path / "manifest.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "MISSING_MANIFEST"
+    shutil.move(str(tmp_path / "manifest.bak"), str(manifest_path))
+
+
+def test_normalized_verify_period_both_missing(tmp_path, monkeypatch):
+    import shutil
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    parquet_path = tmp_path / "na" / f"{period}.parquet"
+    manifest_path = tmp_path / "na" / f"{period}.json"
+    shutil.move(str(parquet_path), str(tmp_path / "parquet.bak"))
+    shutil.move(str(manifest_path), str(tmp_path / "manifest.bak"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "INCOMPLETE_PAIR"
+    shutil.move(str(tmp_path / "parquet.bak"), str(parquet_path))
+    shutil.move(str(tmp_path / "manifest.bak"), str(manifest_path))
+
+
+def test_normalized_verify_period_head_permission(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    orig = getattr(na, "_object_exists", None)
+    na._object_exists = lambda key: (_ for _ in ()).throw(PermissionError("access denied 403"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "PERMISSION_FAILURE"
+    if orig is None:
+        del na._object_exists
+    else:
+        na._object_exists = orig
+
+
+def test_normalized_verify_period_get_permission(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    orig = na.get_manifest
+    na.get_manifest = lambda p: (_ for _ in ()).throw(PermissionError("access denied"))
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "PERMISSION_FAILURE"
+    na.get_manifest = orig
+
+
+def test_normalized_verify_period_missing_source_manifest(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    entry = verify_period(na, period, source_backend=None, source_manifest=None)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_key_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}_other.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_sha_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256="f" * 64,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_size_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url=meta.source_url,
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes + 1,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_verify_period_source_identity_mismatch(tmp_path, monkeypatch):
+    from archive.interface import ArchiveMetadata
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    bad = ArchiveMetadata(
+        period=period,
+        source="SEC",
+        source_url="https://other",
+        sha256=meta.sha256,
+        retrieved_at=meta.retrieved_at,
+        archive_path=f"{period}.zip",
+        validation_status="validated",
+        file_size_bytes=meta.file_size_bytes,
+    )
+    entry = verify_period(na, period, source_backend=None, source_manifest=bad)
+    assert entry["status"] == "PROVENANCE_FAILURE"
+
+
+def test_normalized_main_subset_cannot_pass(tmp_path, monkeypatch):
+    import os
+    from scripts.verify_normalized_r2_readonly import main
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "filesystem")
+    monkeypatch.setenv("SEC_ARCHIVE_PATH", str(tmp_path / "za"))
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PATH", str(tmp_path / "na"))
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+    rc = main(["--periods", period, "--json-output", str(tmp_path / "r.json")])
+    assert rc == 1
+    import json
+
+    rep = json.loads((tmp_path / "r.json").read_text())
+    assert rep["overall_status"] != "PASS"
+    assert rep["requested_period_count"] == 1
+
+
+def test_normalized_expected_periods_count():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, expected_periods
+
+    assert len(EXPECTED_PERIODS) == 83
+    assert len(expected_periods) == 83
+    assert expected_periods() == EXPECTED_PERIODS
+
+
+def test_normalized_self_check():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    assert self_check() == 0
+
+
+def test_normalized_self_check_catches_source_violation():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    bad_source = "backend.put(period, payload)\n"
+    assert self_check(source=bad_source) == 1
+
+
+def test_normalized_self_check_catches_env_violation():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {
+        "R2_ACCESS_KEY_ID": "write-key",
+        "R2_SECRET_ACCESS_KEY": "write-secret",
+    }
+    assert self_check(env=env) == 1
+
+
+def test_normalized_self_check_passes_valid_env():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {
+        "R2_READ_ONLY_ACCESS_KEY_ID": "ro-key",
+        "R2_READ_ONLY_SECRET_ACCESS_KEY": "ro-secret",
+        "AWS_ACCESS_KEY_ID": "ro-key",
+        "AWS_SECRET_ACCESS_KEY": "ro-secret",
+    }
+    assert self_check(env=env) == 0
+
+
+def test_normalized_self_check_catches_forged_mode():
+    from scripts.verify_normalized_r2_readonly import self_check
+
+    env = {"R2_CREDENTIAL_MODE": "read-only"}
+    assert self_check(env=env) == 1
+
+
+def _normalized_all_periods_results(status_by_period=None):
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS
+
+    status_by_period = status_by_period or {}
+    return [
+        {"period": p, "status": status_by_period.get(p, "VERIFIED"), "error": ""}
+        for p in EXPECTED_PERIODS
+    ]
+
+
+def test_normalized_overall_status_partial_for_missing_periods():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results({periods[0]: "MISSING_PARQUET"})
+    assert _compute_overall_status(periods, results) == "PARTIAL"
+
+
+def test_normalized_overall_status_blocked_for_permission_failure():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results({periods[0]: "PERMISSION_FAILURE"})
+    assert _compute_overall_status(periods, results) == "BLOCKED"
+
+
+def test_normalized_overall_status_fail_beats_blocked_for_integrity_failure():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results(
+        {periods[0]: "INTEGRITY_FAILURE", periods[1]: "PERMISSION_FAILURE"}
+    )
+    assert _compute_overall_status(periods, results) == "FAIL"
+
+
+def test_normalized_overall_status_pass_requires_all_83_verified():
+    from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS, _compute_overall_status
+
+    periods = list(EXPECTED_PERIODS)
+    results = _normalized_all_periods_results()
+    assert _compute_overall_status(periods, results) == "PASS"
+    assert _compute_overall_status(periods[:1], results[:1]) == "FAIL"
+
+
+def test_normalized_step_summary_written(tmp_path, monkeypatch):
+    from scripts.verify_normalized_r2_readonly import _write_step_summary
+
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    _write_step_summary(
+        {
+            "overall_status": "PARTIAL",
+            "bucket": "bucket",
+            "prefix": "sec-archives/normalized/",
+            "verified_count": 1,
+            "expected_period_count": 2,
+            "failure_counts": {"MISSING_MANIFEST": 1},
+            "period_results": [
+                {"period": "2024-Q1", "parquet_exists": True, "manifest_exists": False, "status": "MISSING_MANIFEST", "error": "Manifest object is missing."}
+            ],
+        }
+    )
+    text = summary.read_text()
+    assert "PARTIAL" in text
+    assert "2024-Q1" in text
+    assert "MISSING_MANIFEST" in text
+
+
+# ---------------------------------------------------------------------------
+# Normalized R2 target, inventory, and compression regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_normalized_wrong_bucket_rejected_before_r2_access(tmp_path, monkeypatch):
+    import json
+    from scripts import verify_normalized_r2_readonly as mod
+
+    with pytest.raises(mod.ProductionTargetError):
+        mod._validate_production_target(
+            "wrong-bucket",
+            mod.PRODUCTION_R2_ENDPOINT_URL,
+            mod.PRODUCTION_NORMALIZED_PREFIX,
+        )
+
+    constructed = []
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: constructed.append(True),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", "wrong-bucket")
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    assert constructed == []
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["bucket"] == "wrong-bucket"
+    assert "ProductionTargetError" in report["error"]
+
+
+def test_normalized_wrong_endpoint_rejected_before_r2_access(tmp_path, monkeypatch):
+    import json
+    from scripts import verify_normalized_r2_readonly as mod
+
+    host = mod.PRODUCTION_R2_ENDPOINT_HOST
+    bad_endpoints = [
+        f"http://{host}",
+        "https://other-account.r2.cloudflarestorage.com",
+        f"https://{host}/insider-trade-sec-archive",
+        f"https://{host}/",
+        f"https://{host}?bucket=insider-trade-sec-archive",
+        f"https://{host}#fragment",
+        f"https://user@{host}",
+        f"https://{host}:443",
+        "not-a-url",
+        "",
+    ]
+    for bad in bad_endpoints:
+        with pytest.raises(mod.ProductionTargetError):
+            mod._validate_production_target(
+                mod.PRODUCTION_R2_BUCKET,
+                bad,
+                mod.PRODUCTION_NORMALIZED_PREFIX,
+            )
+
+    constructed = []
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: constructed.append(True),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", f"https://{host}/bucket")
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    assert constructed == []
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+
+
+def test_normalized_invalid_prefix_reports_fail_before_r2_access(tmp_path, monkeypatch):
+    import json
+    from scripts import verify_normalized_r2_readonly as mod
+
+    constructed = []
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: constructed.append(True),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", "sec-archives/other/")
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    assert constructed == []
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["prefix"] == "sec-archives/other/"
+    assert "ProductionTargetError" in report["error"]
+
+
+def test_normalized_constructed_backend_mismatch_reports_fail(tmp_path, monkeypatch):
+    import json
+    import types
+    from scripts import verify_normalized_r2_readonly as mod
+
+    fake_backend = types.SimpleNamespace(
+        bucket="other-bucket",
+        prefix=mod.PRODUCTION_NORMALIZED_PREFIX,
+    )
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: (fake_backend, fake_backend),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["bucket"] == "other-bucket"
+    assert "does not match" in report["error"]
+
+
+def test_normalized_constructed_backend_prefix_mismatch_reports_fail(tmp_path, monkeypatch):
+    import json
+    import types
+    from scripts import verify_normalized_r2_readonly as mod
+
+    fake_backend = types.SimpleNamespace(
+        bucket=mod.PRODUCTION_R2_BUCKET,
+        prefix="sec-archives/other/",
+    )
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: (fake_backend, fake_backend),
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    report = json.loads(out.read_text())
+    assert report["overall_status"] == "FAIL"
+    assert report["target_verified"] is False
+    assert report["prefix"] == "sec-archives/other/"
+    assert "does not match" in report["error"]
+
+
+def test_normalized_correct_bucket_and_endpoint_accepted(tmp_path, monkeypatch):
+    import json
+    from scripts import verify_normalized_r2_readonly as mod
+
+    result = mod._validate_production_target(
+        "insider-trade-sec-archive",
+        "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com",
+        "sec-archives/normalized/",
+    )
+    assert result == {
+        "bucket": "insider-trade-sec-archive",
+        "endpoint_url": "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com",
+        "prefix": "sec-archives/normalized/",
+    }
+    with pytest.raises(mod.ProductionTargetError):
+        mod._validate_production_target(
+            mod.PRODUCTION_R2_BUCKET,
+            mod.PRODUCTION_R2_ENDPOINT_URL,
+            "sec-archives/other/",
+        )
+
+    reached = []
+    monkeypatch.setattr(
+        mod,
+        "_construct_backends_from_environment",
+        lambda: (_ for _ in ()).throw(RuntimeError("stop before R2")) if reached.append(True) else None,
+    )
+    monkeypatch.setenv("SEC_ARCHIVE_BACKEND", "s3")
+    monkeypatch.setenv("SEC_ARCHIVE_BUCKET", mod.PRODUCTION_R2_BUCKET)
+    monkeypatch.setenv("SEC_ARCHIVE_ENDPOINT_URL", mod.PRODUCTION_R2_ENDPOINT_URL)
+    monkeypatch.setenv("SEC_NORMALIZED_ARCHIVE_PREFIX", mod.PRODUCTION_NORMALIZED_PREFIX)
+    monkeypatch.setenv("SEC_USER_AGENT", "test")
+
+    out = tmp_path / "report.json"
+    rc = mod.main(["--periods", "2024-Q1", "--json-output", str(out)])
+    assert rc == 1
+    assert reached == [True]
+    report = json.loads(out.read_text())
+    assert report["target_verified"] is True
+    assert report["bucket"] == "insider-trade-sec-archive"
+    assert report["prefix"] == "sec-archives/normalized/"
+    assert report["overall_status"] == "BLOCKED"
+
+
+def test_normalized_unexpected_object_detected(tmp_path, monkeypatch):
+    from scripts import verify_normalized_r2_readonly as mod
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    stray = tmp_path / "na" / "stray.parquet"
+    stray.write_bytes(b"unexpected")
+    inventory = mod._inventory_normalized_objects(na)
+    stray_key = f"{mod.PRODUCTION_NORMALIZED_PREFIX}stray.parquet"
+    assert inventory["listing_complete"] is True
+    assert stray_key in inventory["unexpected_object_keys"]
+    assert stray_key in inventory["malformed_period_keys"]
+    assert inventory["inventory_complete"] is False
+
+    periods = list(mod.EXPECTED_PERIODS)
+    results = _normalized_all_periods_results()
+    assert mod._compute_overall_status(periods, results, inventory=inventory) == "FAIL"
+
+
+def test_normalized_inventory_processes_every_page():
+    from scripts import verify_normalized_r2_readonly as mod
+
+    prefix = mod.PRODUCTION_NORMALIZED_PREFIX
+    expected_keys = sorted(
+        [f"{prefix}{p}.parquet" for p in mod.EXPECTED_PERIODS]
+        + [f"{prefix}{p}.json" for p in mod.EXPECTED_PERIODS]
+    )
+    pages = [expected_keys[0:60], expected_keys[60:120], expected_keys[120:166]]
+    tokens_seen = []
+
+    class FakeClient:
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+            tokens_seen.append(ContinuationToken)
+            index = 0 if ContinuationToken is None else int(ContinuationToken.split(":")[1])
+            page = {
+                "Contents": [{"Key": key} for key in pages[index]],
+                "IsTruncated": index < len(pages) - 1,
+            }
+            if page["IsTruncated"]:
+                page["NextContinuationToken"] = f"page:{index + 1}"
+            return page
+
+    class FakeBackend:
+        bucket = mod.PRODUCTION_R2_BUCKET
+        prefix = mod.PRODUCTION_NORMALIZED_PREFIX
+
+        def _get_client(self):
+            return FakeClient()
+
+    inventory = mod._inventory_normalized_objects(FakeBackend())
+    assert tokens_seen == [None, "page:1", "page:2"]
+    assert inventory["pages_listed"] == 3
+    assert inventory["listed_object_count"] == 166
+    assert inventory["listing_complete"] is True
+    assert inventory["missing_parquet_keys"] == []
+    assert inventory["missing_manifest_keys"] == []
+    assert inventory["unexpected_object_keys"] == []
+    assert inventory["duplicate_keys"] == []
+    assert inventory["inventory_complete"] is True
+
+    periods = list(mod.EXPECTED_PERIODS)
+    results = _normalized_all_periods_results()
+    assert mod._compute_overall_status(periods, results, inventory=inventory) == "PASS"
+
+
+def test_normalized_inventory_failure_cannot_produce_pass():
+    from scripts import verify_normalized_r2_readonly as mod
+
+    prefix = mod.PRODUCTION_NORMALIZED_PREFIX
+
+    class FailingClient:
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+            raise PermissionError("403 AccessDenied")
+
+    class FailingBackend:
+        bucket = mod.PRODUCTION_R2_BUCKET
+        prefix = mod.PRODUCTION_NORMALIZED_PREFIX
+
+        def _get_client(self):
+            return FailingClient()
+
+    inventory = mod._inventory_normalized_objects(FailingBackend())
+    assert inventory["listing_complete"] is False
+    assert inventory["inventory_complete"] is False
+    assert "PERMISSION_FAILURE" in inventory["listing_error"]
+
+    periods = list(mod.EXPECTED_PERIODS)
+    results = _normalized_all_periods_results()
+    assert mod._compute_overall_status(periods, results, inventory=inventory) == "BLOCKED"
+
+    class TruncatedClient:
+        def list_objects_v2(self, Bucket, Prefix, ContinuationToken=None):
+            return {
+                "Contents": [{"Key": f"{prefix}2024-Q1.parquet"}],
+                "IsTruncated": True,
+            }
+
+    class TruncatedBackend:
+        bucket = mod.PRODUCTION_R2_BUCKET
+        prefix = mod.PRODUCTION_NORMALIZED_PREFIX
+
+        def _get_client(self):
+            return TruncatedClient()
+
+    truncated = mod._inventory_normalized_objects(TruncatedBackend())
+    assert truncated["listing_complete"] is False
+    assert truncated["pagination_error"]
+    assert truncated["inventory_complete"] is False
+    assert mod._compute_overall_status(periods, results, inventory=truncated) == "BLOCKED"
+
+
+def test_normalized_parquet_metadata_inspection_failure_is_integrity_failure(
+    tmp_path, monkeypatch
+):
+    import types
+    import pyarrow.parquet as real_pq
+    from archive import normalized as normmod
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    table = real_pq.read_table(tmp_path / "na" / f"{period}.parquet")
+
+    monkeypatch.setattr(
+        normmod,
+        "pq",
+        types.SimpleNamespace(read_table=lambda *a, **k: table),
+    )
+
+    def _boom(*a, **k):
+        raise RuntimeError("metadata inspection unavailable")
+
+    monkeypatch.setattr(real_pq, "ParquetFile", _boom)
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "INTEGRITY_FAILURE"
+    assert entry["compression_match"] is not True
+    assert entry["compression_verified"] is False
+    assert "metadata inspection failed" in entry["error"]
+
+
+def test_normalized_compression_mismatch_in_any_row_group_is_integrity_failure(
+    tmp_path, monkeypatch
+):
+    import types
+    import pyarrow.parquet as real_pq
+    from archive import normalized as normmod
+    from scripts.verify_normalized_r2_readonly import verify_period
+
+    period, za, na, meta, zip_bytes = _make_normalized_pair(tmp_path)
+    table = real_pq.read_table(tmp_path / "na" / f"{period}.parquet")
+
+    class FakeColumn:
+        def __init__(self, compression):
+            self.compression = compression
+
+    class FakeRowGroup:
+        def __init__(self, compressions):
+            self._compressions = compressions
+            self.num_columns = len(compressions)
+
+        def column(self, index):
+            return FakeColumn(self._compressions[index])
+
+    class FakeMetadata:
+        num_row_groups = 2
+
+        def row_group(self, index):
+            if index == 0:
+                return FakeRowGroup(["ZSTD", "ZSTD"])
+            return FakeRowGroup(["ZSTD", "SNAPPY"])
+
+    class FakeParquetFile:
+        metadata = FakeMetadata()
+
+    monkeypatch.setattr(
+        normmod,
+        "pq",
+        types.SimpleNamespace(read_table=lambda *a, **k: table),
+    )
+    monkeypatch.setattr(real_pq, "ParquetFile", lambda *a, **k: FakeParquetFile())
+    entry = verify_period(na, period, source_backend=za)
+    assert entry["status"] == "INTEGRITY_FAILURE"
+    assert entry["compression_match"] is not True
+    assert entry["compression_verified"] is False
+    assert "row group 1" in entry["error"]
+
+
+def _clean_normalized_inventory(**overrides):
+    inventory = {
+        "listing_complete": True,
+        "listing_error": None,
+        "pagination_error": None,
+        "missing_parquet_keys": [],
+        "missing_manifest_keys": [],
+        "incomplete_pair_keys": [],
+        "unexpected_object_keys": [],
+        "duplicate_keys": [],
+        "malformed_period_keys": [],
+        "inventory_complete": True,
+    }
+    inventory.update(overrides)
+    return inventory
+
+
+def test_normalized_overall_status_precedence_with_inventory():
+    from scripts.verify_normalized_r2_readonly import (
+        EXPECTED_PERIODS,
+        _compute_overall_status,
+    )
+
+    periods = list(EXPECTED_PERIODS)
+    clean = _clean_normalized_inventory()
+    assert _compute_overall_status(periods, _normalized_all_periods_results(), inventory=clean) == "PASS"
+
+    partial_results = _normalized_all_periods_results({periods[0]: "MISSING_PARQUET"})
+    partial_inventory = _clean_normalized_inventory(
+        missing_parquet_keys=[f"sec-archives/normalized/{periods[0]}.parquet"],
+        incomplete_pair_keys=[periods[0]],
+        inventory_complete=False,
+    )
+    assert _compute_overall_status(periods, partial_results, inventory=partial_inventory) == "PARTIAL"
+
+    mixed_results = _normalized_all_periods_results(
+        {periods[0]: "INTEGRITY_FAILURE", periods[1]: "PERMISSION_FAILURE"}
+    )
+    assert _compute_overall_status(periods, mixed_results, inventory=clean) == "FAIL"
+
+    blocked_results = _normalized_all_periods_results({periods[0]: "PERMISSION_FAILURE"})
+    assert _compute_overall_status(periods, blocked_results, inventory=clean) == "BLOCKED"
+
+    all_verified = _normalized_all_periods_results()
+    listing_failed = _clean_normalized_inventory(
+        listing_complete=False,
+        listing_error="AccessDenied",
+        inventory_complete=False,
+    )
+    assert _compute_overall_status(periods, all_verified, inventory=listing_failed) == "BLOCKED"
+
+    unexpected = _clean_normalized_inventory(
+        unexpected_object_keys=["sec-archives/normalized/extra.parquet"],
+        inventory_complete=False,
+    )
+    assert _compute_overall_status(periods, all_verified, inventory=unexpected) == "FAIL"
+
+    missing_on_verified = _clean_normalized_inventory(
+        missing_manifest_keys=["sec-archives/normalized/2006-Q1.json"],
+        inventory_complete=False,
+    )
+    assert _compute_overall_status(periods, all_verified, inventory=missing_on_verified) == "FAIL"
