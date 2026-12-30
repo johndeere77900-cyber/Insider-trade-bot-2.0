@@ -23,14 +23,91 @@ import re
 import subprocess
 import sys
 import zipfile
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 _QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
 _SHA256_HEX_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+# Exact production R2 target approved for read-only verification.
+PRODUCTION_R2_BUCKET = "insider-trade-sec-archive"
+PRODUCTION_R2_ACCOUNT_ID = "bbabea79bc1f5e9865bfc12028351374"
+PRODUCTION_R2_ENDPOINT_HOST = f"{PRODUCTION_R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+PRODUCTION_R2_ENDPOINT_URL = f"https://{PRODUCTION_R2_ENDPOINT_HOST}"
+PRODUCTION_NORMALIZED_PREFIX = "sec-archives/normalized/"
+
+
+def _validate_production_target(
+    bucket: Any,
+    endpoint_url: Any,
+    prefix: Any = None,
+) -> Dict[str, str]:
+    """Validate the exact production R2 bucket, endpoint, and normalized prefix.
+
+    Raises ``ProductionTargetError`` on any mismatch or malformed value. This
+    runs before a backend or client is constructed, so an invalid target never
+    reaches R2.
+    """
+    if not isinstance(bucket, str) or bucket != PRODUCTION_R2_BUCKET:
+        raise ProductionTargetError(
+            f"R2 bucket must equal '{PRODUCTION_R2_BUCKET}'."
+        )
+    if not isinstance(endpoint_url, str) or endpoint_url.strip() == "":
+        raise ProductionTargetError(
+            "R2 endpoint URL is required and must be an HTTPS URL."
+        )
+    if endpoint_url != endpoint_url.strip() or any(ch.isspace() for ch in endpoint_url):
+        raise ProductionTargetError(
+            "R2 endpoint URL must not contain whitespace."
+        )
+    try:
+        parsed = urlsplit(endpoint_url)
+    except Exception as exc:
+        raise ProductionTargetError(f"Malformed R2 endpoint URL: {exc}") from exc
+    if parsed.scheme.lower() != "https":
+        raise ProductionTargetError(
+            "R2 endpoint URL must use HTTPS only."
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ProductionTargetError(
+            "R2 endpoint URL must not contain user information."
+        )
+    if parsed.netloc.lower() != PRODUCTION_R2_ENDPOINT_HOST:
+        raise ProductionTargetError(
+            "R2 endpoint host must equal the approved Cloudflare account endpoint "
+            f"'{PRODUCTION_R2_ENDPOINT_HOST}'."
+        )
+    if parsed.port is not None:
+        raise ProductionTargetError(
+            "R2 endpoint URL must not contain a port."
+        )
+    if parsed.path != "":
+        raise ProductionTargetError(
+            "R2 endpoint URL must not contain a path (do not embed a bucket name)."
+        )
+    if parsed.query != "" or parsed.fragment != "":
+        raise ProductionTargetError(
+            "R2 endpoint URL must not contain a query string or fragment."
+        )
+    if prefix is not None and prefix != "":
+        if not isinstance(prefix, str) or prefix != PRODUCTION_NORMALIZED_PREFIX:
+            raise ProductionTargetError(
+                f"Normalized prefix must equal '{PRODUCTION_NORMALIZED_PREFIX}'."
+            )
+    return {
+        "bucket": PRODUCTION_R2_BUCKET,
+        "endpoint_url": PRODUCTION_R2_ENDPOINT_URL,
+        "prefix": PRODUCTION_NORMALIZED_PREFIX,
+    }
+
+
+class ProductionTargetError(ValueError):
+    """Raised when the configured R2 target is not the approved production target."""
 
 # Expected normalized periods: 2006-Q1 through 2026-Q3 inclusive.
 def _expected_period_list() -> List[str]:
@@ -287,6 +364,7 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
         "source_identity_manifest": None,
         "source_identity_original": None,
         "provenance_verified": False,
+        "compression_verified": False,
         "error": "",
         "error_classification": None,
     }
@@ -569,26 +647,57 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
             raise NormalizedArchiveIntegrityError(
                 f"Normalized parquet schema fields mismatch for period '{norm_period}'."
             )
-        # compression check
-        pf = None
+        # Fail-closed compression check: metadata inspection must succeed and
+        # every column in every row group must report ZSTD compression.
         try:
             import pyarrow.parquet as pq
 
             pf = pq.ParquetFile(io.BytesIO(parquet_bytes))
-        except Exception:
-            pf = None
-        compression_ok = True
-        if pf is not None:
+        except Exception as exc:
+            raise NormalizedArchiveIntegrityError(
+                f"Normalized parquet metadata inspection failed: {exc}"
+            ) from exc
+        if pf is None or getattr(pf, "metadata", None) is None:
+            raise NormalizedArchiveIntegrityError(
+                "Normalized parquet metadata inspection failed: metadata unavailable."
+            )
+        try:
+            num_row_groups = int(pf.metadata.num_row_groups)
+        except Exception as exc:
+            raise NormalizedArchiveIntegrityError(
+                f"Normalized parquet metadata inspection failed: {exc}"
+            ) from exc
+        if num_row_groups < 1:
+            raise NormalizedArchiveIntegrityError(
+                "Normalized parquet has no row groups."
+            )
+        for rg_index in range(num_row_groups):
             try:
-                rg = pf.metadata.row_group(0)
-                for i in range(rg.num_columns):
-                    if str(rg.column(i).compression).upper() != "ZSTD":
-                        compression_ok = False
-                        break
-            except Exception:
-                compression_ok = False
-        if not compression_ok:
-            raise NormalizedArchiveIntegrityError("Normalized parquet compression is not Zstandard.")
+                rg = pf.metadata.row_group(rg_index)
+                num_columns = int(rg.num_columns)
+            except Exception as exc:
+                raise NormalizedArchiveIntegrityError(
+                    f"Normalized parquet metadata inspection failed for row group {rg_index}: {exc}"
+                ) from exc
+            if num_columns < 1:
+                raise NormalizedArchiveIntegrityError(
+                    f"Normalized parquet row group {rg_index} has no columns."
+                )
+            for col_index in range(num_columns):
+                try:
+                    compression = str(rg.column(col_index).compression).upper()
+                except Exception as exc:
+                    raise NormalizedArchiveIntegrityError(
+                        "Normalized parquet metadata inspection failed for "
+                        f"row group {rg_index}, column {col_index}: {exc}"
+                    ) from exc
+                if compression != "ZSTD":
+                    raise NormalizedArchiveIntegrityError(
+                        "Normalized parquet compression is not Zstandard "
+                        f"(row group {rg_index}, column {col_index}: "
+                        f"{compression or 'unknown'})."
+                    )
+        compression_verified = True
         # record hashes
         hashes = [r.get("record_hash") for r in table.to_pylist()]
         if any(not h for h in hashes):
@@ -611,7 +720,14 @@ def verify_period(*args, **kwargs) -> Dict[str, Any]:
 
     result["row_count_actual"] = table.num_rows
     result["schema_match"] = True
-    result["compression_match"] = True
+    if 'compression_verified' in locals() and compression_verified is True:
+        result["compression_verified"] = True
+        result["compression_match"] = True
+    else:
+        return _fail(
+            "INTEGRITY_FAILURE",
+            "Normalized parquet compression was not explicitly verified.",
+        )
     result["record_hashes_unique"] = True
     try:
         del table
@@ -996,7 +1112,147 @@ def _git_sha() -> str:
         return ""
 
 
-def _compute_overall_status(periods: List[str], results: List[Dict[str, Any]]) -> str:
+def _inventory_normalized_objects(
+    normalized_backend: Any,
+    prefix: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build a read-only inventory of every object under the normalized prefix.
+
+    Uses LIST operations only. A failed or incomplete listing is never treated
+    as a complete inventory.
+    """
+    if prefix is None:
+        backend_prefix = getattr(normalized_backend, "prefix", None)
+        prefix = backend_prefix or PRODUCTION_NORMALIZED_PREFIX
+    bucket = getattr(normalized_backend, "bucket", None) or os.environ.get(
+        "SEC_ARCHIVE_BUCKET"
+    )
+    keys: List[str] = []
+    listing_complete = False
+    listing_error: Optional[str] = None
+    pagination_error: Optional[str] = None
+    pages_listed = 0
+    try:
+        get_client = getattr(normalized_backend, "_get_client", None)
+        if callable(get_client):
+            client = get_client()
+            token: Optional[str] = None
+            seen_tokens: set = set()
+            while True:
+                request: Dict[str, Any] = {"Bucket": bucket, "Prefix": prefix}
+                if token is not None:
+                    request["ContinuationToken"] = token
+                page = client.list_objects_v2(**request)
+                pages_listed += 1
+                if not isinstance(page, dict):
+                    raise RuntimeError(
+                        "list_objects_v2 returned a non-mapping response."
+                    )
+                for obj in page.get("Contents") or []:
+                    if not isinstance(obj, dict) or not isinstance(obj.get("Key"), str):
+                        raise RuntimeError(
+                            "list_objects_v2 returned a malformed object entry."
+                        )
+                    keys.append(obj["Key"])
+                truncated = page.get("IsTruncated")
+                is_truncated = truncated is True or str(truncated).strip().lower() == "true"
+                if not is_truncated:
+                    listing_complete = True
+                    break
+                next_token = page.get("NextContinuationToken")
+                if not isinstance(next_token, str) or next_token == "":
+                    pagination_error = (
+                        "Listing is truncated but has no NextContinuationToken."
+                    )
+                    break
+                if next_token in seen_tokens or next_token == token:
+                    pagination_error = "Listing pagination repeated a continuation token."
+                    break
+                seen_tokens.add(next_token)
+                token = next_token
+        else:
+            base_path = getattr(normalized_backend, "base_path", None)
+            if not base_path:
+                raise RuntimeError(
+                    "Backend does not expose a readable object listing."
+                )
+            for root, _dirs, files in os.walk(base_path):
+                for fname in files:
+                    rel = os.path.relpath(
+                        os.path.join(root, fname), base_path
+                    ).replace(os.sep, "/")
+                    keys.append(f"{prefix}{rel}")
+            listing_complete = True
+    except Exception as exc:
+        listing_complete = False
+        if _is_permission_error(exc):
+            listing_error = f"PERMISSION_FAILURE: {type(exc).__name__}: {exc}"
+        else:
+            listing_error = f"{type(exc).__name__}: {exc}"
+
+    listing_ok = bool(listing_complete and pagination_error is None)
+    counts = Counter(keys)
+    duplicate_keys = sorted(k for k, count in counts.items() if count > 1)
+    listed = set(keys)
+    expected_parquet = {f"{prefix}{p}.parquet" for p in EXPECTED_PERIODS}
+    expected_manifest = {f"{prefix}{p}.json" for p in EXPECTED_PERIODS}
+    expected_all = expected_parquet | expected_manifest
+    unexpected = sorted(listed - expected_all)
+    missing_parquet = sorted(expected_parquet - listed)
+    missing_manifest = sorted(expected_manifest - listed)
+    incomplete_pair_keys: List[str] = []
+    for period in EXPECTED_PERIODS:
+        parquet_key = f"{prefix}{period}.parquet"
+        manifest_key = f"{prefix}{period}.json"
+        if (parquet_key in listed) != (manifest_key in listed):
+            incomplete_pair_keys.append(period)
+    malformed: List[str] = []
+    for key in unexpected:
+        if not key.startswith(prefix):
+            malformed.append(key)
+            continue
+        rest = key[len(prefix):]
+        if rest.endswith(".parquet") or rest.endswith(".json"):
+            stem = rest.rsplit(".", 1)[0]
+            if not _QUARTER_PERIOD_PATTERN.fullmatch(stem) or stem not in EXPECTED_PERIODS:
+                malformed.append(key)
+        else:
+            malformed.append(key)
+    inventory_complete = bool(
+        listing_ok
+        and not missing_parquet
+        and not missing_manifest
+        and not incomplete_pair_keys
+        and not unexpected
+        and not duplicate_keys
+        and not malformed
+    )
+    return {
+        "bucket": bucket,
+        "prefix": prefix,
+        "listing_complete": listing_ok,
+        "listing_error": listing_error,
+        "pagination_error": pagination_error,
+        "pages_listed": pages_listed,
+        "listed_object_count": len(keys),
+        "expected_object_count": len(expected_all),
+        "expected_parquet_count": len(expected_parquet),
+        "expected_manifest_count": len(expected_manifest),
+        "missing_parquet_keys": missing_parquet,
+        "missing_manifest_keys": missing_manifest,
+        "incomplete_pair_keys": incomplete_pair_keys,
+        "unexpected_object_keys": unexpected,
+        "duplicate_keys": duplicate_keys,
+        "malformed_period_keys": malformed,
+        "inventory_complete": inventory_complete,
+    }
+
+
+def _compute_overall_status(
+    periods: List[str],
+    results: List[Dict[str, Any]],
+    inventory: Optional[Dict[str, Any]] = None,
+) -> str:
     """Classify the overall run as PASS, PARTIAL, FAIL, or BLOCKED."""
     expected_count = len(EXPECTED_PERIODS)
     requested_count = len(periods)
@@ -1030,16 +1286,49 @@ def _compute_overall_status(periods: List[str], results: List[Dict[str, Any]]) -
     )
     unknown_failures = len(failures) - integrity_failures - blocked_failures - missing_failures
     if request_valid and verified_count == expected_count and not failures:
-        return "PASS"
-    if integrity_failures or unknown_failures:
-        return "FAIL"
-    if blocked_failures:
-        return "BLOCKED"
-    if not request_valid:
-        return "FAIL"
-    if verified_count > 0 and missing_failures > 0:
-        return "PARTIAL"
-    return "FAIL"
+        base_status = "PASS"
+    elif integrity_failures or unknown_failures:
+        base_status = "FAIL"
+    elif blocked_failures:
+        base_status = "BLOCKED"
+    elif not request_valid:
+        base_status = "FAIL"
+    elif verified_count > 0 and missing_failures > 0:
+        base_status = "PARTIAL"
+    else:
+        base_status = "FAIL"
+
+    if inventory is not None:
+        listing_failed = bool(
+            inventory.get("listing_error")
+            or inventory.get("pagination_error")
+            or not inventory.get("listing_complete", False)
+        )
+        if listing_failed:
+            if base_status == "FAIL":
+                return "FAIL"
+            return "BLOCKED"
+        hard_issues = any(
+            inventory.get(key)
+            for key in (
+                "unexpected_object_keys",
+                "duplicate_keys",
+                "malformed_period_keys",
+            )
+        )
+        if hard_issues:
+            return "FAIL"
+        missing_issues = any(
+            inventory.get(key)
+            for key in (
+                "missing_parquet_keys",
+                "missing_manifest_keys",
+                "incomplete_pair_keys",
+            )
+        )
+        if (missing_issues or not inventory.get("inventory_complete", False)) and base_status == "PASS":
+            return "FAIL"
+    return base_status
 
 
 def _write_step_summary(report: Dict[str, Any]) -> None:
@@ -1056,6 +1345,12 @@ def _write_step_summary(report: Dict[str, Any]) -> None:
             f"- Prefix: `{report.get('prefix')}`",
             f"- Verified: {report.get('verified_count')} / {report.get('expected_period_count')}",
             f"- Failures: {report.get('failure_counts') or {}}",
+            f"- Target verified: {report.get('target_verified')}",
+            f"- Inventory complete: {(report.get('inventory') or {}).get('inventory_complete')}",
+            f"- Inventory listing complete: {(report.get('inventory') or {}).get('listing_complete')}",
+            f"- Inventory listing error: {(report.get('inventory') or {}).get('listing_error')}",
+            f"- Inventory pagination error: {(report.get('inventory') or {}).get('pagination_error')}",
+            f"- Unexpected object keys: {(report.get('inventory') or {}).get('unexpected_object_keys') or []}",
             "",
             "| Period | Parquet | Manifest | Status | Detail |",
             "| --- | --- | --- | --- | --- |",
@@ -1102,16 +1397,75 @@ def main(args: Optional[List[str]] = None) -> int:
     else:
         periods = list(EXPECTED_PERIODS)
 
+    def _write_report(report: Dict[str, Any]) -> None:
+        output_path = Path(parsed.json_output)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as handle:
+            json.dump(report, handle, indent=2)
+        _write_step_summary(report)
+
+    backend_type = os.environ.get("SEC_ARCHIVE_BACKEND", "filesystem").strip().lower()
+    object_storage_backends = {
+        "s3",
+        "r2",
+        "object_storage",
+        "objectstorage",
+        "s3_compat",
+    }
+    target: Optional[Dict[str, str]] = None
+    if backend_type in object_storage_backends:
+        configured_bucket = os.environ.get("SEC_ARCHIVE_BUCKET")
+        configured_endpoint = os.environ.get("SEC_ARCHIVE_ENDPOINT_URL")
+        configured_prefix = os.environ.get("SEC_NORMALIZED_ARCHIVE_PREFIX")
+        try:
+            target = _validate_production_target(
+                configured_bucket, configured_endpoint, configured_prefix
+            )
+        except ProductionTargetError as exc:
+            report = {
+                "inspected_git_sha": _git_sha(),
+                "verification_timestamp": datetime.now(timezone.utc).isoformat(),
+                "target_verified": False,
+                "bucket": configured_bucket,
+                "prefix": configured_prefix,
+                "endpoint_url": configured_endpoint,
+                "expected_period_count": len(EXPECTED_PERIODS),
+                "requested_period_count": len(periods),
+                "inspected_period_count": 0,
+                "verified_count": 0,
+                "failure_counts": {},
+                "overall_status": "BLOCKED",
+                "period_results": [],
+                "inventory": {
+                    "inventory_complete": False,
+                    "listing_complete": False,
+                    "listing_error": "Target validation failed before R2 access.",
+                },
+                "error": f"ProductionTargetError: {exc}",
+            }
+            _write_report(report)
+            print(f"ERROR: production R2 target rejected: {exc}", file=sys.stderr)
+            return 1
+        # Keep the normalized prefix fixed for the backend construction.
+        os.environ["SEC_NORMALIZED_ARCHIVE_PREFIX"] = PRODUCTION_NORMALIZED_PREFIX
+
     # Construct backends.
     try:
         source_backend, normalized_backend = _construct_backends_from_environment()
     except Exception as exc:
-        # BLOCKED-style report
         report = {
             "inspected_git_sha": _git_sha(),
             "verification_timestamp": datetime.now(timezone.utc).isoformat(),
-            "bucket": None,
-            "prefix": None,
+            "target_verified": target is not None,
+            "bucket": (
+                target["bucket"] if target is not None else os.environ.get("SEC_ARCHIVE_BUCKET")
+            ),
+            "prefix": (
+                target["prefix"] if target is not None else os.environ.get("SEC_NORMALIZED_ARCHIVE_PREFIX")
+            ),
+            "endpoint_url": (
+                target["endpoint_url"] if target is not None else os.environ.get("SEC_ARCHIVE_ENDPOINT_URL")
+            ),
             "expected_period_count": len(EXPECTED_PERIODS),
             "requested_period_count": len(periods),
             "inspected_period_count": 0,
@@ -1119,18 +1473,45 @@ def main(args: Optional[List[str]] = None) -> int:
             "failure_counts": {},
             "overall_status": "BLOCKED",
             "period_results": [],
+            "inventory": {
+                "inventory_complete": False,
+                "listing_complete": False,
+                "listing_error": "Backend construction failed.",
+            },
             "error": f"{type(exc).__name__}: {exc}",
         }
-        output_path = Path(parsed.json_output)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(output_path, "w", encoding="utf-8") as handle:
-            json.dump(report, handle, indent=2)
-        _write_step_summary(report)
+        _write_report(report)
         print(f"ERROR: backend construction failed: {exc}", file=sys.stderr)
         return 1
 
     bucket = getattr(normalized_backend, "bucket", None)
     prefix = getattr(normalized_backend, "prefix", None)
+    if target is not None:
+        if bucket != target["bucket"] or prefix != target["prefix"]:
+            report = {
+                "inspected_git_sha": _git_sha(),
+                "verification_timestamp": datetime.now(timezone.utc).isoformat(),
+                "target_verified": False,
+                "bucket": bucket,
+                "prefix": prefix,
+                "endpoint_url": target["endpoint_url"],
+                "expected_period_count": len(EXPECTED_PERIODS),
+                "requested_period_count": len(periods),
+                "inspected_period_count": 0,
+                "verified_count": 0,
+                "failure_counts": {},
+                "overall_status": "BLOCKED",
+                "period_results": [],
+                "inventory": {
+                    "inventory_complete": False,
+                    "listing_complete": False,
+                    "listing_error": "Backend target does not match the approved target.",
+                },
+                "error": "Constructed backend bucket or prefix does not match the approved production target.",
+            }
+            _write_report(report)
+            print("ERROR: constructed backend target mismatch.", file=sys.stderr)
+            return 1
 
     results: List[Dict[str, Any]] = []
     failure_counts: Dict[str, int] = {}
@@ -1144,29 +1525,32 @@ def main(args: Optional[List[str]] = None) -> int:
         else:
             failure_counts[status] = failure_counts.get(status, 0) + 1
 
+    inventory = _inventory_normalized_objects(normalized_backend)
+
     # Overall status
     expected_count = len(EXPECTED_PERIODS)
-    overall_status = _compute_overall_status(periods, results)
+    overall_status = _compute_overall_status(periods, results, inventory=inventory)
 
     report = {
         "inspected_git_sha": _git_sha(),
         "verification_timestamp": datetime.now(timezone.utc).isoformat(),
+        "target_verified": target is not None,
         "bucket": bucket,
         "prefix": prefix,
+        "endpoint_url": (
+            target["endpoint_url"] if target is not None else os.environ.get("SEC_ARCHIVE_ENDPOINT_URL")
+        ),
         "expected_period_count": expected_count,
         "requested_period_count": len(periods),
         "inspected_period_count": len(results),
         "verified_count": verified_count,
         "failure_counts": failure_counts,
         "overall_status": overall_status,
+        "inventory": inventory,
         "period_results": results,
     }
 
-    output_path = Path(parsed.json_output)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(output_path, "w", encoding="utf-8") as handle:
-        json.dump(report, handle, indent=2)
-    _write_step_summary(report)
+    _write_report(report)
 
     print("NORMALIZED R2 READ-ONLY VERIFICATION")
     print(f"Bucket: {bucket}")
@@ -1175,8 +1559,10 @@ def main(args: Optional[List[str]] = None) -> int:
     print(f"Inspected periods: {len(periods)}")
     print(f"Verified: {verified_count}")
     print(f"Failures: {sum(failure_counts.values())}")
+    print(f"Inventory complete: {inventory.get('inventory_complete')}")
+    print(f"Inventory listing complete: {inventory.get('listing_complete')}")
     print(f"Overall: {overall_status}")
-    print(f"Report: {output_path}")
+    print(f"Report: {parsed.json_output}")
 
     if overall_status != "PASS":
         return 1

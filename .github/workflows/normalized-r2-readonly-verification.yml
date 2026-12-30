@@ -58,6 +58,28 @@ jobs:
           R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
 
+      - name: Enforce exact production R2 target
+        run: |
+          set -eu
+          if [ "${R2_BUCKET:-}" != "insider-trade-sec-archive" ]; then
+            echo "::error::R2_BUCKET_NAME must equal insider-trade-sec-archive."
+            exit 1
+          fi
+          expected_endpoint="https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com"
+          if [ "${R2_ENDPOINT:-}" != "$expected_endpoint" ]; then
+            echo "::error::R2_ENDPOINT must equal the approved Cloudflare account HTTPS endpoint with no path, query, fragment, or port."
+            exit 1
+          fi
+          if [ "${NORMALIZED_PREFIX:-}" != "sec-archives/normalized/" ]; then
+            echo "::error::The normalized prefix is fixed at sec-archives/normalized/."
+            exit 1
+          fi
+          echo "PASS: exact production R2 target validated."
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          NORMALIZED_PREFIX: "sec-archives/normalized/"
+
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
