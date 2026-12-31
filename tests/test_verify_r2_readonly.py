@@ -513,6 +513,51 @@ def _run_main_report(
     return rc, report, db_url, digest
 
 
+def test_main_creates_missing_report_parent_directory(tmp_path, monkeypatch):
+    """Regression: the verifier writes its JSON report when reports/ is absent."""
+    import scripts.verify_r2_readonly as mod
+
+    db_url, guard, digest, arch_dir = _make_archive_and_db(tmp_path)
+    backend = mod._backend_of(guard)
+
+    class _Settings:
+        sec_operational_retention_years = 3
+
+    monkeypatch.setattr("config.environment.load_environment", lambda: _Settings())
+    monkeypatch.setattr("scripts.verify_ingestion.build_archive_backend", lambda: backend)
+    monkeypatch.setattr(
+        mod,
+        "verify_read_only_database_role",
+        lambda url, *a, **k: _restricted_role_result(),
+    )
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("DATABASE_READ_ONLY_URL", db_url)
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setenv("DATABASE_URL_SOURCE", "DATABASE_READ_ONLY_URL")
+
+    reports_dir = tmp_path / "reports"
+    report_path = reports_dir / "raw-r2-verification-report.json"
+    assert not reports_dir.exists()
+
+    rc = mod.main(
+        [
+            "--skip-ticker-universe",
+            "--periods",
+            "2024-Q1",
+            "--json-output",
+            str(report_path),
+        ]
+    )
+    assert rc == 0
+    assert report_path.exists()
+    report = json.loads(report_path.read_text())
+    assert report["mode"] == "verification"
+    assert len(report["periods"]) == 1
+
+
 def test_report_complete_r2_read_only_pair(tmp_path, monkeypatch):
     rc, report, db_url, digest = _run_main_report(
         tmp_path,
