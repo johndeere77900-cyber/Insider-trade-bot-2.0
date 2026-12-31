@@ -15,6 +15,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import time
 import urllib.request
 import zipfile
@@ -66,6 +67,23 @@ class NormalizedBulkTransaction:
     record_hash: Optional[str] = None
     form_type: Optional[str] = "4"
     source_period: Optional[str] = None
+    # Structured conversion failures detected while normalizing numeric fields.
+    # Each entry is safe to report: it contains only the field name and a
+    # category/description, never the raw source value.
+    numeric_conversion_issues: List[Dict[str, str]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    """Safe, structured description of one validation failure.
+
+    The values here are constant rule descriptions. They never contain record
+    content such as names, CIKs, accession numbers or raw payload values.
+    """
+    category: str
+    field: str
+    rule: str
+    description: str
 
 
 @dataclass
@@ -73,6 +91,7 @@ class BulkValidationResult:
     """Validation result for a normalized transaction record."""
     is_valid: bool
     errors: List[str]
+    issues: List[ValidationIssue] = field(default_factory=list)
 
 
 def parse_sec_date(date_str: Optional[str]) -> Optional[str]:
@@ -525,21 +544,103 @@ def parse_dataset_zip(
 def normalize_bulk_record(raw_record: Dict[str, Any]) -> NormalizedBulkTransaction:
     """
     Normalize a raw bulk record into NormalizedBulkTransaction.
-    Enforces clean type conversion without loss of original data.
+    Enforces clean type conversion. Original SEC numeric strings remain
+    available in the raw source payload (raw_payload); the normalized
+    "shares" and "price_per_share" fields use float64 and are not exact
+    decimal preservation for every source value.
+
+    Numeric conversion is explicit:
+
+    - Missing/blank values become None with no conversion issue.
+    - Valid zero and signed finite values are preserved as floats.
+    - Malformed numeric strings and unsupported numeric formats are recorded in
+      ``numeric_conversion_issues`` so validation can reject the record instead
+      of silently dropping the value.
     """
-    def _float(val: Any) -> Optional[float]:
-        if val is None or val == "":
+    numeric_issues: List[Dict[str, str]] = []
+
+    def _float(val: Any, field_name: str) -> Optional[float]:
+        if val is None:
+            return None
+        if isinstance(val, bool):
+            numeric_issues.append(
+                {
+                    "field": field_name,
+                    "category": "unsupported_numeric_format",
+                    "rule": "boolean_not_numeric",
+                    "description": f"Unsupported boolean value for {field_name}.",
+                }
+            )
+            return None
+        if isinstance(val, (int, float)):
+            try:
+                number = float(val)
+            except (ValueError, TypeError, OverflowError):
+                numeric_issues.append(
+                    {
+                        "field": field_name,
+                        "category": "invalid_numeric_string",
+                        "rule": "not_a_number",
+                        "description": f"Numeric value for {field_name} could not be converted.",
+                    }
+                )
+                return None
+            if not math.isfinite(number):
+                numeric_issues.append(
+                    {
+                        "field": field_name,
+                        "category": "unsupported_numeric_format",
+                        "rule": "non_finite_number",
+                        "description": f"Non-finite numeric value for {field_name} is not supported.",
+                    }
+                )
+                return None
+            return number
+        if not isinstance(val, str):
+            numeric_issues.append(
+                {
+                    "field": field_name,
+                    "category": "unsupported_numeric_format",
+                    "rule": "unsupported_value_type",
+                    "description": f"Unsupported value type for {field_name}.",
+                }
+            )
+            return None
+        cleaned = val.strip()
+        if not cleaned:
             return None
         try:
-            return float(val)
-        except (ValueError, TypeError):
+            number = float(cleaned)
+        except (ValueError, TypeError, OverflowError):
+            numeric_issues.append(
+                {
+                    "field": field_name,
+                    "category": "invalid_numeric_string",
+                    "rule": "not_a_number",
+                    "description": f"Malformed numeric string for {field_name}.",
+                }
+            )
             return None
+        if not math.isfinite(number):
+            numeric_issues.append(
+                {
+                    "field": field_name,
+                    "category": "unsupported_numeric_format",
+                    "rule": "non_finite_number",
+                    "description": f"Non-finite numeric value for {field_name} is not supported.",
+                }
+            )
+            return None
+        return number
 
     def _str(val: Any) -> Optional[str]:
         if val is None:
             return None
         s = str(val).strip()
         return s if s else None
+
+    shares = _float(raw_record.get("shares"), "shares")
+    price_per_share = _float(raw_record.get("price_per_share"), "price_per_share")
 
     return NormalizedBulkTransaction(
         accession_number=_str(raw_record.get("accession_number")) or "",
@@ -552,8 +653,8 @@ def normalize_bulk_record(raw_record: Dict[str, Any]) -> NormalizedBulkTransacti
         filing_date=_str(raw_record.get("filing_date")),
         transaction_code=_str(raw_record.get("transaction_code")),
         security_title=_str(raw_record.get("security_title")),
-        shares=_float(raw_record.get("shares")),
-        price_per_share=_float(raw_record.get("price_per_share")),
+        shares=shares,
+        price_per_share=price_per_share,
         transaction_type=_str(raw_record.get("transaction_type")),
         acquired_disposed=_str(raw_record.get("acquired_disposed")),
         ownership_type=_str(raw_record.get("direct_indirect")),
@@ -565,6 +666,7 @@ def normalize_bulk_record(raw_record: Dict[str, Any]) -> NormalizedBulkTransacti
         source="SEC",
         record_hash=_str(raw_record.get("record_hash")),
         form_type=_str(raw_record.get("form_type")) or "4",
+        numeric_conversion_issues=numeric_issues,
     )
 
 
@@ -572,52 +674,122 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
     """
     Validate normalized transaction according to Section 5/9 rules.
     Does not silently discard invalid records; reports specific validation errors.
+
+    Each failure also emits a structured ValidationIssue with a constant, safe
+    description that contains no record content.
     """
     errors: List[str] = []
+    issues: List[ValidationIssue] = []
+
+    def _fail(
+        message: str,
+        *,
+        category: str,
+        field_name: str,
+        rule: str,
+        description: str,
+    ) -> None:
+        errors.append(message)
+        issues.append(
+            ValidationIssue(
+                category=category,
+                field=field_name,
+                rule=rule,
+                description=description,
+            )
+        )
 
     # Filing identity
     if not record.accession_number:
-        errors.append("Missing filing identity (accession_number)")
+        _fail(
+            "Missing filing identity (accession_number)",
+            category="missing_required_field",
+            field_name="accession_number",
+            rule="required",
+            description="Missing filing identity (accession_number).",
+        )
 
     if not record.form_type:
-        errors.append("Missing form type")
+        _fail(
+            "Missing form type",
+            category="missing_required_field",
+            field_name="form_type",
+            rule="required",
+            description="Missing form type.",
+        )
 
     # Issuer identity
     if not record.issuer_cik:
-        errors.append("Missing issuer identity (issuer_cik)")
+        _fail(
+            "Missing issuer identity (issuer_cik)",
+            category="missing_required_field",
+            field_name="issuer_cik",
+            rule="required",
+            description="Missing issuer identity (issuer_cik).",
+        )
 
     # Reporting owner identity
     has_raw_owners = bool(
         record.raw_payload.get("all_owners") or record.raw_payload.get("owner")
     )
     if not record.reporting_owner_cik and not record.reporting_owner_name and not has_raw_owners:
-        errors.append("Missing reporting owner identity (reporting_owner_cik, reporting_owner_name, and raw owners all empty)")
+        _fail(
+            "Missing reporting owner identity (reporting_owner_cik, reporting_owner_name, and raw owners all empty)",
+            category="missing_required_field",
+            field_name="reporting_owner_identity",
+            rule="required",
+            description="Missing reporting owner identity (reporting_owner_cik, reporting_owner_name, and raw owners all empty).",
+        )
 
     # Dates and temporal consistency
     if record.transaction_date:
         try:
             datetime.strptime(record.transaction_date, "%Y-%m-%d")
         except ValueError:
-            errors.append(f"Invalid transaction_date format: {record.transaction_date}")
+            _fail(
+                f"Invalid transaction_date format: {record.transaction_date}",
+                category="invalid_format",
+                field_name="transaction_date",
+                rule="iso_date",
+                description="Invalid transaction_date format; expected ISO date.",
+            )
 
     if record.filing_date:
         try:
             datetime.strptime(record.filing_date, "%Y-%m-%d")
         except ValueError:
-            errors.append(f"Invalid filing_date format: {record.filing_date}")
+            _fail(
+                f"Invalid filing_date format: {record.filing_date}",
+                category="invalid_format",
+                field_name="filing_date",
+                rule="iso_date",
+                description="Invalid filing_date format; expected ISO date.",
+            )
 
     if record.date_of_orig_submission:
         try:
             datetime.strptime(record.date_of_orig_submission, "%Y-%m-%d")
         except ValueError:
-            errors.append(f"Invalid date_of_orig_submission format: {record.date_of_orig_submission}")
+            _fail(
+                f"Invalid date_of_orig_submission format: {record.date_of_orig_submission}",
+                category="invalid_format",
+                field_name="date_of_orig_submission",
+                rule="iso_date",
+                description="Invalid date_of_orig_submission format; expected ISO date.",
+            )
 
     if record.transaction_date and record.filing_date:
         try:
             t_dt = datetime.strptime(record.transaction_date, "%Y-%m-%d")
             f_dt = datetime.strptime(record.filing_date, "%Y-%m-%d")
             if t_dt > f_dt and (t_dt - f_dt).days > 365:
-                errors.append(f"Transaction date ({record.transaction_date}) is >1 year ahead of filing date ({record.filing_date})")
+                _fail(
+                    f"Transaction date ({record.transaction_date}) is >1 year ahead of filing date ({record.filing_date})",
+                    category="temporal_inconsistency",
+                    field_name="transaction_date",
+                    rule="within_one_year_of_filing_date",
+                    description="Transaction date is more than one year ahead of filing date.",
+                )
         except ValueError:
             pass
 
@@ -626,29 +798,180 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
         "P", "S", "A", "D", "F", "I", "M", "C", "E", "H", "O", "X", "G", "L", "W", "Z", "J", "K", "U"
     }
     if record.transaction_code and record.transaction_code.upper() not in valid_codes:
-        errors.append(f"Invalid transaction code: {record.transaction_code}")
+        _fail(
+            f"Invalid transaction code: {record.transaction_code}",
+            category="invalid_value",
+            field_name="transaction_code",
+            rule="allowed_code",
+            description="Invalid transaction code.",
+        )
 
     if record.acquired_disposed and record.acquired_disposed.upper() not in {"A", "D"}:
-        errors.append(f"Invalid acquired_disposed indicator: {record.acquired_disposed}")
+        _fail(
+            f"Invalid acquired_disposed indicator: {record.acquired_disposed}",
+            category="invalid_value",
+            field_name="acquired_disposed",
+            rule="allowed_indicator",
+            description="Invalid acquired_disposed indicator; expected A or D.",
+        )
 
     if record.ownership_type and record.ownership_type.upper() not in {"D", "I"}:
-        errors.append(f"Invalid ownership_type indicator: {record.ownership_type}")
+        _fail(
+            f"Invalid ownership_type indicator: {record.ownership_type}",
+            category="invalid_value",
+            field_name="ownership_type",
+            rule="allowed_indicator",
+            description="Invalid ownership_type indicator; expected D or I.",
+        )
 
-    # Numeric checks
-    if record.shares is not None and record.shares < 0:
-        errors.append(f"Negative shares value: {record.shares}")
+    # Numeric conversion failures: malformed values must not disappear.
+    for conversion_issue in record.numeric_conversion_issues or []:
+        field_name = str(conversion_issue.get("field") or "numeric_field")
+        category = str(conversion_issue.get("category") or "invalid_numeric_string")
+        rule = str(conversion_issue.get("rule") or "not_a_number")
+        _fail(
+            f"Invalid numeric value in {field_name} ({category})",
+            category="numeric_conversion",
+            field_name=field_name,
+            rule=rule,
+            description=f"Malformed or unsupported numeric value in {field_name}.",
+        )
 
-    if record.price_per_share is not None and record.price_per_share < 0:
-        errors.append(f"Negative price_per_share value: {record.price_per_share}")
+    # Numeric sign policy (SEC Ownership XML schema evidence).
+    #
+    # Evidence sources (SEC-published):
+    #   1. Insider Transactions Data Sets README (2022-08-23), sections 5.3
+    #      (NONDERIV_TRANS) and 5.5 (DERIV_TRANS):
+    #        TRANS_SHARES: "Transaction shares reported when Securities
+    #          Acquired (A) or Disposed of (D)."  Data type NUMBER(16,2),
+    #          nullable. No non-negativity or CHECK constraint is stated.
+    #        TRANS_PRICEPERSHARE: "Price of non-Derivative Transaction
+    #          Security." / "Price of Derivative Security."  Data type
+    #          NUMBER(16,2), nullable. No non-negativity or CHECK constraint.
+    #   2. EDGAR Ownership XML Technical Specification (published
+    #      documentation of the ownershipDocument XSD, versions v3 and v5.x):
+    #      the element tables list transactionShares and
+    #      transactionPricePerShare with type "decimal value" and no
+    #      documented minInclusive / minExclusive / pattern facet (occurrence
+    #      markers such as cm(4)/cm(8) describe decimal precision, not value
+    #      bounds). This is documentation of the schema, not a direct
+    #      inspection of the current XSD file.
+    #   3. SEC EDGAR Filer Manual, Form 4 section: no "cannot be a negative
+    #      number" statement for transaction shares or transaction price per
+    #      share. (By contrast, the Filer Manual explicitly states "Number of
+    #      Shares or Other Units To Be Sold: Cannot be a negative number" for
+    #      Form 144, showing the SEC states non-negativity where it intends it.)
+    #   4. The SEC states the data is published "as-filed" and "may contain
+    #      redundancies, inconsistencies, and discrepancies" (README sec. 3).
+    #
+    # DISCLOSURE: the SEC Ownership XML v5.6 specification ZIP and its XSD
+    # files were not retrieved or directly inspected in this environment (SEC
+    # rate-limits automated retrieval). The evidence above comes from
+    # SEC-published PDF documentation of the schema and the data dictionary.
+    # The absence of a documented non-negativity constraint in that older
+    # published documentation does not by itself prove the contents of an
+    # inaccessible current XSD. The policy below follows the published
+    # documentation and the as-filed data contract; it does not claim direct
+    # v5.6 XSD verification.
+    #
+    # Conclusion (field by field):
+    #   shares: published documentation supports a decimal field with no
+    #     documented non-negativity constraint. Negative finite values are
+    #     accepted as source values. Downstream consumers (e.g. form4clean)
+    #     may classify negative magnitudes as data-quality anomalies, but that
+    #     is an anomaly label, not a documented schema violation.
+    #   price_per_share: published documentation supports a decimal field with
+    #     no documented non-negativity constraint. Negative finite values are
+    #     accepted as source values.
+    #
+    # Numeric precision (documentation only; no implementation change):
+    #   Original SEC numeric strings remain available in the raw source
+    #   payload (raw_payload). The normalized "shares" and "price_per_share"
+    #   columns use float64. Float64 is not exact decimal preservation for
+    #   every source value. The float64 projection is not described as
+    #   lossless. The Parquet schema and numeric conversion implementation are
+    #   unchanged by this documentation correction.
+    #
+    # Direction is carried by the separate TRANS_ACQUIRED_DISP_CD field (A/D);
+    # the share count and price are signed-capable numeric fields at the source.
+    # Therefore a negative (but otherwise well-formed, finite) value is
+    # accepted as a signed source value and is NOT rejected here. Only
+    # malformed, non-finite, or unsupported numeric values are rejected (see
+    # the numeric conversion checks above), and those failures are preserved in
+    # numeric_conversion_issues so the record is rejected fail-closed rather
+    # than silently repaired.
 
     # Source and raw payload
     if not record.source_url:
-        errors.append("Missing source URL/reference")
+        _fail(
+            "Missing source URL/reference",
+            category="missing_required_field",
+            field_name="source_url",
+            rule="required",
+            description="Missing source URL/reference.",
+        )
 
     if not record.raw_payload:
-        errors.append("Missing raw source payload")
+        _fail(
+            "Missing raw source payload",
+            category="missing_required_field",
+            field_name="raw_payload",
+            rule="required",
+            description="Missing raw source payload.",
+        )
 
     return BulkValidationResult(
         is_valid=len(errors) == 0,
         errors=errors,
+        issues=issues,
     )
+
+
+def summarize_validation_diagnostics(
+    total_records: int,
+    valid_records: int,
+    invalid_record_issues: List[List[ValidationIssue]],
+    *,
+    max_examples: int = 5,
+) -> Dict[str, Any]:
+    """Aggregate rejected-record diagnostics into a bounded, safe report.
+
+    The report contains counts only plus a small number of constant rule
+    descriptions. Record content and raw payload values are never included.
+    """
+    category_counts: Dict[str, int] = {}
+    field_counts: Dict[str, int] = {}
+    rule_counts: Dict[str, int] = {}
+    examples: List[Dict[str, str]] = []
+    seen_examples: set[tuple[str, str, str, str]] = set()
+    seen_issue_types: set[tuple[str, str, str, str]] = set()
+
+    for issues in invalid_record_issues:
+        for issue in issues:
+            category_counts[issue.category] = category_counts.get(issue.category, 0) + 1
+            field_counts[issue.field] = field_counts.get(issue.field, 0) + 1
+            rule_counts[issue.rule] = rule_counts.get(issue.rule, 0) + 1
+            key = (issue.category, issue.field, issue.rule, issue.description)
+            seen_issue_types.add(key)
+            if key not in seen_examples and len(examples) < max(0, max_examples):
+                seen_examples.add(key)
+                examples.append(
+                    {
+                        "category": issue.category,
+                        "field": issue.field,
+                        "rule": issue.rule,
+                        "description": issue.description,
+                    }
+                )
+
+    return {
+        "total_records": int(total_records),
+        "valid_records": int(valid_records),
+        "invalid_records": len(invalid_record_issues),
+        "issue_category_counts": dict(sorted(category_counts.items())),
+        "field_counts": dict(sorted(field_counts.items())),
+        "rule_counts": dict(sorted(rule_counts.items())),
+        "examples": examples,
+        "examples_limit": int(max(0, max_examples)),
+        "examples_truncated": len(seen_issue_types) > len(examples),
+    }
