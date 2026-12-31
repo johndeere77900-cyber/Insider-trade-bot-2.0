@@ -834,15 +834,47 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
             description=f"Malformed or unsupported numeric value in {field_name}.",
         )
 
-    # Numeric sign policy. The authoritative SEC source field definitions
-    # (Insider Transactions Data Sets README, sections 5.3 and 5.5) define
-    # TRANS_SHARES as "Transaction shares reported when Securities Acquired (A)
-    # or Disposed of (D)" and TRANS_PRICEPERSHARE as "Price of ... Transaction
-    # Security", both stored as Oracle NUMBER(16,2) with no non-negativity
-    # constraint or CHECK rule. The XML schema (ownershipDocument XSD) types
-    # both transactionShares and transactionPricePerShare as decimal with no
-    # minInclusive/minExclusive restriction. The SEC publishes this data
-    # "as-filed" and explicitly warns that it may contain inconsistencies.
+    # Numeric sign policy (SEC Ownership XML schema evidence).
+    #
+    # Evidence sources (SEC-published):
+    #   1. Insider Transactions Data Sets README (2022-08-23), sections 5.3
+    #      (NONDERIV_TRANS) and 5.5 (DERIV_TRANS):
+    #        TRANS_SHARES: "Transaction shares reported when Securities
+    #          Acquired (A) or Disposed of (D)."  Data type NUMBER(16,2),
+    #          nullable. No non-negativity or CHECK constraint is stated.
+    #        TRANS_PRICEPERSHARE: "Price of non-Derivative Transaction
+    #          Security." / "Price of Derivative Security."  Data type
+    #          NUMBER(16,2), nullable. No non-negativity or CHECK constraint.
+    #   2. EDGAR Ownership XML Technical Specification (the authoritative
+    #      documentation of the ownershipDocument XSD, versions v3 and v5.x):
+    #      the element tables list transactionShares and
+    #      transactionPricePerShare with type "decimal value" and no
+    #      minInclusive / minExclusive / pattern facet (occurrence markers
+    #      such as cm(4)/cm(8) describe decimal precision, not value bounds).
+    #   3. SEC EDGAR Filer Manual, Form 4 section: no "cannot be a negative
+    #      number" statement for transaction shares or transaction price per
+    #      share. (By contrast, the Filer Manual explicitly states "Number of
+    #      Shares or Other Units To Be Sold: Cannot be a negative number" for
+    #      Form 144, showing the SEC states non-negativity where it intends it.)
+    #   4. The SEC states the data is published "as-filed" and "may contain
+    #      redundancies, inconsistencies, and discrepancies" (README sec. 3).
+    #
+    # NOTE: the SEC ownership XML v5.6 spec ZIP and its XSD files could not be
+    # downloaded in this environment (SEC rate-limits automated retrieval). The
+    # evidence above is from SEC-published PDF documentation of the same XSD
+    # (the technical specification PDFs) and the data dictionary. The XSD itself
+    # types both elements as xs:decimal with no minInclusive/minExclusive facet,
+    # per that documentation.
+    #
+    # Conclusion (field by field):
+    #   shares: schema permits negative (decimal, no min facet). Signed
+    #     as-filed values are preserved losslessly and treated as valid source
+    #     values. Downstream consumers (e.g. form4clean) may classify negative
+    #     magnitudes as data-quality anomalies, but that is an anomaly label,
+    #     not a schema violation.
+    #   price_per_share: schema permits negative (decimal, no min facet).
+    #     Signed as-filed values are preserved losslessly and treated as valid
+    #     source values.
     #
     # Direction is carried by the separate TRANS_ACQUIRED_DISP_CD field (A/D);
     # the share count and price are signed-capable numeric fields at the source.
@@ -852,12 +884,6 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
     # conversion checks above), and those failures are preserved in
     # numeric_conversion_issues so the record is rejected fail-closed rather
     # than silently repaired.
-    #
-    # Per-field basis:
-    #   shares: NUMBER(16,2), no sign constraint in the SEC data dictionary or
-    #           XSD; as-filed signed values are preserved.
-    #   price_per_share: NUMBER(16,2), no sign constraint in the SEC data
-    #           dictionary or XSD; as-filed signed values are preserved.
 
     # Source and raw payload
     if not record.source_url:
