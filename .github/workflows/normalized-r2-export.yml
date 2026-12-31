@@ -1,0 +1,436 @@
+name: Normalized R2 Archive Export
+
+# Manually triggered normalized SEC archive export.
+#
+# Safety properties:
+# - workflow_dispatch only. No push, pull_request, schedule or automatic run.
+# - Dry-run is the default mode. Execute requires the exact confirmation text.
+# - The period range is fixed at 2006-Q1 through 2026-Q3 (83 periods).
+# - The exact production R2 bucket, endpoint and normalized prefix are checked
+#   before any archive access.
+# - Raw archive verification and the all-83 dry-run use only the existing
+#   read-only R2 credentials and the dedicated read-only database secret.
+# - Execute runs in a separate job with the existing write-capable R2
+#   credential pair only. It receives no database secret.
+# - Post-export normalized verification uses only read-only credentials.
+# - Reports are uploaded as workflow artifacts even on failure.
+# - No secret value is printed.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode: dry-run (default) or execute"
+        type: choice
+        required: true
+        default: "dry-run"
+        options:
+          - "dry-run"
+          - "execute"
+      confirm_execute:
+        description: "Type EXECUTE_NORMALIZED_EXPORT to allow the execute job"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Raw verification and all-83 normalized dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Validate mode and confirmation
+        run: |
+          set -eu
+          if [ "${MODE}" = "execute" ]; then
+            if [ "${CONFIRM_EXECUTE}" != "EXECUTE_NORMALIZED_EXPORT" ]; then
+              echo "::error::Execute mode requires confirm_execute=EXECUTE_NORMALIZED_EXPORT."
+              exit 1
+            fi
+            echo "PASS: execute confirmation accepted."
+          elif [ "${MODE}" = "dry-run" ]; then
+            echo "PASS: dry-run mode selected."
+          else
+            echo "::error::Unsupported mode '${MODE}'. Expected dry-run or execute."
+            exit 1
+          fi
+        env:
+          MODE: ${{ inputs.mode }}
+          CONFIRM_EXECUTE: ${{ inputs.confirm_execute }}
+
+      - name: Require read-only secrets
+        run: |
+          set -eu
+          missing=0
+          if [ -z "${R2_RO_KEY:-}" ]; then
+            echo "::error::R2_READ_ONLY_ACCESS_KEY_ID secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_RO_SECRET:-}" ]; then
+            echo "::error::R2_READ_ONLY_SECRET_ACCESS_KEY secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_BUCKET:-}" ]; then
+            echo "::error::R2_BUCKET_NAME secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_ENDPOINT:-}" ]; then
+            echo "::error::R2_ENDPOINT secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${SEC_USER_AGENT:-}" ]; then
+            echo "::error::SEC_USER_AGENT secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${DB_RO_URL:-}" ]; then
+            echo "::error::DATABASE_READ_ONLY_URL secret is missing or empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Required read-only secrets are missing. Failing before any archive or database access."
+            exit 1
+          fi
+          echo "PASS: required read-only secrets are present."
+        env:
+          R2_RO_KEY: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_RO_SECRET: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          DB_RO_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+
+      - name: Enforce exact production R2 target
+        run: |
+          set -eu
+          if [ "${R2_BUCKET:-}" != "insider-trade-sec-archive" ]; then
+            echo "::error::R2_BUCKET_NAME must equal insider-trade-sec-archive."
+            exit 1
+          fi
+          if [ "${R2_ENDPOINT:-}" != "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com" ]; then
+            echo "::error::R2_ENDPOINT must equal the approved Cloudflare endpoint with no path, query, fragment or port."
+            exit 1
+          fi
+          if [ "${NORMALIZED_PREFIX:-}" != "sec-archives/normalized/" ]; then
+            echo "::error::The normalized prefix is fixed at sec-archives/normalized/."
+            exit 1
+          fi
+          echo "PASS: exact production R2 target validated."
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          NORMALIZED_PREFIX: "sec-archives/normalized/"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Self-check read-only raw archive guard
+        run: python scripts/verify_r2_readonly.py --self-check
+
+      - name: Verify all 83 raw SEC archives through read-only R2 and database
+        run: |
+          set -eu
+          periods="$(python -c "from scripts.verify_normalized_r2_readonly import EXPECTED_PERIODS; print(','.join(EXPECTED_PERIODS))")"
+          python scripts/verify_r2_readonly.py \
+            --periods "$periods" \
+            --json-output reports/raw-r2-verification-report.json
+        env:
+          R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          SEC_ARCHIVE_BACKEND: "s3"
+          SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_REGION: "auto"
+          SEC_OPERATIONAL_RETENTION_YEARS: "3"
+
+      - name: Run all-83 normalized dry-run with read-only R2 credentials
+        run: |
+          set -eu
+          python -m archive.normalized_export \
+            --start 2006-Q1 \
+            --end 2026-Q3 \
+            --dry-run \
+            --report reports/normalized-export-dry-run.json
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = json.loads(Path("reports/normalized-export-dry-run.json").read_text())
+          periods = report.get("periods") or []
+          statuses = [item.get("status") for item in periods]
+          assert report.get("mode") == "dry-run", report.get("mode")
+          assert report.get("success") is True, report.get("overall_status")
+          assert report.get("overall_status") == "PASS", report.get("overall_status")
+          assert report.get("candidate_periods") == 83, report.get("candidate_periods")
+          assert len(periods) == 83, len(periods)
+          assert all(status in {"eligible", "already_normalized"} for status in statuses), statuses
+          print("PASS: all 83 candidates are eligible or already normalized in dry-run.")
+          PY
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          SEC_ARCHIVE_BACKEND: "s3"
+          SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          SEC_NORMALIZED_ARCHIVE_PREFIX: "sec-archives/normalized/"
+          AWS_REGION: "auto"
+          APP_ENVIRONMENT: "production"
+          SEC_OPERATIONAL_RETENTION_YEARS: "3"
+
+      - name: Upload preflight reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: normalized-export-preflight-reports
+          path: |
+            reports/raw-r2-verification-report.json
+            reports/normalized-export-dry-run.json
+          if-no-files-found: warn
+
+  execute:
+    name: Normalized archive execute export
+    needs: preflight
+    if: ${{ inputs.mode == 'execute' && inputs.confirm_execute == 'EXECUTE_NORMALIZED_EXPORT' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Require write-capable R2 secrets
+        run: |
+          set -eu
+          missing=0
+          if [ -z "${R2_WRITE_KEY:-}" ]; then
+            echo "::error::R2_ACCESS_KEY_ID secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_WRITE_SECRET:-}" ]; then
+            echo "::error::R2_SECRET_ACCESS_KEY secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_BUCKET:-}" ]; then
+            echo "::error::R2_BUCKET_NAME secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_ENDPOINT:-}" ]; then
+            echo "::error::R2_ENDPOINT secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${SEC_USER_AGENT:-}" ]; then
+            echo "::error::SEC_USER_AGENT secret is missing or empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Required execute secrets are missing. Failing before any archive write."
+            exit 1
+          fi
+          echo "PASS: required execute secrets are present."
+        env:
+          R2_WRITE_KEY: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_WRITE_SECRET: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+
+      - name: Enforce exact production R2 target
+        run: |
+          set -eu
+          if [ "${R2_BUCKET:-}" != "insider-trade-sec-archive" ]; then
+            echo "::error::R2_BUCKET_NAME must equal insider-trade-sec-archive."
+            exit 1
+          fi
+          if [ "${R2_ENDPOINT:-}" != "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com" ]; then
+            echo "::error::R2_ENDPOINT must equal the approved Cloudflare endpoint with no path, query, fragment or port."
+            exit 1
+          fi
+          if [ "${NORMALIZED_PREFIX:-}" != "sec-archives/normalized/" ]; then
+            echo "::error::The normalized prefix is fixed at sec-archives/normalized/."
+            exit 1
+          fi
+          echo "PASS: exact production R2 target validated."
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          NORMALIZED_PREFIX: "sec-archives/normalized/"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Execute export of all 83 normalized archives
+        run: |
+          set -eu
+          python -m archive.normalized_export \
+            --start 2006-Q1 \
+            --end 2026-Q3 \
+            --execute \
+            --report reports/normalized-export-execute.json
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          SEC_ARCHIVE_BACKEND: "s3"
+          SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          SEC_NORMALIZED_ARCHIVE_PREFIX: "sec-archives/normalized/"
+          AWS_REGION: "auto"
+          APP_ENVIRONMENT: "production"
+          SEC_OPERATIONAL_RETENTION_YEARS: "3"
+
+      - name: Verify execute report covers all 83 candidates
+        if: always()
+        run: |
+          set -eu
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path("reports/normalized-export-execute.json")
+          if not path.exists():
+              raise SystemExit("Execute report is missing.")
+          report = json.loads(path.read_text())
+          periods = report.get("periods") or []
+          statuses = [item.get("status") for item in periods]
+          if report.get("candidate_periods") != 83 or len(periods) != 83:
+              raise SystemExit("Execute report does not cover all 83 candidates.")
+          if report.get("overall_status") != "PASS":
+              raise SystemExit(f"Execute export failed: {report.get('failure_status_counts')}")
+          if not all(status in {"converted", "recovered", "already_normalized"} for status in statuses):
+              raise SystemExit("Execute report contains a non-success period status.")
+          print("PASS: execute report covers all 83 candidates.")
+          PY
+
+      - name: Upload execute report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: normalized-export-execute-report
+          path: reports/normalized-export-execute.json
+          if-no-files-found: warn
+
+  post-export-verification:
+    name: Post-export normalized R2 read-only verification
+    needs: [preflight, execute]
+    if: ${{ always() && inputs.mode == 'execute' && needs.execute.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: Require read-only secrets
+        run: |
+          set -eu
+          missing=0
+          if [ -z "${R2_RO_KEY:-}" ]; then
+            echo "::error::R2_READ_ONLY_ACCESS_KEY_ID secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_RO_SECRET:-}" ]; then
+            echo "::error::R2_READ_ONLY_SECRET_ACCESS_KEY secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_BUCKET:-}" ]; then
+            echo "::error::R2_BUCKET_NAME secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${R2_ENDPOINT:-}" ]; then
+            echo "::error::R2_ENDPOINT secret is missing or empty."
+            missing=1
+          fi
+          if [ -z "${SEC_USER_AGENT:-}" ]; then
+            echo "::error::SEC_USER_AGENT secret is missing or empty."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "::error::Required read-only verification secrets are missing."
+            exit 1
+          fi
+          echo "PASS: required read-only verification secrets are present."
+        env:
+          R2_RO_KEY: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_RO_SECRET: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+
+      - name: Enforce exact production R2 target
+        run: |
+          set -eu
+          if [ "${R2_BUCKET:-}" != "insider-trade-sec-archive" ]; then
+            echo "::error::R2_BUCKET_NAME must equal insider-trade-sec-archive."
+            exit 1
+          fi
+          if [ "${R2_ENDPOINT:-}" != "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com" ]; then
+            echo "::error::R2_ENDPOINT must equal the approved Cloudflare endpoint with no path, query, fragment or port."
+            exit 1
+          fi
+          if [ "${NORMALIZED_PREFIX:-}" != "sec-archives/normalized/" ]; then
+            echo "::error::The normalized prefix is fixed at sec-archives/normalized/."
+            exit 1
+          fi
+          echo "PASS: exact production R2 target validated."
+        env:
+          R2_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          NORMALIZED_PREFIX: "sec-archives/normalized/"
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Self-check read-only normalized archive guard
+        run: python scripts/verify_normalized_r2_readonly.py --self-check
+
+      - name: Verify all 83 normalized archives through read-only R2
+        run: |
+          python scripts/verify_normalized_r2_readonly.py \
+            --json-output reports/normalized-r2-post-export-verification.json
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          SEC_ARCHIVE_BACKEND: "s3"
+          SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+          SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          SEC_NORMALIZED_ARCHIVE_PREFIX: "sec-archives/normalized/"
+          AWS_REGION: "auto"
+          SEC_OPERATIONAL_RETENTION_YEARS: "3"
+
+      - name: Upload post-export verification report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: normalized-r2-post-export-verification-report
+          path: reports/normalized-r2-post-export-verification.json
+          if-no-files-found: warn

@@ -271,6 +271,28 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def manifests_equivalent(left: Any, right: Any, *, ignore_created_at: bool = True) -> bool:
+    """Compare two normalized manifests, ignoring only volatile ``created_at``.
+
+    Accepts manifests or their dict forms. Every other field must match exactly.
+    """
+    def _as_dict(value: Any) -> Dict[str, Any]:
+        if isinstance(value, NormalizedArchiveManifest):
+            return value.to_dict()
+        if isinstance(value, dict):
+            return dict(value)
+        raise TypeError(
+            "Manifest comparison requires NormalizedArchiveManifest or dict values."
+        )
+
+    left_dict = _as_dict(left)
+    right_dict = _as_dict(right)
+    if ignore_created_at:
+        left_dict.pop("created_at", None)
+        right_dict.pop("created_at", None)
+    return left_dict == right_dict
+
+
 def _normalize_period(period: str) -> str:
     from data.acquisition_state import AcquisitionStateManager
 
@@ -586,6 +608,26 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
         m = os.path.exists(self._manifest_path(period))
         return (p and not m) or (m and not p)
 
+    def read_pair_components(self, period: str) -> Dict[str, Any]:
+        parquet_path = self._parquet_path(period)
+        manifest_path = self._manifest_path(period)
+        parquet_exists = os.path.exists(parquet_path)
+        manifest_exists = os.path.exists(manifest_path)
+        parquet_bytes = None
+        manifest = None
+        if parquet_exists:
+            with open(parquet_path, "rb") as handle:
+                parquet_bytes = handle.read()
+        if manifest_exists:
+            with open(manifest_path, "r", encoding="utf-8") as handle:
+                manifest = NormalizedArchiveManifest.from_dict(json.load(handle))
+        return {
+            "parquet_exists": parquet_exists,
+            "manifest_exists": manifest_exists,
+            "parquet_bytes": parquet_bytes,
+            "manifest": manifest,
+        }
+
     def list(self) -> List[str]:
         periods = []
         for fname in os.listdir(self.base_path):
@@ -668,9 +710,7 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
                     with open(manifest_path, "r", encoding="utf-8") as f:
                         existing_manifest = NormalizedArchiveManifest.from_dict(json.load(f))
                 if existing_manifest is not None:
-                    _exist = {k: v for k, v in existing_manifest.to_dict().items() if k != "created_at"}
-                    _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-                    if _exist == _incoming:
+                    if manifests_equivalent(existing_manifest, incoming):
                         return existing_manifest
                     raise NormalizedArchiveExistsError(
                         f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
@@ -710,9 +750,7 @@ class FilesystemNormalizedArchive(NormalizedArchiveInterface):
                 except FileExistsError:
                     with open(manifest_path, "r", encoding="utf-8") as _f:
                         _competing_manifest = NormalizedArchiveManifest.from_dict(json.load(_f))
-                    _exist = {k: v for k, v in _competing_manifest.to_dict().items() if k != "created_at"}
-                    _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-                    if _exist == _incoming:
+                    if manifests_equivalent(_competing_manifest, incoming):
                         return _competing_manifest
                     raise NormalizedArchiveExistsError(
                         f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
@@ -816,6 +854,33 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
         p = self._object_exists(self._parquet_key(period))
         m = self._object_exists(self._manifest_key(period))
         return (p and not m) or (m and not p)
+
+    def read_pair_components(self, period: str) -> Dict[str, Any]:
+        norm_period = self._normalize_period(period)
+        parquet_key = self._parquet_key(norm_period)
+        manifest_key = self._manifest_key(norm_period)
+        parquet_exists = self._object_exists(parquet_key)
+        manifest_exists = self._object_exists(manifest_key)
+        parquet_bytes = None
+        manifest = None
+        client = self._get_client()
+        try:
+            if parquet_exists:
+                response = client.get_object(Bucket=self.bucket, Key=parquet_key)
+                parquet_bytes = response["Body"].read()
+            if manifest_exists:
+                response = client.get_object(Bucket=self.bucket, Key=manifest_key)
+                manifest = NormalizedArchiveManifest.from_dict(
+                    json.loads(response["Body"].read().decode("utf-8"))
+                )
+        except Exception as exc:
+            raise NormalizedArchiveError(str(exc)) from exc
+        return {
+            "parquet_exists": parquet_exists,
+            "manifest_exists": manifest_exists,
+            "parquet_bytes": parquet_bytes,
+            "manifest": manifest,
+        }
 
     def list(self) -> List[str]:
         client = self._get_client()
@@ -925,9 +990,7 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
                 raise NormalizedArchiveError(str(exc)) from exc
 
         if existing_manifest is not None:
-            _exist = {k: v for k, v in existing_manifest.to_dict().items() if k != "created_at"}
-            _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-            if _exist == _incoming:
+            if manifests_equivalent(existing_manifest, incoming):
                 return existing_manifest
             raise NormalizedArchiveExistsError(
                 f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
@@ -1003,7 +1066,7 @@ class S3NormalizedArchive(NormalizedArchiveInterface):
                     competing_manifest = NormalizedArchiveManifest.from_dict(
                         json.loads(competing_bytes.decode("utf-8"))
                     )
-                    if competing_manifest.to_dict() != incoming.to_dict():
+                    if not manifests_equivalent(competing_manifest, incoming):
                         raise NormalizedArchiveExistsError(
                             f"Concurrent manifest conflict for period '{norm_period}'."
                         ) from exc
@@ -1397,9 +1460,7 @@ def _s3_normalized_recover(
 
         # Existing manifest validation/conflict.
         if existing_manifest_obj is not None:
-            _exist = {k: v for k, v in existing_manifest_obj.to_dict().items() if k != "created_at"}
-            _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-            if _exist != _incoming:
+            if not manifests_equivalent(existing_manifest_obj, incoming):
                 raise NormalizedArchiveExistsError(
                     f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
                 )
@@ -1454,9 +1515,7 @@ def _s3_normalized_recover(
                         )
                     except Exception as inner:
                         raise NormalizedArchiveError(str(inner)) from inner
-                    _exist = {k: v for k, v in competing_manifest.to_dict().items() if k != "created_at"}
-                    _incoming = {k: v for k, v in incoming.to_dict().items() if k != "created_at"}
-                    if _exist != _incoming:
+                    if not manifests_equivalent(competing_manifest, incoming):
                         raise NormalizedArchiveExistsError(
                             f"Concurrent manifest upload conflict for period '{norm_period}'."
                         ) from exc
@@ -1503,6 +1562,156 @@ S3NormalizedArchive.recover_incomplete = _s3_normalized_recover
 S3NormalizedArchive.repair = _s3_normalized_recover
 S3NormalizedArchive.repair_period = _s3_normalized_recover
 S3NormalizedArchive.recover_normalized_archive = _s3_normalized_recover
+
+
+def _filesystem_normalized_recover(
+    self,
+    period,
+    parquet_bytes=None,
+    manifest=None,
+    *args,
+    **kwargs,
+):
+    """Recover one missing side of a local normalized pair without overwriting."""
+    if parquet_bytes is None and args:
+        parquet_bytes = args[0]
+        args = args[1:]
+    if manifest is None and args:
+        manifest = args[0]
+        args = args[1:]
+    if parquet_bytes is None:
+        for key in ("parquet", "parquet_bytes_input", "parquet_data", "bytes"):
+            if kwargs.get(key) is not None:
+                parquet_bytes = kwargs.pop(key)
+                break
+    if manifest is None:
+        for key in (
+            "manifest",
+            "normalized_manifest",
+            "expected_manifest",
+            "expected_normalized_manifest",
+            "manifest_input",
+        ):
+            if kwargs.get(key) is not None:
+                manifest = kwargs.pop(key)
+                break
+
+    norm_period = self._normalize_period(period)
+    original_manifest = _resolve_original_normalized_manifest(norm_period, **kwargs)
+    if original_manifest is None:
+        raise NormalizedArchiveIntegrityError(
+            f"Original SEC manifest is required for recovery of period '{norm_period}'."
+        )
+
+    parquet_key = self._parquet_key(norm_period) if hasattr(self, "_parquet_key") else self.parquet_object_key(norm_period)
+    with self._publish_lock:
+        current = self.read_pair_components(norm_period)
+        existing_parquet = current["parquet_bytes"]
+        existing_manifest = current["manifest"]
+        if existing_parquet is None and existing_manifest is None:
+            raise NormalizedArchiveIntegrityError(
+                f"No normalized object exists for recovery of period '{norm_period}'."
+            )
+        if parquet_bytes is None:
+            if existing_parquet is None:
+                raise NormalizedArchiveError(
+                    f"parquet_bytes is required for recovery of period '{norm_period}'."
+                )
+            parquet_bytes = existing_parquet
+        parquet_bytes = bytes(parquet_bytes)
+        calc_sha = _sha256_bytes(parquet_bytes)
+        calc_size = len(parquet_bytes)
+        if manifest is None:
+            if existing_manifest is None:
+                raise NormalizedArchiveError(
+                    f"manifest is required for recovery of period '{norm_period}'."
+                )
+            manifest = existing_manifest
+        if isinstance(manifest, dict):
+            manifest = NormalizedArchiveManifest.from_dict(manifest)
+        _validate_expected_normalized_manifest(
+            manifest, norm_period, calc_sha, calc_size, parquet_key
+        )
+        incoming_dict = manifest.to_dict()
+        if not str(incoming_dict.get("parquet_object_key", "")).strip():
+            incoming_dict["parquet_object_key"] = parquet_key
+        incoming_dict["parquet_sha256"] = calc_sha
+        incoming_dict["parquet_size_bytes"] = calc_size
+        incoming = NormalizedArchiveManifest.from_dict(incoming_dict)
+        _validate_normalized_manifest_for_recovery(incoming, norm_period, calc_sha, calc_size)
+        _validate_normalized_parquet_bytes_for_recovery(parquet_bytes, incoming)
+        _verify_original_normalized_provenance(incoming, original_manifest, norm_period)
+
+        if existing_parquet is not None:
+            if (
+                _sha256_bytes(existing_parquet) != calc_sha
+                or len(existing_parquet) != calc_size
+            ):
+                raise NormalizedArchiveExistsError(
+                    f"Normalized parquet for period '{norm_period}' conflicts with incoming bytes."
+                )
+            _validate_normalized_parquet_bytes_for_recovery(existing_parquet, incoming)
+        if existing_manifest is not None:
+            if not manifests_equivalent(existing_manifest, incoming):
+                raise NormalizedArchiveExistsError(
+                    f"Normalized manifest for period '{norm_period}' conflicts with incoming manifest."
+                )
+            _verify_original_normalized_provenance(existing_manifest, original_manifest, norm_period)
+
+        parquet_path = self._parquet_path(norm_period)
+        manifest_path = self._manifest_path(norm_period)
+        stage_dir = tempfile.mkdtemp(prefix="normalized_recover_", dir=self.base_path)
+        stage_parquet = os.path.join(stage_dir, f"{norm_period}.parquet")
+        stage_manifest = os.path.join(stage_dir, f"{norm_period}.json")
+        try:
+            if existing_parquet is None:
+                with open(stage_parquet, "wb") as handle:
+                    handle.write(parquet_bytes)
+                try:
+                    os.link(stage_parquet, parquet_path)
+                except FileExistsError:
+                    with open(parquet_path, "rb") as handle:
+                        competing = handle.read()
+                    if _sha256_bytes(competing) != calc_sha or len(competing) != calc_size:
+                        raise NormalizedArchiveExistsError(
+                            f"Concurrent parquet recovery conflict for period '{norm_period}'."
+                        )
+            if existing_manifest is None:
+                with open(stage_manifest, "w", encoding="utf-8") as handle:
+                    json.dump(incoming.to_dict(), handle, indent=2)
+                try:
+                    os.link(stage_manifest, manifest_path)
+                except FileExistsError:
+                    with open(manifest_path, "r", encoding="utf-8") as handle:
+                        competing_manifest = NormalizedArchiveManifest.from_dict(json.load(handle))
+                    if not manifests_equivalent(competing_manifest, incoming):
+                        raise NormalizedArchiveExistsError(
+                            f"Concurrent manifest recovery conflict for period '{norm_period}'."
+                        )
+        finally:
+            for path in (stage_parquet, stage_manifest):
+                try:
+                    if os.path.exists(path):
+                        os.remove(path)
+                except OSError:
+                    pass
+            try:
+                os.rmdir(stage_dir)
+            except OSError:
+                pass
+
+        final_manifest, _, _ = load_verified_normalized_archive_payload(
+            self,
+            norm_period,
+            source_manifest=original_manifest,
+            normalized_schema_version=NORMALIZED_SCHEMA_VERSION,
+        )
+        return final_manifest
+
+
+FilesystemNormalizedArchive.recover = _filesystem_normalized_recover
+FilesystemNormalizedArchive.recover_period = _filesystem_normalized_recover
+FilesystemNormalizedArchive.recover_incomplete = _filesystem_normalized_recover
 
 
 def get_archive_backend_normalized(
@@ -1774,9 +1983,7 @@ def export_period_to_normalized_archive(
     try:
         if normalized_archive.exists(_normalize_period(period)):
             existing_manifest = normalized_archive.get_manifest(_normalize_period(period))
-            _exist = {k: v for k, v in existing_manifest.to_dict().items() if k != "created_at"}
-            _incoming = {k: v for k, v in manifest.to_dict().items() if k != "created_at"}
-            if _exist == _incoming:
+            if manifests_equivalent(existing_manifest, manifest):
                 return existing_manifest
             raise NormalizedArchiveExistsError(
                 f"Normalized archive for period '{period}' exists with different content."
@@ -1820,6 +2027,7 @@ __all__ = [
     "FilesystemNormalizedArchive",
     "S3NormalizedArchive",
     "get_archive_backend_normalized",
+    "manifests_equivalent",
     "build_normalized_parquet",
     "export_period_to_normalized_archive",
     "load_verified_normalized_archive_payload",
