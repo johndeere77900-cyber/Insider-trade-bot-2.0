@@ -610,6 +610,7 @@ def test_incomplete_pair_dry_run_reports_recovery_without_write(tmp_path):
     parquet_path = tmp_path / "na" / "2006-Q1.parquet"
     manifest_path = tmp_path / "na" / "2006-Q1.json"
     original_parquet = parquet_path.read_bytes()
+    original_inode = parquet_path.stat().st_ino
     manifest_path.unlink()
 
     report = run_normalized_archive_export(
@@ -620,12 +621,67 @@ def test_incomplete_pair_dry_run_reports_recovery_without_write(tmp_path):
         normalized_archive_backend=na,
         report_path=str(tmp_path / "dry-recovery.json"),
     )
-    assert report["success"] is False
-    assert report["periods"][0]["status"] == "recovery_eligible"
-    assert report["periods"][0]["recovery_action"] == "write_missing_manifest"
+    assert report["success"] is True
+    assert report["overall_status"] == "PASS"
+    period_report = report["periods"][0]
+    assert period_report["status"] == "recovery_eligible"
+    assert period_report["recovery_eligible"] is True
+    assert period_report["recovery_verified"] is True
+    assert period_report["source_verified"] is True
+    assert period_report["recovery_missing_component"] == "manifest"
+    assert period_report["recovery_action"] == "write_missing_manifest"
+    assert period_report["recovery_checks"]["source_verified"] is True
+    assert period_report["recovery_checks"]["existing_parquet_sha256_matches"] is True
+    assert period_report["recovery_checks"]["existing_parquet_size_matches"] is True
     assert report["periods_recovery_eligible"] == 1
+    assert report["failure_status_counts"] == {}
     assert not manifest_path.exists()
     assert parquet_path.read_bytes() == original_parquet
+    assert parquet_path.stat().st_ino == original_inode
+
+
+def test_incomplete_pair_dry_run_missing_parquet_reports_recovery_without_write(tmp_path):
+    from archive.normalized_export import run_normalized_archive_export
+
+    za, zip_bytes, meta = _valid_source_for_period(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        "2006-Q1",
+        zip_bytes,
+        meta,
+        na,
+        source_zip_object_key="2006-Q1.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=meta.source_url,
+    )
+    parquet_path = tmp_path / "na" / "2006-Q1.parquet"
+    manifest_path = tmp_path / "na" / "2006-Q1.json"
+    original_manifest = manifest_path.read_bytes()
+    original_inode = manifest_path.stat().st_ino
+    parquet_path.unlink()
+
+    report = run_normalized_archive_export(
+        "2006-Q1",
+        "2006-Q1",
+        dry_run=True,
+        archive_backend=za,
+        normalized_archive_backend=na,
+        report_path=str(tmp_path / "dry-recovery-parquet.json"),
+    )
+    assert report["success"] is True
+    assert report["overall_status"] == "PASS"
+    period_report = report["periods"][0]
+    assert period_report["status"] == "recovery_eligible"
+    assert period_report["recovery_eligible"] is True
+    assert period_report["recovery_verified"] is True
+    assert period_report["recovery_missing_component"] == "parquet"
+    assert period_report["recovery_action"] == "write_missing_parquet"
+    assert period_report["recovery_checks"]["existing_manifest_equivalent"] is True
+    assert report["periods_recovery_eligible"] == 1
+    assert not parquet_path.exists()
+    assert manifest_path.read_bytes() == original_manifest
+    assert manifest_path.stat().st_ino == original_inode
 
 
 def test_incomplete_pair_execute_recovers_and_preserves_existing(tmp_path):
@@ -661,10 +717,64 @@ def test_incomplete_pair_execute_recovers_and_preserves_existing(tmp_path):
     assert report["overall_status"] == "PASS"
     assert report["periods"][0]["status"] == "recovered"
     assert report["periods_recovered"] == 1
+    assert report["periods_recovery_eligible"] == 0
     assert manifest_path.exists()
     assert parquet_path.read_bytes() == original_parquet
     assert parquet_path.stat().st_ino == original_inode
     assert na.exists("2006-Q1") is True
+
+
+def test_incomplete_pair_conflicting_existing_parquet_is_not_recovered(tmp_path):
+    from archive.normalized_export import run_normalized_archive_export
+
+    za, zip_bytes, meta = _valid_source_for_period(tmp_path)
+    na = FilesystemNormalizedArchive(base_path=str(tmp_path / "na"))
+    export_period_to_normalized_archive(
+        "2006-Q1",
+        zip_bytes,
+        meta,
+        na,
+        source_zip_object_key="2006-Q1.zip",
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_bytes),
+        source_identity=meta.source_url,
+    )
+    parquet_path = tmp_path / "na" / "2006-Q1.parquet"
+    manifest_path = tmp_path / "na" / "2006-Q1.json"
+    conflicting_parquet = b"conflicting parquet bytes"
+    parquet_path.write_bytes(conflicting_parquet)
+    original_inode = parquet_path.stat().st_ino
+    manifest_path.unlink()
+
+    dry_report = run_normalized_archive_export(
+        "2006-Q1",
+        "2006-Q1",
+        dry_run=True,
+        archive_backend=za,
+        normalized_archive_backend=na,
+        report_path=str(tmp_path / "conflict-parquet-dry.json"),
+    )
+    assert dry_report["success"] is False
+    assert dry_report["overall_status"] == "FAIL"
+    assert dry_report["periods"][0]["status"] == "incomplete_pair"
+    assert dry_report["periods"][0]["recovery_missing_component"] is None
+    assert dry_report["periods"][0]["recovery_checks"]["existing_parquet_sha256_matches"] is False
+    assert not manifest_path.exists()
+    assert parquet_path.read_bytes() == conflicting_parquet
+
+    execute_report = run_normalized_archive_export(
+        "2006-Q1",
+        "2006-Q1",
+        execute=True,
+        archive_backend=za,
+        normalized_archive_backend=na,
+        report_path=str(tmp_path / "conflict-parquet-execute.json"),
+    )
+    assert execute_report["success"] is False
+    assert execute_report["periods"][0]["status"] == "incomplete_pair"
+    assert not manifest_path.exists()
+    assert parquet_path.read_bytes() == conflicting_parquet
+    assert parquet_path.stat().st_ino == original_inode
 
 
 def test_incomplete_pair_conflicting_existing_manifest_is_not_recovered(tmp_path):
@@ -698,7 +808,10 @@ def test_incomplete_pair_conflicting_existing_manifest_is_not_recovered(tmp_path
         report_path=str(tmp_path / "conflict-recovery.json"),
     )
     assert report["success"] is False
+    assert report["overall_status"] == "FAIL"
     assert report["periods"][0]["status"] == "incomplete_pair"
+    assert report["periods"][0]["recovery_missing_component"] is None
+    assert report["periods"][0]["recovery_checks"]["existing_manifest_equivalent"] is False
     assert not parquet_path.exists()
     assert manifest_path.exists()
 
@@ -973,3 +1086,9 @@ def test_normalized_export_workflow_safety_invariants():
     assert "secrets.R2_SECRET_ACCESS_KEY" not in post
     assert "DATABASE_" not in post
     assert "if: always()" in workflow
+    assert '"recovery_eligible"' in preflight
+    assert "recovery_verified" in preflight
+    assert "recovery_missing_component" in preflight
+    assert "existing_parquet_sha256_matches" in preflight
+    assert "existing_parquet_size_matches" in preflight
+    assert "existing_manifest_equivalent" in preflight

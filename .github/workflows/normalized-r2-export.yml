@@ -177,8 +177,33 @@ jobs:
           assert report.get("overall_status") == "PASS", report.get("overall_status")
           assert report.get("candidate_periods") == 83, report.get("candidate_periods")
           assert len(periods) == 83, len(periods)
-          assert all(status in {"eligible", "already_normalized"} for status in statuses), statuses
-          print("PASS: all 83 candidates are eligible or already normalized in dry-run.")
+          acceptable = {"eligible", "already_normalized", "recovery_eligible"}
+          assert all(status in acceptable for status in statuses), statuses
+          recovery_periods = [
+              item for item in periods if item.get("status") == "recovery_eligible"
+          ]
+          assert report.get("periods_recovery_eligible") == len(recovery_periods), (
+              report.get("periods_recovery_eligible"),
+              len(recovery_periods),
+          )
+          for item in recovery_periods:
+              assert item.get("recovery_eligible") is True, item
+              assert item.get("recovery_verified") is True, item
+              assert item.get("source_verified") is True, item
+              missing = item.get("recovery_missing_component")
+              action = item.get("recovery_action")
+              assert missing in {"manifest", "parquet"}, item
+              assert action == f"write_missing_{missing}", item
+              assert item.get("conflict_detail") is None, item
+              assert item.get("error") is None, item
+              checks = item.get("recovery_checks") or {}
+              assert checks.get("source_verified") is True, item
+              if missing == "manifest":
+                  assert checks.get("existing_parquet_sha256_matches") is True, item
+                  assert checks.get("existing_parquet_size_matches") is True, item
+              else:
+                  assert checks.get("existing_manifest_equivalent") is True, item
+          print("PASS: all 83 candidates are eligible, already normalized or verified recovery eligible in dry-run.")
           PY
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}

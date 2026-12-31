@@ -349,7 +349,10 @@ def _base_period_report(period: str, available_sources: set[str]) -> Dict[str, A
         "normalized_exists": False,
         "normalized_incomplete": False,
         "recovery_eligible": False,
+        "recovery_verified": False,
+        "recovery_missing_component": None,
         "recovery_action": None,
+        "recovery_checks": None,
         "status": "skipped",
         "row_count": None,
         "parquet_bytes": None,
@@ -370,23 +373,37 @@ def _inspect_recovery_state(
     period: str,
     built_parquet: bytes,
     built_manifest: Any,
-) -> Tuple[bool, Optional[str], Optional[str]]:
-    """Return (recoverable, action, conflict_detail) without writing.
+) -> Dict[str, Any]:
+    """Inspect an incomplete pair without writing.
 
     Only a matching existing object is preserved. A mismatched existing parquet
     or manifest makes the pair a conflict, not a recovery candidate.
     """
+    state: Dict[str, Any] = {
+        "recoverable": False,
+        "missing_component": None,
+        "action": None,
+        "conflict_detail": None,
+        "checks": {
+            "existing_parquet_sha256_matches": None,
+            "existing_parquet_size_matches": None,
+            "existing_manifest_equivalent": None,
+        },
+    }
     read_components = getattr(normalized_backend, "read_pair_components", None)
     if not callable(read_components):
-        return False, None, "Backend cannot inspect incomplete pair components."
+        state["conflict_detail"] = "Backend cannot inspect incomplete pair components."
+        return state
     try:
         components = read_components(period)
     except Exception as exc:
-        return False, None, f"Incomplete pair inspection failed: {exc}"
+        state["conflict_detail"] = f"Incomplete pair inspection failed: {exc}"
+        return state
     parquet_exists = bool(components.get("parquet_exists"))
     manifest_exists = bool(components.get("manifest_exists"))
     if parquet_exists == manifest_exists:
-        return False, None, "Pair state changed during inspection."
+        state["conflict_detail"] = "Pair state changed during inspection."
+        return state
     existing_parquet = components.get("parquet_bytes")
     existing_manifest = components.get("manifest")
     from archive.normalized import _sha256_bytes
@@ -395,18 +412,36 @@ def _inspect_recovery_state(
     built_size = len(built_parquet)
     if parquet_exists:
         if existing_parquet is None:
-            return False, None, "Existing parquet object could not be read."
-        if (
-            _sha256_bytes(bytes(existing_parquet)) != built_sha
-            or len(bytes(existing_parquet)) != built_size
-        ):
-            return False, None, "Existing parquet conflicts with the verified source export."
-        return True, "write_missing_manifest", None
+            state["conflict_detail"] = "Existing parquet object could not be read."
+            return state
+        existing_bytes = bytes(existing_parquet)
+        sha_matches = _sha256_bytes(existing_bytes) == built_sha
+        size_matches = len(existing_bytes) == built_size
+        state["checks"]["existing_parquet_sha256_matches"] = sha_matches
+        state["checks"]["existing_parquet_size_matches"] = size_matches
+        if not sha_matches or not size_matches:
+            state["conflict_detail"] = (
+                "Existing parquet conflicts with the verified source export."
+            )
+            return state
+        state["recoverable"] = True
+        state["missing_component"] = "manifest"
+        state["action"] = "write_missing_manifest"
+        return state
     if existing_manifest is None:
-        return False, None, "Existing manifest object could not be read."
-    if not manifests_equivalent(existing_manifest, built_manifest):
-        return False, None, "Existing manifest conflicts with the verified source export."
-    return True, "write_missing_parquet", None
+        state["conflict_detail"] = "Existing manifest object could not be read."
+        return state
+    equivalent = manifests_equivalent(existing_manifest, built_manifest)
+    state["checks"]["existing_manifest_equivalent"] = equivalent
+    if not equivalent:
+        state["conflict_detail"] = (
+            "Existing manifest conflicts with the verified source export."
+        )
+        return state
+    state["recoverable"] = True
+    state["missing_component"] = "parquet"
+    state["action"] = "write_missing_parquet"
+    return state
 
 
 def run_normalized_archive_export(
@@ -589,16 +624,41 @@ def run_normalized_archive_export(
         report["normalized_incomplete"] = normalized_incomplete
 
         if normalized_incomplete:
-            recoverable, action, conflict_detail = _inspect_recovery_state(
+            recovery_state = _inspect_recovery_state(
                 normalized_archive_backend, period, parquet_bytes, norm_manifest
             )
-            if not recoverable:
+            report["recovery_checks"] = dict(recovery_state["checks"])
+            if not recovery_state["recoverable"]:
                 report["status"] = "incomplete_pair"
-                report["conflict_detail"] = conflict_detail or "Normalized pair is incomplete."
+                report["conflict_detail"] = (
+                    recovery_state["conflict_detail"]
+                    or "Normalized pair is incomplete."
+                )
                 period_reports.append(report)
                 continue
+            recovery_checks = dict(recovery_state["checks"])
+            recovery_checks["source_verified"] = bool(report["source_verified"])
+            missing_component = recovery_state["missing_component"]
+            if missing_component == "manifest":
+                required_checks = (
+                    "existing_parquet_sha256_matches",
+                    "existing_parquet_size_matches",
+                )
+            else:
+                required_checks = ("existing_manifest_equivalent",)
+            recovery_verified = bool(report["source_verified"]) and all(
+                recovery_checks.get(name) is True for name in required_checks
+            )
+            report["recovery_checks"] = recovery_checks
             report["recovery_eligible"] = True
-            report["recovery_action"] = action
+            if not recovery_verified:
+                report["status"] = "failed"
+                report["error"] = "Recovery eligibility could not be fully verified."
+                period_reports.append(report)
+                continue
+            report["recovery_verified"] = True
+            report["recovery_missing_component"] = missing_component
+            report["recovery_action"] = recovery_state["action"]
             if dry_run:
                 report["status"] = "recovery_eligible"
                 report["estimated_parquet_bytes"] = 0
@@ -747,13 +807,18 @@ def run_normalized_archive_export(
     estimated_storage_bytes = estimated_parquet_bytes + estimated_manifest_bytes
 
     if dry_run:
-        allowed_success_statuses = {"eligible", "already_normalized"}
+        allowed_success_statuses = {"eligible", "already_normalized", "recovery_eligible"}
     else:
         allowed_success_statuses = {"converted", "recovered", "already_normalized"}
     success = (
         bool(period_reports)
         and len(period_reports) == len(candidate_periods)
         and all(item["status"] in allowed_success_statuses for item in period_reports)
+        and all(
+            item.get("recovery_verified") is True
+            for item in period_reports
+            if item["status"] == "recovery_eligible"
+        )
     )
     failure_status_counts: Dict[str, int] = {}
     for item in period_reports:
