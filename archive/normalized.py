@@ -41,6 +41,7 @@ from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,
     normalize_bulk_record,
     parse_dataset_zip,
+    summarize_validation_diagnostics,
     validate_bulk_record,
 )
 
@@ -96,6 +97,18 @@ class NormalizedArchiveNotFoundError(NormalizedArchiveError):
 
 class NormalizedArchiveIntegrityError(NormalizedArchiveError):
     """Raised when a normalized object fails integrity validation."""
+
+
+class NormalizedRecordValidationError(NormalizedArchiveIntegrityError):
+    """Raised when a period contains rejected records and cannot be exported.
+
+    Carries bounded, sanitized aggregated diagnostics that explain the
+    rejection without exposing record content.
+    """
+
+    def __init__(self, message: str, diagnostics: Optional[Dict[str, Any]] = None):
+        super().__init__(message)
+        self.diagnostics = diagnostics or {}
 
 
 @dataclass
@@ -466,18 +479,26 @@ def build_normalized_parquet(
 
     normalized: List[NormalizedBulkTransaction] = []
     invalid_count = 0
+    invalid_record_issues = []
     for raw in raw_records:
         norm_tx = normalize_bulk_record(raw)
         norm_tx.source_period = norm_period
         val = validate_bulk_record(norm_tx)
         if not val.is_valid:
             invalid_count += 1
+            invalid_record_issues.append(list(val.issues))
             continue
         normalized.append(norm_tx)
 
     if invalid_count > 0:
-        raise NormalizedArchiveIntegrityError(
-            f"Period '{norm_period}': {invalid_count} invalid records; refusing incomplete export."
+        diagnostics = summarize_validation_diagnostics(
+            len(raw_records),
+            len(normalized),
+            invalid_record_issues,
+        )
+        raise NormalizedRecordValidationError(
+            f"Period '{norm_period}': {invalid_count} invalid records; refusing incomplete export.",
+            diagnostics=diagnostics,
         )
 
     # Duplicate detection

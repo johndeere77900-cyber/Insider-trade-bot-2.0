@@ -32,6 +32,7 @@ from archive.normalized import (
     NormalizedArchiveError,
     NormalizedArchiveExistsError,
     NormalizedArchiveIntegrityError,
+    NormalizedRecordValidationError,
     FilesystemNormalizedArchive,
     S3NormalizedArchive,
     build_normalized_parquet,
@@ -365,6 +366,7 @@ def _base_period_report(period: str, available_sources: set[str]) -> Dict[str, A
         "source_identity": None,
         "conflict_detail": None,
         "error": None,
+        "validation_diagnostics": None,
     }
 
 
@@ -588,6 +590,8 @@ def run_normalized_archive_export(
                 source_identity=identity,
             )
         except Exception as exc:
+            if isinstance(exc, NormalizedRecordValidationError):
+                report["validation_diagnostics"] = exc.diagnostics
             report["status"] = _classify_build_error(exc)
             report["error"] = str(exc)
             period_reports.append(report)
