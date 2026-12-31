@@ -544,9 +544,12 @@ def parse_dataset_zip(
 def normalize_bulk_record(raw_record: Dict[str, Any]) -> NormalizedBulkTransaction:
     """
     Normalize a raw bulk record into NormalizedBulkTransaction.
-    Enforces clean type conversion without loss of original data.
+    Enforces clean type conversion. Original SEC numeric strings remain
+    available in the raw source payload (raw_payload); the normalized
+    "shares" and "price_per_share" fields use float64 and are not exact
+    decimal preservation for every source value.
 
-    Numeric conversion is explicit and loss-aware:
+    Numeric conversion is explicit:
 
     - Missing/blank values become None with no conversion issue.
     - Valid zero and signed finite values are preserved as floats.
@@ -845,12 +848,14 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
     #        TRANS_PRICEPERSHARE: "Price of non-Derivative Transaction
     #          Security." / "Price of Derivative Security."  Data type
     #          NUMBER(16,2), nullable. No non-negativity or CHECK constraint.
-    #   2. EDGAR Ownership XML Technical Specification (the authoritative
+    #   2. EDGAR Ownership XML Technical Specification (published
     #      documentation of the ownershipDocument XSD, versions v3 and v5.x):
     #      the element tables list transactionShares and
     #      transactionPricePerShare with type "decimal value" and no
-    #      minInclusive / minExclusive / pattern facet (occurrence markers
-    #      such as cm(4)/cm(8) describe decimal precision, not value bounds).
+    #      documented minInclusive / minExclusive / pattern facet (occurrence
+    #      markers such as cm(4)/cm(8) describe decimal precision, not value
+    #      bounds). This is documentation of the schema, not a direct
+    #      inspection of the current XSD file.
     #   3. SEC EDGAR Filer Manual, Form 4 section: no "cannot be a negative
     #      number" statement for transaction shares or transaction price per
     #      share. (By contrast, the Filer Manual explicitly states "Number of
@@ -859,29 +864,40 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
     #   4. The SEC states the data is published "as-filed" and "may contain
     #      redundancies, inconsistencies, and discrepancies" (README sec. 3).
     #
-    # NOTE: the SEC ownership XML v5.6 spec ZIP and its XSD files could not be
-    # downloaded in this environment (SEC rate-limits automated retrieval). The
-    # evidence above is from SEC-published PDF documentation of the same XSD
-    # (the technical specification PDFs) and the data dictionary. The XSD itself
-    # types both elements as xs:decimal with no minInclusive/minExclusive facet,
-    # per that documentation.
+    # DISCLOSURE: the SEC Ownership XML v5.6 specification ZIP and its XSD
+    # files were not retrieved or directly inspected in this environment (SEC
+    # rate-limits automated retrieval). The evidence above comes from
+    # SEC-published PDF documentation of the schema and the data dictionary.
+    # The absence of a documented non-negativity constraint in that older
+    # published documentation does not by itself prove the contents of an
+    # inaccessible current XSD. The policy below follows the published
+    # documentation and the as-filed data contract; it does not claim direct
+    # v5.6 XSD verification.
     #
     # Conclusion (field by field):
-    #   shares: schema permits negative (decimal, no min facet). Signed
-    #     as-filed values are preserved losslessly and treated as valid source
-    #     values. Downstream consumers (e.g. form4clean) may classify negative
-    #     magnitudes as data-quality anomalies, but that is an anomaly label,
-    #     not a schema violation.
-    #   price_per_share: schema permits negative (decimal, no min facet).
-    #     Signed as-filed values are preserved losslessly and treated as valid
-    #     source values.
+    #   shares: published documentation supports a decimal field with no
+    #     documented non-negativity constraint. Negative finite values are
+    #     accepted as source values. Downstream consumers (e.g. form4clean)
+    #     may classify negative magnitudes as data-quality anomalies, but that
+    #     is an anomaly label, not a documented schema violation.
+    #   price_per_share: published documentation supports a decimal field with
+    #     no documented non-negativity constraint. Negative finite values are
+    #     accepted as source values.
+    #
+    # Numeric precision (documentation only; no implementation change):
+    #   Original SEC numeric strings remain available in the raw source
+    #   payload (raw_payload). The normalized "shares" and "price_per_share"
+    #   columns use float64. Float64 is not exact decimal preservation for
+    #   every source value. The float64 projection is not described as
+    #   lossless. The Parquet schema and numeric conversion implementation are
+    #   unchanged by this documentation correction.
     #
     # Direction is carried by the separate TRANS_ACQUIRED_DISP_CD field (A/D);
     # the share count and price are signed-capable numeric fields at the source.
-    # Therefore a negative (but otherwise well-formed, finite) value is a
-    # legitimate signed source value and is NOT rejected here. Only malformed,
-    # non-finite, or unsupported numeric values are rejected (see the numeric
-    # conversion checks above), and those failures are preserved in
+    # Therefore a negative (but otherwise well-formed, finite) value is
+    # accepted as a signed source value and is NOT rejected here. Only
+    # malformed, non-finite, or unsupported numeric values are rejected (see
+    # the numeric conversion checks above), and those failures are preserved in
     # numeric_conversion_issues so the record is rejected fail-closed rather
     # than silently repaired.
 
