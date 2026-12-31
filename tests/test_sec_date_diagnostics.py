@@ -362,3 +362,99 @@ def test_is_affected_temporal():
 def test_is_affected_iso():
     issues = [{"category": "invalid_format", "field": "transaction_date", "rule": "iso_date", "description": "x"}]
     assert _is_affected("2024-Q1", issues) is True
+
+
+def test_issue_counts_single_pass_no_second_read():
+    period = "2024-Q1"
+    zb = _make_zip(
+        [["A1", "0000000001", "Issuer", "TST", "2024-01-02", "", "4", "2023-12-31"]],
+        [["A1", "0000000002", "Owner"]],
+        [["A1", "1", "4", "P", "Common", "10", "5", "A", "D", "not-a-date"]],
+    )
+    meta = _meta(period, zb)
+
+    class CountingBackend(FakeBackend):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.get_calls = 0
+
+        def get(self, p):
+            self.get_calls += 1
+            if self.get_calls > 1:
+                raise RuntimeError("unexpected second archive read")
+            return super().get(p)
+
+    backend = CountingBackend(zb, meta)
+    guard = ReadOnlyArchive(backend)
+    report = run_diagnostics(guard, [period])
+    assert backend.get_calls == 1
+    assert report["issue_occurrence_counts"]["transaction_date ISO failures"] == 1
+
+
+def test_archive_failure_not_successful_zero():
+    period = "2024-Q1"
+    zb = _make_zip([], [], [])
+    meta = _meta(period, zb)
+    guard = ReadOnlyArchive(FakeBackend(zb, meta, bad_meta=True))
+    res = analyze_period(guard, period)
+    assert res["archive_verified"] is False
+    assert res.get("error")
+    report = run_diagnostics(guard, [period])
+    assert period in report["periods_failed"][0]["period"] if report["periods_failed"] else False
+    assert period not in report["periods_inspected"]
+
+
+def test_reconciliation_mismatch_nonzero_exit(monkeypatch, tmp_path):
+    from scripts.diagnose_sec_date_validation import main
+
+    period = "2024-Q1"
+    zb = _make_zip([], [], [])
+    meta = _meta(period, zb)
+
+    monkeypatch.setattr(
+        "scripts.diagnose_sec_date_validation.S3SECArchive",
+        lambda **kw: FakeBackend(zb, meta),
+    )
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("R2_BUCKET_NAME", "insider-trade-sec-archive")
+    monkeypatch.setenv("R2_ENDPOINT", "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com")
+    out = tmp_path / "report.json"
+    rc = main(["--periods", period, "--json-output", str(out)])
+    assert rc == 1
+
+
+def test_matching_counts_require_all_periods_pass():
+    period = "2024-Q1"
+    zb = _make_zip([], [], [])
+    meta = _meta(period, zb)
+    guard = ReadOnlyArchive(FakeBackend(zb, meta))
+    # counts all zero; expected all zero to match
+    expected = {"2011-Q2 temporal": 0, "2012-Q2 temporal": 0, "transaction_date ISO failures": 0, "date_of_orig_submission ISO failures": 0}
+    report = run_diagnostics(guard, [period], expected_counts=expected)
+    # all periods pass
+    assert report["periods_failed"] == []
+    assert report["reconciliation"]["matches"] is True
+
+
+def test_temporal_classification_unresolved():
+    period = "2024-Q1"
+    zb = _make_zip([], [], [])
+    meta = _meta(period, zb)
+    guard = ReadOnlyArchive(FakeBackend(zb, meta))
+    report = run_diagnostics(guard, [period])
+    for c in report["classifications"]:
+        assert c["classification"] != "Confirmed validation-rule defect"
+    temporal = [c for c in report["classifications"] if "One-sided" in c["finding"]][0]
+    assert temporal["classification"] == "Unresolved policy question / candidate validation defect"
+
+
+def test_readonly_safeguards_remain():
+    from scripts.diagnose_sec_date_validation import self_check
+
+    assert self_check() == 0
+    backend = FakeBackend(b"x", _meta("2024-Q1", b"x"))
+    guard = ReadOnlyArchive(backend)
+    for op in ("put", "delete_incomplete_archive", "delete_object", "_get_client"):
+        with pytest.raises(Exception):
+            getattr(guard, op)

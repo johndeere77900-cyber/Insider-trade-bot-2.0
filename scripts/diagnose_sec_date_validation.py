@@ -72,27 +72,7 @@ DIAGNOSTIC_PERIODS: List[str] = [
     "2025-Q3",
 ]
 
-# Wait: task lists 21 periods but above has 22? Let's count: 
-# 2011-Q2, 2012-Q2 =2
-# 2012-Q1, 2012-Q3 =2 (4)
-# 2013-Q2,2013-Q3,2013-Q4 =3 (7)
-# 2014-Q1,2014-Q3,2014-Q4 =3 (10)
-# 2015-Q1..Q4 =4 (14)
-# 2016-Q1, 2018-Q1 =2 (16)
-# 2023-Q4 =1 (17)
-# 2024-Q1,2024-Q2,2024-Q4 =3 (20)
-# 2025-Q2,2025-Q3 =2 (22)
-# The task says "Inspect exactly these 21 periods" but lists 22? Let me recount task list:
-# "2011-Q2, 2012-Q2,
-# 2012-Q1, 2012-Q3,
-# 2013-Q2, 2013-Q3, 2013-Q4,
-# 2014-Q1, 2014-Q3, 2014-Q4,
-# 2015-Q1, 2015-Q2, 2015-Q3, 2015-Q4,
-# 2016-Q1, 2018-Q1,
-# 2023-Q4,
-# 2024-Q1, 2024-Q2, 2024-Q4,
-# 2025-Q2, 2025-Q3."
-# Count: 2+2+3+3+4+2+1+3+2 = 22. Task says 21 but lists 22. I'll use the explicit list (22). The phrase "21" is likely a miscount. Use listed periods exactly.
+# Diagnostic target list: 22 periods (explicit list above).
 
 EXPECTED_ISSUE_COUNTS: Dict[str, int] = {
     "2011-Q2 temporal": 126,
@@ -397,6 +377,18 @@ def analyze_period(guard: Any, period: str) -> Dict[str, Any]:
             "total_records": 0,
             "affected_record_count": 0,
             "affected_records": [],
+            "issue_counts": {
+                "2011-Q2 temporal": 0,
+                "2012-Q2 temporal": 0,
+                "transaction_date ISO failures": 0,
+                "date_of_orig_submission ISO failures": 0,
+            },
+            "issue_occurrence_counts": {
+                "2011-Q2 temporal": 0,
+                "2012-Q2 temporal": 0,
+                "transaction_date ISO failures": 0,
+                "date_of_orig_submission ISO failures": 0,
+            },
         }
     except Exception as exc:
         return {
@@ -406,16 +398,72 @@ def analyze_period(guard: Any, period: str) -> Dict[str, Any]:
             "total_records": 0,
             "affected_record_count": 0,
             "affected_records": [],
+            "issue_counts": {
+                "2011-Q2 temporal": 0,
+                "2012-Q2 temporal": 0,
+                "transaction_date ISO failures": 0,
+                "date_of_orig_submission ISO failures": 0,
+            },
+            "issue_occurrence_counts": {
+                "2011-Q2 temporal": 0,
+                "2012-Q2 temporal": 0,
+                "transaction_date ISO failures": 0,
+                "date_of_orig_submission ISO failures": 0,
+            },
         }
 
-    records_all = list(parse_dataset_zip(zip_bytes))
+    period_counts: Dict[str, int] = {
+        "2011-Q2 temporal": 0,
+        "2012-Q2 temporal": 0,
+        "transaction_date ISO failures": 0,
+        "date_of_orig_submission ISO failures": 0,
+    }
+
+    try:
+        records_all = list(parse_dataset_zip(zip_bytes))
+    except Exception as exc:
+        return {
+            "period": norm_period,
+            "archive_verified": False,
+            "error": f"ZIP parsing failed: {type(exc).__name__}: {exc}",
+            "total_records": 0,
+            "affected_record_count": 0,
+            "affected_records": [],
+            "issue_counts": period_counts,
+            "issue_occurrence_counts": period_counts,
+        }
+
     affected: List[Dict[str, Any]] = []
-    for idx, raw in enumerate(records_all, start=1):
-        norm = normalize_bulk_record(raw)
-        vr = validate_bulk_record(norm)
-        issues = _issues_to_list(vr.issues)
-        if _is_affected(norm_period, issues):
-            affected.append(build_diagnostic_record(raw, norm_period, idx, issues))
+    try:
+        for idx, raw in enumerate(records_all, start=1):
+            norm = normalize_bulk_record(raw)
+            vr = validate_bulk_record(norm)
+            issues = _issues_to_list(vr.issues)
+            for issue in issues:
+                cat = issue.get("category", "")
+                field = issue.get("field", "")
+                rule = issue.get("rule", "")
+                if norm_period == "2011-Q2" and cat == "temporal_inconsistency":
+                    period_counts["2011-Q2 temporal"] += 1
+                if norm_period == "2012-Q2" and cat == "temporal_inconsistency":
+                    period_counts["2012-Q2 temporal"] += 1
+                if field == "transaction_date" and cat == "invalid_format" and rule == "iso_date":
+                    period_counts["transaction_date ISO failures"] += 1
+                if field == "date_of_orig_submission" and cat == "invalid_format" and rule == "iso_date":
+                    period_counts["date_of_orig_submission ISO failures"] += 1
+            if _is_affected(norm_period, issues):
+                affected.append(build_diagnostic_record(raw, norm_period, idx, issues))
+    except Exception as exc:
+        return {
+            "period": norm_period,
+            "archive_verified": False,
+            "error": f"Diagnostic processing failed: {type(exc).__name__}: {exc}",
+            "total_records": len(records_all),
+            "affected_record_count": len(affected),
+            "affected_records": affected,
+            "issue_counts": period_counts,
+            "issue_occurrence_counts": period_counts,
+        }
 
     return {
         "period": norm_period,
@@ -424,6 +472,8 @@ def analyze_period(guard: Any, period: str) -> Dict[str, Any]:
         "total_records": len(records_all),
         "affected_record_count": len(affected),
         "affected_records": affected,
+        "issue_counts": period_counts,
+        "issue_occurrence_counts": period_counts,
     }
 
 
@@ -490,28 +540,9 @@ def run_diagnostics(
             total_records += int(res.get("total_records", 0))
             for rec in res.get("affected_records", []):
                 all_affected.append(rec)
-            # update counts from issues of all records? We only have affected records here.
-            # Need count targeted issues across ALL records, not just affected.
-            # Re-run counting over all records by re-reading zip (cheap enough).
-            try:
-                meta, zip_bytes = read_period_zip(guard, norm_period)
-                for raw in parse_dataset_zip(zip_bytes):
-                    norm = normalize_bulk_record(raw)
-                    vr = validate_bulk_record(norm)
-                    for issue in vr.issues:
-                        cat = issue.category
-                        field = issue.field
-                        rule = issue.rule
-                        if norm_period == "2011-Q2" and cat == "temporal_inconsistency":
-                            actual_counts["2011-Q2 temporal"] += 1
-                        if norm_period == "2012-Q2" and cat == "temporal_inconsistency":
-                            actual_counts["2012-Q2 temporal"] += 1
-                        if field == "transaction_date" and cat == "invalid_format" and rule == "iso_date":
-                            actual_counts["transaction_date ISO failures"] += 1
-                        if field == "date_of_orig_submission" and cat == "invalid_format" and rule == "iso_date":
-                            actual_counts["date_of_orig_submission ISO failures"] += 1
-            except Exception:
-                pass
+            period_counts = res.get("issue_counts") or res.get("issue_occurrence_counts") or {}
+            for key in actual_counts:
+                actual_counts[key] += int(period_counts.get(key, 0))
         else:
             periods_failed.append({"period": norm_period, "error": str(res.get("error", ""))})
 
@@ -538,9 +569,9 @@ def run_diagnostics(
         },
         {
             "finding": "One-sided temporal rule (only >365 days after filing).",
-            "classification": "Confirmed validation-rule defect",
-            "confidence": "high",
-            "evidence": "validate_bulk_record temporal check only flags transaction_date > filing_date by >365 days.",
+            "classification": "Unresolved policy question / candidate validation defect",
+            "confidence": "medium",
+            "evidence": "validate_bulk_record temporal check only flags transaction_date more than 365 days after filing_date; source evidence and the intended validation policy are insufficient to establish that the rule is defective.",
         },
     ]
 
@@ -680,8 +711,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"Discrepancies: {recon.get('discrepancies')}")
     print(f"Report: {output_path}")
 
-    if failures:
-        print(f"OVERALL: FAIL ({failures} period(s) failed)", file=sys.stderr)
+    recon_matches = bool(recon.get("matches", False))
+    if failures or not recon_matches:
+        if failures:
+            msg = f"OVERALL: FAIL ({failures} period(s) failed)"
+        else:
+            msg = "OVERALL: FAIL (reconciliation mismatch)"
+        print(msg, file=sys.stderr)
+        print(msg)
         return 1
     print("OVERALL: PASS")
     return 0
