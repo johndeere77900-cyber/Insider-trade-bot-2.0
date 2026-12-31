@@ -262,9 +262,71 @@ def test_no_pii_in_serialized_report():
 
 
 def test_no_database_import():
+    import ast
+
     src = Path("scripts/diagnose_sec_date_validation.py").read_text()
+    tree = ast.parse(src)
+
+    # The diagnostic script must not import any database-related module.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                lowered = alias.name.lower()
+                assert "database" not in lowered
+                assert "neon" not in lowered
+                assert "psycopg" not in lowered
+                assert "sqlalchemy" not in lowered
+                assert "asyncpg" not in lowered
+        elif isinstance(node, ast.ImportFrom):
+            module = (node.module or "").lower()
+            assert "database" not in module
+            assert "neon" not in module
+            assert "psycopg" not in module
+            assert "sqlalchemy" not in module
+            assert "asyncpg" not in module
+
+    # No database connection instantiation calls.
+    forbidden_calls = {
+        "connect",
+        "create_engine",
+        "create_connection",
+        "connect_db",
+        "connect_to_database",
+    }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            name = None
+            if isinstance(node.func, ast.Name):
+                name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                name = node.func.attr
+            assert name not in forbidden_calls
+
+    # No database credential environment variables may be read.
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if not (isinstance(func, ast.Attribute) and func.attr == "get"):
+            continue
+        owner = func.value
+        if not (isinstance(owner, ast.Attribute) and owner.attr == "environ"):
+            continue
+        if not (isinstance(owner.value, ast.Name) and owner.value.id == "os"):
+            continue
+        if not node.args or not isinstance(node.args[0], ast.Constant):
+            continue
+        key = str(node.args[0].value).upper()
+        assert "DATABASE" not in key
+        assert "NEON" not in key
+        assert "POSTGRES" not in key
+        assert "PG_" not in key
+
+    # Source-level guards for credential/env names and module imports.
     assert "import database" not in src
-    assert "DATABASE_READ_ONLY_URL" not in src or True
+    assert "from database" not in src
+    assert "DATABASE_URL" not in src
+    assert "DATABASE_READ_ONLY_URL" not in src
 
 
 def test_missing_date_values():
@@ -458,3 +520,40 @@ def test_readonly_safeguards_remain():
     for op in ("put", "delete_incomplete_archive", "delete_object", "_get_client"):
         with pytest.raises(Exception):
             getattr(guard, op)
+
+
+def test_failed_period_exit_not_masked_by_matching_counts(monkeypatch, tmp_path, capsys):
+    from scripts.diagnose_sec_date_validation import main, EXPECTED_ISSUE_COUNTS
+
+    period = "2024-Q1"
+    zb = _make_zip([], [], [])
+    meta = _meta(period, zb)
+
+    # Make reconciliation match by aligning expected counts with the zero
+    # counts produced when the period fails to verify.
+    zero_expected = {key: 0 for key in EXPECTED_ISSUE_COUNTS}
+    monkeypatch.setattr(
+        "scripts.diagnose_sec_date_validation.EXPECTED_ISSUE_COUNTS",
+        zero_expected,
+    )
+
+    monkeypatch.setattr(
+        "scripts.diagnose_sec_date_validation.S3SECArchive",
+        lambda **kw: FakeBackend(zb, meta, bad_meta=True),
+    )
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("R2_BUCKET_NAME", "insider-trade-sec-archive")
+    monkeypatch.setenv("R2_ENDPOINT", "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com")
+
+    out = tmp_path / "report.json"
+    rc = main(["--periods", period, "--json-output", str(out)])
+
+    assert rc == 1
+    report = json.loads(out.read_text())
+    assert report["periods_failed"]
+    assert report["reconciliation"]["matches"] is True
+
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "OVERALL: FAIL" in combined
