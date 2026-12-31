@@ -1278,6 +1278,7 @@ def main(args: list[str] | None = None) -> int:
             failures += 1
 
     output_path = Path(parsed.json_output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2)
 
