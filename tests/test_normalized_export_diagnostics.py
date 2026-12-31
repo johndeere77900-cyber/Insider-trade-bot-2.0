@@ -392,20 +392,11 @@ def test_numeric_conversion_distinguishes_missing_zero_signed(
     assert normalized.raw_payload == raw["raw"]
 
     result = validate_bulk_record(normalized)
-    if expected_shares is not None and expected_shares < 0:
-        assert result.is_valid is False
-        assert any(
-            issue.category == "negative_numeric" and issue.field == "shares"
-            for issue in result.issues
-        )
-    elif expected_price is not None and expected_price < 0:
-        assert result.is_valid is False
-        assert any(
-            issue.category == "negative_numeric" and issue.field == "price_per_share"
-            for issue in result.issues
-        )
-    else:
-        assert result.is_valid is True
+    # Negative values are permitted by the SEC source-field semantics
+    # (NUMBER(16,2), no non-negativity constraint; as-filed signed data),
+    # so missing/zero/positive/signed values are all valid here.
+    assert result.is_valid is True
+    assert result.issues == []
 
 
 @pytest.mark.parametrize(
@@ -442,6 +433,48 @@ def test_malformed_and_unsupported_numeric_values_are_rejected(
         and item.rule == expected_rule
         for item in result.issues
     )
+
+
+@pytest.mark.parametrize(
+    "field_name,value,expected_number,expected_valid",
+    [
+        # shares: positive, zero, negative (signed, permitted), malformed
+        ("shares", "1000", 1000.0, True),
+        ("shares", "0", 0.0, True),
+        ("shares", "-5", -5.0, True),
+        ("shares", "not-a-number", None, False),
+        ("shares", "NaN", None, False),
+        ("shares", "", None, True),
+        # price_per_share: positive, zero, negative (signed, permitted), malformed
+        ("price_per_share", "45.50", 45.5, True),
+        ("price_per_share", "0.0", 0.0, True),
+        ("price_per_share", "-2.5", -2.5, True),
+        ("price_per_share", "1,000", None, False),
+        ("price_per_share", "inf", None, False),
+        ("price_per_share", "   ", None, True),
+    ],
+)
+def test_signed_numeric_values_are_permitted_by_sec_source_semantics(
+    field_name, value, expected_number, expected_valid
+):
+    raw = _raw_record(**{field_name: value})
+    normalized = normalize_bulk_record(raw)
+
+    assert getattr(normalized, field_name) == expected_number
+    if expected_valid:
+        assert normalized.numeric_conversion_issues == []
+    else:
+        assert normalized.numeric_conversion_issues
+        assert normalized.numeric_conversion_issues[0]["field"] == field_name
+    assert normalized.raw_payload == raw["raw"]
+
+    result = validate_bulk_record(normalized)
+    assert result.is_valid is expected_valid
+    if not expected_valid:
+        assert any(
+            item.category == "numeric_conversion" and item.field == field_name
+            for item in result.issues
+        )
 
 
 @pytest.mark.parametrize(

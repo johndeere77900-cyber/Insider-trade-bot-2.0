@@ -834,26 +834,30 @@ def validate_bulk_record(record: NormalizedBulkTransaction) -> BulkValidationRes
             description=f"Malformed or unsupported numeric value in {field_name}.",
         )
 
-    # Numeric checks. SEC Form 4 transaction shares and price per share are
-    # non-negative quantity/price fields; a signed numeric value is converted
-    # and preserved faithfully, then rejected here rather than dropped.
-    if record.shares is not None and record.shares < 0:
-        _fail(
-            f"Negative shares value: {record.shares}",
-            category="negative_numeric",
-            field_name="shares",
-            rule="non_negative",
-            description="Negative shares value is not valid for this SEC field.",
-        )
-
-    if record.price_per_share is not None and record.price_per_share < 0:
-        _fail(
-            f"Negative price_per_share value: {record.price_per_share}",
-            category="negative_numeric",
-            field_name="price_per_share",
-            rule="non_negative",
-            description="Negative price_per_share value is not valid for this SEC field.",
-        )
+    # Numeric sign policy. The authoritative SEC source field definitions
+    # (Insider Transactions Data Sets README, sections 5.3 and 5.5) define
+    # TRANS_SHARES as "Transaction shares reported when Securities Acquired (A)
+    # or Disposed of (D)" and TRANS_PRICEPERSHARE as "Price of ... Transaction
+    # Security", both stored as Oracle NUMBER(16,2) with no non-negativity
+    # constraint or CHECK rule. The XML schema (ownershipDocument XSD) types
+    # both transactionShares and transactionPricePerShare as decimal with no
+    # minInclusive/minExclusive restriction. The SEC publishes this data
+    # "as-filed" and explicitly warns that it may contain inconsistencies.
+    #
+    # Direction is carried by the separate TRANS_ACQUIRED_DISP_CD field (A/D);
+    # the share count and price are signed-capable numeric fields at the source.
+    # Therefore a negative (but otherwise well-formed, finite) value is a
+    # legitimate signed source value and is NOT rejected here. Only malformed,
+    # non-finite, or unsupported numeric values are rejected (see the numeric
+    # conversion checks above), and those failures are preserved in
+    # numeric_conversion_issues so the record is rejected fail-closed rather
+    # than silently repaired.
+    #
+    # Per-field basis:
+    #   shares: NUMBER(16,2), no sign constraint in the SEC data dictionary or
+    #           XSD; as-filed signed values are preserved.
+    #   price_per_share: NUMBER(16,2), no sign constraint in the SEC data
+    #           dictionary or XSD; as-filed signed values are preserved.
 
     # Source and raw payload
     if not record.source_url:
