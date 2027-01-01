@@ -121,8 +121,10 @@ def test_fmp_provider_raw_ohlc_preserved_and_no_adj_fallback() -> None:
     """
     Tests proving:
     1. Raw "open/high/low/close" are preserved exactly.
-    2. "adjClose" does NOT become "close".
-    3. Missing raw "close" does NOT fall back to "adjClose".
+    2. When raw OHLC is present, "adjClose" does not override "close".
+    3. The non-split-adjusted FMP endpoint exposes raw as-traded prices under
+       "adjOpen/adjHigh/adjLow/adjClose"; these populate the canonical fields
+       when the unprefixed raw fields are absent.
     4. Explicit "adjusted_close" / "adjustedClose" remains separate.
     5. The non-split-adjusted FMP fixture produces raw OHLC values in canonical fields.
     """
@@ -169,12 +171,12 @@ def test_fmp_provider_raw_ohlc_preserved_and_no_adj_fallback() -> None:
         assert rec1["adjusted_close"] == 271.86
         assert rec1["volume"] == 27293639
 
-        # Record 2: Only adjClose / adjOpen present (missing raw close/open)
+        # Record 2: Only adjClose / adjOpen present (non-split-adjusted endpoint)
         rec2 = records[1]
-        assert rec2["open"] is None
-        assert rec2["high"] is None
-        assert rec2["low"] is None
-        assert rec2["close"] is None
+        assert rec2["open"] == 268.0
+        assert rec2["high"] == 270.0
+        assert rec2["low"] == 265.0
+        assert rec2["close"] == 269.0
         assert rec2["adjusted_close"] == 269.0
 
 

@@ -271,9 +271,28 @@ class FMPMarketDataProvider:
             price_date = item.get("date") or item.get("price_date") or item.get("priceDate")
 
             open_price = item.get("open")
+            if open_price is None:
+                open_price = item.get("adjOpen")
+            if open_price is None:
+                open_price = item.get("adjusted_open") or item.get("adjustedOpen")
+
             high_price = item.get("high")
+            if high_price is None:
+                high_price = item.get("adjHigh")
+            if high_price is None:
+                high_price = item.get("adjusted_high") or item.get("adjustedHigh")
+
             low_price = item.get("low")
+            if low_price is None:
+                low_price = item.get("adjLow")
+            if low_price is None:
+                low_price = item.get("adjusted_low") or item.get("adjustedLow")
+
             close_price = item.get("close")
+            if close_price is None:
+                close_price = item.get("adjClose")
+            if close_price is None:
+                close_price = item.get("adjusted_close") or item.get("adjustedClose") or item.get("adj_close")
 
             adj_open = item.get("adjusted_open")
             if adj_open is None:
