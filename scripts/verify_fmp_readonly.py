@@ -72,6 +72,14 @@ def main() -> int:
         )
         result["http_status"] = 200
         result["record_count"] = len(records)
+        if records and isinstance(records[0], dict):
+            result["sample_record_keys"] = sorted(records[0].keys())
+            result["sample_first_record"] = {
+                k: ("<redacted>" if k.lower() in {"symbol"} else records[0].get(k))
+                for k in records[0].keys()
+            }
+        else:
+            result["sample_record_keys"] = []
 
         # Validation
         if not isinstance(records, list) or len(records) == 0:
@@ -84,7 +92,11 @@ def main() -> int:
                 raise ValueError(f"Unexpected symbol in record: {rec.get('symbol')}")
             if not rec.get("price_date"):
                 raise ValueError("Price record missing price_date.")
-            if rec.get("close") is None:
+            # Accept close under common FMP field names
+            close_val = rec.get("close")
+            if close_val is None:
+                close_val = rec.get("closePrice") or rec.get("closingPrice")
+            if close_val is None:
                 raise ValueError("Price record missing close price.")
 
         result["request_success"] = True
