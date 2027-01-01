@@ -367,6 +367,8 @@ def _base_period_report(period: str, available_sources: set[str]) -> Dict[str, A
         "conflict_detail": None,
         "error": None,
         "validation_diagnostics": None,
+        "quarantined_record_count": 0,
+        "source_record_count": None,
     }
 
 
@@ -589,6 +591,14 @@ def run_normalized_archive_export(
                 source_zip_size_bytes=size,
                 source_identity=identity,
             )
+            if getattr(norm_manifest, "validation_diagnostics", None) is not None:
+                report["validation_diagnostics"] = norm_manifest.validation_diagnostics
+            report["quarantined_record_count"] = int(
+                getattr(norm_manifest, "quarantined_record_count", 0) or 0
+            )
+            report["source_record_count"] = int(
+                getattr(norm_manifest, "source_record_count", 0) or 0
+            )
         except Exception as exc:
             if isinstance(exc, NormalizedRecordValidationError):
                 report["validation_diagnostics"] = exc.diagnostics
@@ -722,6 +732,11 @@ def run_normalized_archive_export(
                 report["manifest_bytes"] = len(
                     json.dumps(n_manifest.to_dict(), indent=2).encode("utf-8")
                 )
+                report["quarantined_record_count"] = int(
+                    getattr(n_manifest, "quarantined_record_count", 0) or 0
+                )
+                if getattr(n_manifest, "validation_diagnostics", None) is not None:
+                    report["validation_diagnostics"] = n_manifest.validation_diagnostics
                 report["estimated_parquet_bytes"] = 0
                 report["estimated_manifest_bytes"] = 0
                 period_reports.append(report)
@@ -790,7 +805,10 @@ def run_normalized_archive_export(
     recovery_eligible_count = _count({"recovery_eligible"})
     recovered_count = _count({"recovered"})
     conflict_count = _count({"conflict"})
-    invalid_count = _count({"invalid_records", "duplicate_records"})
+    quarantined_periods = sum(
+        1 for item in period_reports if int(item.get("quarantined_record_count") or 0) > 0
+    )
+    invalid_count = quarantined_periods + _count({"duplicate_records"})
     skipped_count = _count({"skipped"})
     failed_count = _count(
         {"failed", "source_invalid", "source_integrity_error", "backend_failure"}

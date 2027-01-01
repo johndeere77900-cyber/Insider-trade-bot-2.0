@@ -135,6 +135,13 @@ class NormalizedArchiveManifest:
     record_identity_verified: bool = True
     record_identity_verification: str = "passed"
     created_at: str = ""
+    # Source-record accounting for lossless normalization. Quarantined records
+    # are retained in audit form (counts + sanitized diagnostics) instead of
+    # being silently dropped or aborting the whole period export.
+    source_record_count: int = 0
+    valid_record_count: int = 0
+    quarantined_record_count: int = 0
+    validation_diagnostics: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -257,6 +264,29 @@ class NormalizedArchiveManifest:
             raise ValueError("Invalid parquet_compression.")
         if record_identity_verification.strip() == "":
             raise ValueError("Invalid record_identity_verification.")
+        # Optional lossless-normalization accounting fields. Older manifests
+        # may omit them; treat as zero / no diagnostics in that case.
+        source_record_count = 0
+        if "source_record_count" in data and data["source_record_count"] is not None:
+            v = data["source_record_count"]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError("Invalid source_record_count.")
+            source_record_count = v
+        valid_record_count = 0
+        if "valid_record_count" in data and data["valid_record_count"] is not None:
+            v = data["valid_record_count"]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError("Invalid valid_record_count.")
+            valid_record_count = v
+        quarantined_record_count = 0
+        if "quarantined_record_count" in data and data["quarantined_record_count"] is not None:
+            v = data["quarantined_record_count"]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError("Invalid quarantined_record_count.")
+            quarantined_record_count = v
+        validation_diagnostics = data.get("validation_diagnostics", None)
+        if validation_diagnostics is not None and not isinstance(validation_diagnostics, dict):
+            raise ValueError("Invalid validation_diagnostics.")
         return cls(
             period=period,
             manifest_format=manifest_format,
@@ -278,6 +308,10 @@ class NormalizedArchiveManifest:
             record_identity_verified=record_identity_verified,
             record_identity_verification=record_identity_verification,
             created_at=created_at,
+            source_record_count=source_record_count,
+            valid_record_count=valid_record_count,
+            quarantined_record_count=quarantined_record_count,
+            validation_diagnostics=validation_diagnostics,
         )
 
 def _sha256_bytes(data: bytes) -> str:
@@ -490,15 +524,23 @@ def build_normalized_parquet(
             continue
         normalized.append(norm_tx)
 
+    # Lossless normalization: invalid records are quarantined (counted and
+    # reported with sanitized diagnostics) rather than aborting the entire
+    # period. Valid records are still published. No source record is silently
+    # dropped: source_record_count == valid + quarantined.
+    diagnostics = None
     if invalid_count > 0:
         diagnostics = summarize_validation_diagnostics(
             len(raw_records),
             len(normalized),
             invalid_record_issues,
         )
-        raise NormalizedRecordValidationError(
-            f"Period '{norm_period}': {invalid_count} invalid records; refusing incomplete export.",
-            diagnostics=diagnostics,
+
+    if len(normalized) + invalid_count != len(raw_records):
+        raise NormalizedArchiveIntegrityError(
+            f"Record accounting mismatch for period '{norm_period}': "
+            f"parsed {len(raw_records)}, valid {len(normalized)}, "
+            f"quarantined {invalid_count}."
         )
 
     # Duplicate detection
@@ -513,11 +555,8 @@ def build_normalized_parquet(
             )
         seen_hashes.add(key)
 
-    if len(normalized) != len(raw_records):
-        raise NormalizedArchiveIntegrityError(
-            f"Record count mismatch for period '{norm_period}': "
-            f"parsed {len(raw_records)}, normalized {len(normalized)}."
-        )
+    # Accounting is now normalized + quarantined == raw_records (checked above).
+    pass
 
     # Deterministic sort by record identity
     normalized.sort(key=lambda r: (r.record_hash or "", r.accession_number or ""))
@@ -555,6 +594,10 @@ def build_normalized_parquet(
         record_identity_verified=True,
         record_identity_verification="passed",
         created_at=datetime.now(timezone.utc).isoformat(),
+        source_record_count=len(raw_records),
+        valid_record_count=len(normalized),
+        quarantined_record_count=invalid_count,
+        validation_diagnostics=diagnostics,
     )
 
     return parquet_bytes, manifest

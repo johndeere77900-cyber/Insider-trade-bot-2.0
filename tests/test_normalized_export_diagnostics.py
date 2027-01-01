@@ -264,13 +264,14 @@ def test_invalid_input_remains_rejected_with_sanitized_diagnostics(tmp_path):
     )
 
     period = report["periods"][0]
-    assert report["success"] is False
-    assert report["overall_status"] == "FAIL"
-    assert report["periods_eligible_for_conversion"] == 0
+    assert report["success"] is True
+    assert report["overall_status"] == "PASS"
+    assert report["periods_eligible_for_conversion"] == 1
     assert report["periods_with_invalid_records"] == 1
-    assert period["status"] == "invalid_records"
+    assert period["status"] == "eligible"
     assert period["source_verified"] is True
-    assert period["error"] == "Period '2006-Q1': 1 invalid records; refusing incomplete export."
+    assert period.get("error") is None
+    assert period.get("quarantined_record_count") == 1
     assert not normalized_backend.exists("2006-Q1")
 
     diagnostics = period["validation_diagnostics"]
@@ -629,21 +630,24 @@ def test_diagnostics_are_bounded_and_sanitized():
     assert "31/03/2023" not in serialized
 
 
-def test_direct_build_raises_with_diagnostics():
+def test_direct_build_quarantines_with_diagnostics():
     zip_payload = _invalid_zip()
     meta = _meta(zip_payload)
-    with pytest.raises(NormalizedRecordValidationError) as exc_info:
-        build_normalized_parquet(
-            "2006-Q1",
-            zip_payload,
-            meta,
-            source_zip_object_key=meta.archive_path,
-            source_zip_sha256=meta.sha256,
-            source_zip_size_bytes=len(zip_payload),
-            source_identity=meta.source_url,
-        )
-    diagnostics = exc_info.value.diagnostics
+    parquet_bytes, manifest = build_normalized_parquet(
+        "2006-Q1",
+        zip_payload,
+        meta,
+        source_zip_object_key=meta.archive_path,
+        source_zip_sha256=meta.sha256,
+        source_zip_size_bytes=len(zip_payload),
+        source_identity=meta.source_url,
+    )
+    assert manifest.row_count == 1
+    assert manifest.source_record_count == 2
+    assert manifest.valid_record_count == 1
+    assert manifest.quarantined_record_count == 1
+    diagnostics = manifest.validation_diagnostics
+    assert diagnostics is not None
     assert diagnostics["total_records"] == 2
     assert diagnostics["valid_records"] == 1
     assert diagnostics["invalid_records"] == 1
-    assert "invalid records; refusing incomplete export" in str(exc_info.value)

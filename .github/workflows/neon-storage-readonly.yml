@@ -22,7 +22,7 @@ on:
       periods:
         description: "Comma-separated SEC periods to verify in R2"
         required: false
-        default: "2023-Q4,2024-Q1,2024-Q2,2024-Q3"
+        default: "2023-Q4,2024-Q1,2024-Q2,2024-Q3,2024-Q4,2025-Q1,2025-Q2,2025-Q3,2025-Q4,2026-Q1,2026-Q2,2026-Q3"
         type: string
 
 permissions:
@@ -42,6 +42,13 @@ jobs:
       R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
       R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+      SEC_ARCHIVE_BACKEND: "s3"
+      SEC_ARCHIVE_BUCKET: ${{ secrets.R2_BUCKET_NAME }}
+      SEC_ARCHIVE_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+      AWS_REGION: "auto"
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+      SEC_OPERATIONAL_RETENTION_YEARS: "3"
     steps:
       - name: Confirm read-only intent
         run: |
