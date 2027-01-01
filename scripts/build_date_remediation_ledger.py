@@ -67,6 +67,11 @@ def _classify_record(rec: Dict[str, Any]) -> Dict[str, Any]:
         "validation_rule": rec.get("validation_rule"),
         "temporal_difference_days": rec.get("temporal_difference_days"),
         "classification": classification,
+        "remediation_classification": {
+            "temporal_inconsistency_unresolved": "QUARANTINED_TEMPORAL",
+            "transaction_date_unrecognized_format": "QUARANTINED_AMBIGUOUS",
+            "submission_date_unrecognized_format": "QUARANTINED_AMBIGUOUS",
+        }.get(classification, "UNRESOLVED_SOURCE_UNAVAILABLE"),
         "rationale": rationale,
         # No proposed value: never invent dates.
         "proposed_normalized_value": None,
@@ -88,14 +93,19 @@ def build_ledger(report: Dict[str, Any]) -> Dict[str, Any]:
 
     # Counts by classification.
     counts: Dict[str, int] = {}
+    remediation_counts: Dict[str, int] = {}
     for entry in ledger_entries:
         counts[entry["classification"]] = counts.get(entry["classification"], 0) + 1
+        remediation_counts[entry["remediation_classification"]] = (
+            remediation_counts.get(entry["remediation_classification"], 0) + 1
+        )
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_report_commit": report.get("commit_sha"),
         "total_affected_records": len(ledger_entries),
         "classifications": counts,
+        "remediation_classifications": remediation_counts,
         "invented_dates": 0,
         "records": ledger_entries,
     }
