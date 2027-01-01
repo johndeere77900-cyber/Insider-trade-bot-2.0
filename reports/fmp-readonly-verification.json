@@ -1,15 +1,35 @@
 {
   "base_url": "https://financialmodelingprep.com/stable",
-  "commit_sha": "ef51728e8a18d131d3c803cea41e77bbe12bcb69",
+  "commit_sha": "fb2f66025df1192e55b1ad44415a698616aedd84",
   "end_date": "2024-01-05",
   "error": "Price record missing close price.",
-  "finished_at": "2027-01-01T18:48:16.417825+00:00",
+  "finished_at": "2027-01-01T18:49:55.021223+00:00",
   "http_status": 200,
   "record_count": 4,
   "request_success": false,
+  "sample_first_record": {
+    "adjusted_close": 181.18,
+    "close": null,
+    "high": null,
+    "low": null,
+    "open": null,
+    "price_date": "2024-01-05",
+    "symbol": "<redacted>",
+    "volume": 62379700
+  },
+  "sample_record_keys": [
+    "adjusted_close",
+    "close",
+    "high",
+    "low",
+    "open",
+    "price_date",
+    "symbol",
+    "volume"
+  ],
   "secret_present": true,
   "start_date": "2024-01-02",
-  "started_at": "2027-01-01T18:48:16.155226+00:00",
+  "started_at": "2027-01-01T18:49:54.876243+00:00",
   "symbol": "AAPL",
   "validation_passed": false
 }
