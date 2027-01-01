@@ -35,38 +35,35 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
-    env:
-      RECOVERY_MODE: DRY_RUN
-      RECOVERY_CONFIRM: RECOVER_NEON_RETENTION_2023Q4_2024Q3
     outputs:
-      mode: ${{ steps.mode.outputs.value }}
+      mode: ${{ steps.validate.outputs.value }}
     steps:
-      - name: Normalize mode
-        id: mode
-        shell: bash
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate recovery mode and confirmation
+        id: validate
+        env:
+          RECOVERY_MODE: ${{ github.event.inputs.mode }}
+          RECOVERY_CONFIRM: ${{ github.event.inputs.confirm_execute }}
         run: |
-          mode="${{ github.event.inputs.mode }}"
-          if [ -z "$mode" ]; then mode="${RECOVERY_MODE}"; fi
-          confirm="${{ github.event.inputs.confirm_execute }}"
-          if [ -z "$confirm" ]; then confirm="${RECOVERY_CONFIRM}"; fi
-          if [ "$mode" = "EXECUTE" ]; then
-            echo "value=execute" >> "$GITHUB_OUTPUT"
-            if [ "$confirm" != "RECOVER_NEON_RETENTION_2023Q4_2024Q3" ]; then
-              echo "ERROR: confirm_execute is required for EXECUTE." >&2
-              exit 1
-            fi
-          else
-            echo "value=dry-run" >> "$GITHUB_OUTPUT"
-          fi
+          python scripts/neon_recovery_confirmation.py \
+            --mode "$RECOVERY_MODE" \
+            --confirm-execute "$RECOVERY_CONFIRM" \
+            --output "$GITHUB_OUTPUT"
 
   recover:
     runs-on: ubuntu-latest
     needs: validate
+    if: ${{ needs.validate.result == 'success' }}
     timeout-minutes: 60
     env:
       PYTHONUNBUFFERED: "1"
-      RECOVERY_MODE: DRY_RUN
-      RECOVERY_CONFIRM: RECOVER_NEON_RETENTION_2023Q4_2024Q3
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       R2_BUCKET_NAME: insider-trade-sec-archive
       R2_ENDPOINT: https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com
@@ -89,9 +86,6 @@ jobs:
         if: ${{ needs.validate.outputs.mode == 'dry-run' }}
         env:
           DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
-          DATABASE_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
-          R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
-          R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
         run: |
           python scripts/recover_neon_retention.py \
             --mode dry-run \
@@ -106,12 +100,13 @@ jobs:
           DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
           R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
           R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+          CONFIRM_EXECUTE: ${{ github.event.inputs.confirm_execute }}
         run: |
           VACUUM_FLAG=""
           if [ "${{ github.event.inputs.vacuum || 'true' }}" = "true" ]; then VACUUM_FLAG="--vacuum"; fi
           python scripts/recover_neon_retention.py \
             --mode execute \
-            --confirm-execute "${{ github.event.inputs.confirm_execute || 'RECOVER_NEON_RETENTION_2023Q4_2024Q3' }}" \
+            --confirm-execute "$CONFIRM_EXECUTE" \
             --periods 2023-Q4,2024-Q1,2024-Q2,2024-Q3 \
             --batch-size "${{ github.event.inputs.batch_size || '5000' }}" \
             $VACUUM_FLAG \

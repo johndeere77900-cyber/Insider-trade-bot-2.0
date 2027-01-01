@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - consolidated-pipeline-fixes-7101963725477938266
+      - freebuff/946841c9cd36bde4956f1c4b
 
 permissions:
   contents: read
