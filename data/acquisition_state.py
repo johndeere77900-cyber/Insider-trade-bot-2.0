@@ -39,7 +39,7 @@ from collections.abc import Mapping as MappingABC
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urljoin, urlsplit
 
 from database.connection import connect, initialize_database, is_postgresql_url

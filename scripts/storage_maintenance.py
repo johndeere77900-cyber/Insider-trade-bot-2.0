@@ -34,7 +34,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from config.environment import load_environment
-from database.connection import connect, is_postgresql_url
+from database.connection import connect, get_database_path, is_postgresql_url
 
 
 def _audit_code_dependencies() -> bool:

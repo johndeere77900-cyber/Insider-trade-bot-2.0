@@ -22,6 +22,7 @@ from data.sec_dataset_pipeline import (
     NormalizedBulkTransaction,
     normalize_bulk_record,
     parse_dataset_zip,
+    validate_bulk_record,
 )
 from database.connection import connect, is_postgresql_url
 from research.r2_historical_access import HistoricalAccessError, verify_and_load_archive
@@ -203,9 +204,18 @@ def _reconstruct(
         va = verify_and_load_archive(guard, period)
         raw_records = list(parse_dataset_zip(va.zip_bytes))
         normalized = [normalize_bulk_record(record) for record in raw_records]
+        valid_normalized = [
+            item for item in normalized if validate_bulk_record(item).is_valid
+        ]
+        invalid_count = len(normalized) - len(valid_normalized)
         hashes = {
             str(item.record_hash)
             for item in normalized
+            if item.record_hash
+        }
+        valid_hashes = {
+            str(item.record_hash)
+            for item in valid_normalized
             if item.record_hash
         }
         if len(hashes) != len(normalized):
@@ -217,9 +227,14 @@ def _reconstruct(
             "archive_sha256": va.sha256,
             "archive_size_bytes": va.file_size_bytes,
             "zip_entry_count": va.zip_entry_count,
+            "raw_record_count": len(raw_records),
             "reconstructed_record_count": len(normalized),
+            "valid_record_count": len(valid_normalized),
+            "invalid_record_count": invalid_count,
             "unique_record_hash_count": len(hashes),
+            "valid_record_hash_count": len(valid_hashes),
             "record_hashes": sorted(hashes),
+            "valid_record_hashes": sorted(valid_hashes),
         }
     return result
 
@@ -240,17 +255,31 @@ def _reconcile(
             (period,),
         ).fetchall()
         neon_hashes = {str(row[0]) for row in rows if row[0]}
-        archive_hashes = set(reconstructed[period]["record_hashes"])
-        missing = sorted(neon_hashes - archive_hashes)
+        all_archive_hashes = set(reconstructed[period]["record_hashes"])
+        valid_archive_hashes = set(
+            reconstructed[period].get("valid_record_hashes", reconstructed[period]["record_hashes"])
+        )
+        missing = sorted(neon_hashes - valid_archive_hashes)
         if missing:
             report["all_target_neon_records_in_r2"] = False
         report["periods"][period] = {
             "neon_record_count": len(neon_hashes),
+            "raw_archive_record_count": reconstructed[period].get(
+                "raw_record_count", reconstructed[period]["reconstructed_record_count"]
+            ),
             "archive_record_count": reconstructed[period]["reconstructed_record_count"],
-            "archive_unique_hash_count": len(archive_hashes),
+            "valid_archive_record_count": reconstructed[period].get(
+                "valid_record_count", len(valid_archive_hashes)
+            ),
+            "invalid_archive_record_count": reconstructed[period].get(
+                "invalid_record_count", 0
+            ),
+            "archive_unique_hash_count": len(all_archive_hashes),
+            "valid_archive_unique_hash_count": len(valid_archive_hashes),
             "missing_neon_record_hashes": missing[:20],
             "missing_count": len(missing),
-            "extra_archive_record_count": len(archive_hashes - neon_hashes),
+            "extra_valid_archive_record_count": len(valid_archive_hashes - neon_hashes),
+            "extra_archive_record_count": len(all_archive_hashes - neon_hashes),
         }
     return report
 
