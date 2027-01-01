@@ -81,7 +81,8 @@ def _make_archive_backend() -> ReadOnlyArchive:
 
 
 def _db_url(mode: str) -> str:
-    preflight_check(mode=mode)
+    preflight_mode = "readonly" if mode == "dry-run" else "write"
+    preflight_check(mode=preflight_mode)
     if mode == "execute":
         url = _env("DATABASE_URL")
         if not url:
