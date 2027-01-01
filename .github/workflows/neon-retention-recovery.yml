@@ -39,6 +39,9 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    env:
+      RECOVERY_MODE: EXECUTE
+      RECOVERY_CONFIRM: RECOVER_NEON_RETENTION_2023Q4_2024Q3
     outputs:
       mode: ${{ steps.mode.outputs.value }}
     steps:
