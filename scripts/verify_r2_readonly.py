@@ -42,6 +42,7 @@ _READ_OPERATIONS = (
     "exists",
     "metadata",
     "get",
+    "get_incomplete_zip",
     "checksum",
     "list",
     "zip_object_key",
@@ -108,6 +109,9 @@ class ReadOnlyArchive:
 
     def get(self, period: str) -> bytes:
         return _backend_of(self).get(period)
+
+    def get_incomplete_zip(self, period: str) -> bytes:
+        return _backend_of(self).get_incomplete_zip(period)
 
     def checksum(self, period: str) -> str:
         return _backend_of(self).checksum(period)
