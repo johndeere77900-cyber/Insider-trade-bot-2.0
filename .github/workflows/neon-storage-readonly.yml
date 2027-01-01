@@ -1,0 +1,109 @@
+name: Neon Storage Read-Only Audit
+
+# Manually triggered, read-only audit of production Neon storage and the
+# four SEC quarters that were moved to R2. This workflow performs no
+# writes: it uses the existing read-only database and R2 secrets only.
+#
+# Safety properties:
+# - workflow_dispatch only.
+# - contents: read.
+# - DATABASE_URL is set to DATABASE_READ_ONLY_URL.
+# - R2 write-capable secrets are not used.
+# - No Neon DDL, DML, VACUUM, REINDEX, index change or R2 mutation.
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_read_only:
+        description: "Type READ_ONLY to confirm this run performs no writes"
+        required: true
+        default: ""
+        type: string
+      periods:
+        description: "Comma-separated SEC periods to verify in R2"
+        required: false
+        default: "2023-Q4,2024-Q1,2024-Q2,2024-Q3"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  neon-storage-readonly-audit:
+    name: Neon storage and R2 read-only audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+      DATABASE_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+      DATABASE_URL_SOURCE: DATABASE_READ_ONLY_URL
+      R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+      R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+      R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+    steps:
+      - name: Confirm read-only intent
+        run: |
+          set -eu
+          if [ "${{ inputs.confirm_read_only }}" != "READ_ONLY" ]; then
+            echo "::error::Type READ_ONLY in confirm_read_only to run this audit."
+            exit 1
+          fi
+          echo "PASS: read-only intent confirmed."
+
+      - name: Require read-only secrets
+        run: |
+          set -eu
+          missing=0
+          for name in DATABASE_READ_ONLY_URL R2_READ_ONLY_ACCESS_KEY_ID R2_READ_ONLY_SECRET_ACCESS_KEY R2_ENDPOINT R2_BUCKET_NAME; do
+            value="${!name:-}"
+            if [ -z "$value" ]; then
+              echo "::error::$name is missing or empty."
+              missing=1
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+          echo "PASS: required read-only secrets are present."
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install pytest
+
+      - name: Run read-only Neon storage audit
+        run: |
+          python scripts/storage_audit.py
+
+      - name: Run read-only Neon storage recovery plan
+        run: |
+          python scripts/plan_neon_storage_recovery.py \
+            --json-output reports/neon-storage-recovery-plan.json
+
+      - name: Run read-only R2 and Neon provenance verification
+        run: |
+          python scripts/verify_r2_readonly.py \
+            --periods "${{ inputs.periods }}" \
+            --json-output r2-readonly-verification-report.json
+
+      - name: Upload audit reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neon-storage-readonly-audit-report
+          path: |
+            reports/neon-storage-recovery-plan.json
+            r2-readonly-verification-report.json
+          if-no-files-found: warn
+          retention-days: 30
