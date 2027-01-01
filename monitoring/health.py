@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 
@@ -380,6 +383,127 @@ _PRODUCTION_READINESS_ALIASES: dict[str, str] = {
 }
 
 
+PRODUCTION_READINESS_DEFAULT_MAX_AGE_DAYS = 30
+PRODUCTION_READINESS_INTEGRITY_CATEGORIES = frozenset(
+    {
+        "sec_acquisition",
+        "historical_r2_archives",
+        "provenance_and_integrity",
+        "end_to_end_verification",
+    }
+)
+_PRODUCTION_READINESS_INVALID_SOURCES = frozenset(
+    {
+        "",
+        "unknown",
+        "none",
+        "n/a",
+        "na",
+        "manual",
+        "mock",
+        "synthetic",
+        "fabricated",
+        "test",
+        "unit",
+        "example",
+    }
+)
+_PRODUCTION_READINESS_IDENTITY_KEYS = (
+    "git_commit",
+    "commit_sha",
+    "head_sha",
+    "workflow_run_id",
+    "run_id",
+    "run_number",
+    "build_id",
+)
+_PRODUCTION_READINESS_TIMESTAMP_KEYS = (
+    "verified_at",
+    "verification_timestamp",
+    "timestamp",
+    "checked_at",
+    "run_at",
+)
+_PRODUCTION_READINESS_EXPIRY_KEYS = (
+    "expires_at",
+    "valid_until",
+    "expiration",
+    "expiry",
+)
+_PRODUCTION_READINESS_FRESHNESS_KEYS = (
+    "freshness_ttl_seconds",
+    "max_age_days",
+    "freshness_days",
+    "ttl_seconds",
+)
+_PRODUCTION_READINESS_MEASUREMENT_KEYS = (
+    "measurements",
+    "metrics",
+    "results",
+)
+_PRODUCTION_READINESS_RESULT_KEYS = (
+    "result",
+    "status",
+    "state",
+    "verdict",
+    "outcome",
+    "readiness",
+)
+_PRODUCTION_READINESS_SOURCE_KEYS = ("source", "evidence_source", "provider", "origin")
+_PRODUCTION_READINESS_SCOPE_KEYS = ("scope", "dataset_scope", "coverage_scope")
+_PRODUCTION_READINESS_ENVIRONMENT_KEYS = ("environment", "env", "runtime_environment")
+_PRODUCTION_READINESS_INTEGRITY_FIELD_KEYS = (
+    "checksum",
+    "sha256",
+    "manifest_checksum",
+    "archive_checksum",
+    "zip_checksum",
+    "integrity_checksum",
+    "checksums",
+    "integrity",
+)
+
+
+def _first_present(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    for key in keys:
+        if key in mapping and mapping.get(key) is not None:
+            return mapping.get(key)
+    return None
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, (int, float)):
+        try:
+            parsed = datetime.fromtimestamp(float(value), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return None
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith("Z") or text.endswith("z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _clean_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    return str(value).strip()
+
+
 def _slug_readiness_key(value: Any) -> str:
     text = str(value or "").strip().lower()
     chars: list[str] = []
@@ -409,17 +533,18 @@ def _readiness_status_from_value(value: Any) -> str:
     if value is None:
         return "NOT_VERIFIED"
     if isinstance(value, bool):
-        return "PASS" if value else "FAIL"
+        # A bare boolean is not evidence. Validation rejects it unless it is
+        # embedded in a complete evidence record, so never treat it as PASS here.
+        return "FAIL" if not value else "NOT_VERIFIED"
     if isinstance(value, str):
         normalized = value.strip().upper().replace("-", "_").replace(" ", "_")
         if normalized in _PRODUCTION_READINESS_STATES:
             return normalized
-        if normalized in {"READY", "OK", "TRUE", "YES", "PASSED"}:
-            return "PASS"
         if normalized in {"NOT_READY", "FAILED"}:
             return "FAIL"
         if normalized in {"BLOCKED_DEPENDENCY", "DEPENDENCY_BLOCKED"}:
             return "BLOCKED"
+        # Generic readiness words are intentionally not accepted as PASS.
         return "NOT_VERIFIED"
     if isinstance(value, Mapping):
         for key in ("status", "state", "result", "verdict", "outcome", "readiness"):
@@ -432,30 +557,279 @@ def _readiness_status_from_value(value: Any) -> str:
     return "NOT_VERIFIED"
 
 
+def _result_status(value: Any) -> str | None:
+    if isinstance(value, bool):
+        return "PASS" if value else "FAIL"
+    if isinstance(value, str):
+        normalized = value.strip().upper().replace("-", "_").replace(" ", "_")
+        if normalized in _PRODUCTION_READINESS_STATES:
+            return normalized
+        return None
+    if isinstance(value, Mapping):
+        for key in _PRODUCTION_READINESS_RESULT_KEYS:
+            if key in value:
+                return _result_status(value.get(key))
+    return None
+
+
+def _validate_production_readiness_evidence(
+    category: str, evidence: Any, *, now: datetime | None = None
+) -> list[str]:
+    """Return validation errors for a PASS evidence record.
+
+    An empty list means the evidence satisfies the fail-closed contract.
+    """
+    errors: list[str] = []
+    current_time = now or datetime.now(timezone.utc)
+    if not isinstance(evidence, Mapping):
+        return ["evidence must be a mapping containing the required contract fields"]
+
+    status = _readiness_status_from_value(evidence)
+    # The caller only validates records that claim PASS; keep this defensive.
+    if status != "PASS":
+        errors.append(f"evidence status is {status!r}, not PASS")
+
+    source = _clean_text(_first_present(evidence, _PRODUCTION_READINESS_SOURCE_KEYS))
+    if not source or source.lower() in _PRODUCTION_READINESS_INVALID_SOURCES:
+        errors.append("a verifiable evidence source is required")
+
+    verified_at = _parse_timestamp(_first_present(evidence, _PRODUCTION_READINESS_TIMESTAMP_KEYS))
+    if verified_at is None:
+        errors.append("a verification timestamp is required")
+    else:
+        if verified_at > current_time + timedelta(minutes=5):
+            errors.append("verification timestamp is in the future")
+
+    identity = _first_present(evidence, _PRODUCTION_READINESS_IDENTITY_KEYS)
+    if not _clean_text(identity):
+        errors.append("a git commit or workflow run identity is required")
+
+    scope = _clean_text(_first_present(evidence, _PRODUCTION_READINESS_SCOPE_KEYS))
+    if not scope:
+        errors.append("scope is required")
+
+    environment = _clean_text(_first_present(evidence, _PRODUCTION_READINESS_ENVIRONMENT_KEYS))
+    if not environment:
+        errors.append("environment is required")
+
+    result_value = _first_present(evidence, _PRODUCTION_READINESS_RESULT_KEYS)
+    if result_value is None:
+        errors.append("result is required")
+    elif isinstance(result_value, Mapping):
+        nested_status = _result_status(result_value)
+        if nested_status is not None and nested_status != "PASS":
+            errors.append(f"result status is {nested_status!r}, not PASS")
+    elif isinstance(result_value, str):
+        if _clean_text(result_value).upper() not in {"PASS", "PASSED", "SUCCESS", "OK"}:
+            # A descriptive result string is allowed, but an explicit non-pass
+            # result cannot support a PASS category.
+            if _result_status(result_value) not in (None, "PASS"):
+                errors.append("result does not indicate PASS")
+    elif isinstance(result_value, bool) and not result_value:
+        errors.append("result is false")
+
+    measurements = None
+    for key in _PRODUCTION_READINESS_MEASUREMENT_KEYS:
+        if key in evidence and evidence.get(key) is not None:
+            measurements = evidence.get(key)
+            break
+    if measurements is None:
+        # Allow measurements to be supplied directly as a nested mapping under
+        # "details", but require a non-empty mapping somewhere.
+        measurements = evidence.get("details")
+    if not isinstance(measurements, Mapping) or not measurements:
+        errors.append("non-empty measurements are required")
+    else:
+        if any(value is None for value in measurements.values()):
+            errors.append("measurements must not contain null values")
+
+    if category in PRODUCTION_READINESS_INTEGRITY_CATEGORIES:
+        integrity_value = _first_present(evidence, _PRODUCTION_READINESS_INTEGRITY_FIELD_KEYS)
+        if isinstance(integrity_value, Mapping):
+            if not integrity_value:
+                errors.append("integrity/checksum information is required")
+        elif not _clean_text(integrity_value):
+            errors.append("integrity/checksum information is required")
+
+    expiry_value = _first_present(evidence, _PRODUCTION_READINESS_EXPIRY_KEYS)
+    freshness = evidence.get("freshness")
+    if isinstance(freshness, Mapping):
+        if expiry_value is None:
+            expiry_value = _first_present(freshness, _PRODUCTION_READINESS_EXPIRY_KEYS)
+    ttl_value = _first_present(evidence, _PRODUCTION_READINESS_FRESHNESS_KEYS)
+    if isinstance(freshness, Mapping) and ttl_value is None:
+        ttl_value = _first_present(freshness, _PRODUCTION_READINESS_FRESHNESS_KEYS)
+
+    deadline: datetime | None = None
+    if expiry_value is not None:
+        deadline = _parse_timestamp(expiry_value)
+        if deadline is None:
+            errors.append("expiration timestamp is invalid")
+    if ttl_value is not None:
+        try:
+            if any(key in ("max_age_days", "freshness_days") for key in _PRODUCTION_READINESS_FRESHNESS_KEYS if evidence.get(key) == ttl_value or (isinstance(freshness, Mapping) and freshness.get(key) == ttl_value)):
+                days = float(ttl_value)
+                ttl_deadline = verified_at + timedelta(days=days) if verified_at else None
+            elif isinstance(ttl_value, (int, float, str)) and not isinstance(ttl_value, bool):
+                seconds = float(ttl_value)
+                ttl_deadline = verified_at + timedelta(seconds=seconds) if verified_at else None
+            else:
+                ttl_deadline = None
+        except (TypeError, ValueError):
+            errors.append("freshness duration is invalid")
+            ttl_deadline = None
+        if ttl_deadline is not None:
+            deadline = ttl_deadline if deadline is None else min(deadline, ttl_deadline)
+
+    if expiry_value is None and ttl_value is None:
+        errors.append("an expiration or freshness rule is required")
+    elif deadline is not None:
+        if deadline <= current_time:
+            errors.append("evidence is stale or expired")
+        if verified_at is not None and deadline < verified_at:
+            errors.append("expiration is before the verification timestamp")
+
+    # Reject obviously cross-environment or scope contradictions when a second
+    # evidence record is present in the same mapping. This is handled by the
+    # caller; here we only validate the individual record.
+    return errors
+
+
+def load_production_readiness_evidence(source: Any = None) -> Any:
+    """Load an evidence report from a mapping, list, file path or directory."""
+    if source is None:
+        return {}
+    if isinstance(source, (list, tuple, set)):
+        merged: dict[str, Any] = {}
+        items: list[Any] = []
+        for item in source:
+            loaded = load_production_readiness_evidence(item)
+            if isinstance(loaded, Mapping):
+                merged.update(dict(loaded))
+            elif isinstance(loaded, (list, tuple)):
+                items.extend(list(loaded))
+            else:
+                items.append(loaded)
+        if items:
+            merged.setdefault("_items", []).extend(items)
+        return merged
+    if isinstance(source, Mapping):
+        return dict(source)
+    if isinstance(source, (str, Path)):
+        path = Path(source)
+        if path.is_dir():
+            merged = {}
+            item_list: list[Any] = []
+            for candidate in sorted(path.glob("*.json")):
+                loaded = load_production_readiness_evidence(candidate)
+                if isinstance(loaded, Mapping):
+                    # Common report envelopes are merged; category collections are
+                    # preserved as items so conflicts can be detected.
+                    for key in ("categories", "checks", "results", "category_results", "readiness_categories"):
+                        if key in loaded and isinstance(loaded[key], (list, tuple)):
+                            item_list.extend(list(loaded[key]))
+                    direct = {
+                        key: value
+                        for key, value in loaded.items()
+                        if key not in {"categories", "checks", "results", "category_results", "readiness_categories"}
+                    }
+                    merged.update(direct)
+                elif isinstance(loaded, (list, tuple)):
+                    item_list.extend(list(loaded))
+            if item_list:
+                merged.setdefault("_items", []).extend(item_list)
+            return merged
+        with path.open("r", encoding="utf-8") as handle:
+            return json.load(handle)
+    raise TypeError(f"Unsupported evidence source: {type(source)!r}")
+
+
+def _make_readiness_entry(
+    category_key: Any, value: Any, *, now: datetime | None = None
+) -> dict[str, Any]:
+    canonical = _canonical_readiness_category(category_key)
+    slug = canonical or _slug_readiness_key(category_key)
+    status = _readiness_status_from_value(value)
+    errors: list[str] = []
+    if status == "PASS" and isinstance(value, Mapping):
+        errors = _validate_production_readiness_evidence(canonical or slug, value, now=now)
+        if errors:
+            status = "NOT_VERIFIED"
+    if status == "PASS" and not isinstance(value, Mapping):
+        errors = ["evidence must be a mapping containing the required contract fields"]
+        status = "NOT_VERIFIED"
+    if canonical is None:
+        errors = [*errors, "unknown readiness category"]
+    return {
+        "category": category_key,
+        "canonical_category": canonical,
+        "slug": slug,
+        "status": status,
+        "evidence": value if not isinstance(value, Mapping) else dict(value),
+        "details": dict(value) if isinstance(value, Mapping) else {},
+        "validation_errors": errors,
+        "conflict": False,
+    }
+
+
+def _merge_readiness_entry(
+    target: dict[str, dict[str, Any]], slug: str, entry: dict[str, Any]
+) -> None:
+    existing = target.get(slug)
+    if existing is None:
+        target[slug] = entry
+        return
+    existing_status = str(existing.get("status", "NOT_VERIFIED"))
+    new_status = str(entry.get("status", "NOT_VERIFIED"))
+    if new_status == "PASS" and existing_status != "PASS":
+        target[slug] = entry
+        return
+    if existing_status == "PASS" and new_status != "PASS":
+        # A passing category contradicted by another source fails closed.
+        target[slug] = {
+            **existing,
+            "status": "FAIL",
+            "conflict": True,
+            "validation_errors": [
+                *list(existing.get("validation_errors", [])),
+                f"conflicting evidence status: existing PASS vs new {new_status}",
+            ],
+        }
+        return
+    if existing_status != new_status:
+        target[slug] = {
+            **existing,
+            "status": "FAIL",
+            "conflict": True,
+            "validation_errors": [
+                *list(existing.get("validation_errors", [])),
+                f"conflicting evidence statuses: {existing_status} vs {new_status}",
+            ],
+        }
+        return
+    # Same status: retain the first valid record, but accumulate validation errors.
+    if existing.get("validation_errors") and not entry.get("validation_errors"):
+        target[slug] = entry
+
+
 def _ingest_readiness_mapping(
-    target: dict[str, dict[str, Any]], source: Mapping[str, Any]
+    target: dict[str, dict[str, Any]], source: Mapping[str, Any], *, now: datetime | None = None
 ) -> None:
     for key, value in source.items():
+        if str(key).startswith("_"):
+            continue
         canonical = _canonical_readiness_category(key)
         slug = canonical or _slug_readiness_key(key)
         if not slug:
             continue
-        if canonical is None and slug not in target:
-            # Preserve unknown evidence under a stable slug so callers can see it,
-            # but never let unknown keys satisfy a mandatory category.
-            pass
-        entry = {
-            "category": key,
-            "status": _readiness_status_from_value(value),
-            "evidence": value if not isinstance(value, Mapping) else dict(value),
-            "details": dict(value) if isinstance(value, Mapping) else {},
-        }
-        existing = target.get(slug)
-        if existing is None or existing.get("status") != "PASS":
-            target[slug] = entry
+        entry = _make_readiness_entry(key, value, now=now)
+        entry["slug"] = slug
+        _merge_readiness_entry(target, slug, entry)
 
 
-def _ingest_readiness_item(target: dict[str, dict[str, Any]], item: Any) -> None:
+def _ingest_readiness_item(
+    target: dict[str, dict[str, Any]], item: Any, *, now: datetime | None = None
+) -> None:
     if isinstance(item, Mapping):
         category = (
             item.get("category")
@@ -469,24 +843,32 @@ def _ingest_readiness_item(target: dict[str, dict[str, Any]], item: Any) -> None
         slug = canonical or _slug_readiness_key(category)
         if not slug:
             return
-        status = None
+        status_value = None
         for key in ("status", "state", "result", "verdict", "outcome", "readiness"):
             if key in item:
-                status = item.get(key)
+                status_value = item.get(key)
                 break
-        if status is None:
-            status = item
-        target[slug] = {
-            "category": category,
-            "status": _readiness_status_from_value(status),
-            "evidence": item,
-            "details": dict(item),
-        }
+        if status_value is None:
+            status_value = item
+        entry = _make_readiness_entry(category, status_value, now=now)
+        # Preserve the full item as evidence/details rather than only the status.
+        entry.update(
+            {
+                "category": category,
+                "evidence": item,
+                "details": dict(item),
+                "slug": slug,
+            }
+        )
+        if isinstance(status_value, Mapping):
+            entry["evidence"] = item
+        _merge_readiness_entry(target, slug, entry)
         return
     if isinstance(item, (tuple, list)) and len(item) >= 2:
         _ingest_readiness_item(
             target,
             {"category": item[0], "status": item[1]},
+            now=now,
         )
 
 
@@ -532,6 +914,7 @@ def evaluate_production_readiness(
     evidence: Any = None,
     *,
     categories: Any = None,
+    now: Any = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Evaluate the mandatory production-readiness categories.
@@ -547,6 +930,13 @@ def evaluate_production_readiness(
         elif isinstance(categories, (list, tuple)):
             merged_kwargs["_items"] = list(categories)
 
+    parsed_now = _parse_timestamp(now) if now is not None else None
+    if now is not None and parsed_now is None:
+        # Allow callers to pass a datetime or ISO string; fall back to current time
+        # for unsupported values rather than crashing.
+        parsed_now = datetime.now(timezone.utc)
+    evaluation_time = parsed_now or datetime.now(timezone.utc)
+
     raw = _collect_readiness_input(evidence, merged_kwargs)
 
     pending_items = raw.pop("_pending_items", [])
@@ -558,10 +948,10 @@ def evaluate_production_readiness(
         key: value for key, value in raw.items()
         if not str(key).startswith("_")
     }
-    _ingest_readiness_mapping(category_entries, direct_mapping)
+    _ingest_readiness_mapping(category_entries, direct_mapping, now=evaluation_time)
 
     for item in pending_items:
-        _ingest_readiness_item(category_entries, item)
+        _ingest_readiness_item(category_entries, item, now=evaluation_time)
 
     # Ensure all mandatory categories exist, defaulting to NOT_VERIFIED.
     for category in PRODUCTION_READINESS_CATEGORIES:
@@ -571,7 +961,15 @@ def evaluate_production_readiness(
                 "status": "NOT_VERIFIED",
                 "evidence": None,
                 "details": {},
+                "validation_errors": [],
+                "conflict": False,
             }
+        else:
+            entry = category_entries[category]
+            if "validation_errors" not in entry:
+                entry["validation_errors"] = []
+            if "conflict" not in entry:
+                entry["conflict"] = False
 
     category_statuses = {
         category: str(category_entries[category].get("status", "NOT_VERIFIED"))
@@ -621,6 +1019,16 @@ def evaluate_production_readiness(
 
     ready = overall_status == "PASS" and pass_count == len(PRODUCTION_READINESS_CATEGORIES)
 
+    validation_errors = {
+        category: list(category_entries.get(category, {}).get("validation_errors", []))
+        for category in PRODUCTION_READINESS_CATEGORIES
+        if category_entries.get(category, {}).get("validation_errors")
+    }
+    conflicts = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if category_entries.get(category, {}).get("conflict")
+    ]
+
     return {
         "overall_status": overall_status,
         "status": overall_status,
@@ -631,6 +1039,8 @@ def evaluate_production_readiness(
         "required_category_count": len(PRODUCTION_READINESS_CATEGORIES),
         "categories": category_entries,
         "category_statuses": category_statuses,
+        "validation_errors": validation_errors,
+        "conflicts": conflicts,
         "required_categories": list(PRODUCTION_READINESS_CATEGORIES),
         "missing_categories": missing_categories,
         "failed_categories": failed_categories,
@@ -695,3 +1105,23 @@ class ProductionReadinessReport(ProductionReadinessGate):
 
 class ReadinessGate(ProductionReadinessGate):
     pass
+
+
+def validate_production_readiness_evidence(
+    category: Any = None, evidence: Any = None, **kwargs: Any
+) -> list[str]:
+    """Compatibility wrapper for the evidence contract validator."""
+    if evidence is None and isinstance(category, Mapping):
+        evidence = category
+        category = evidence.get("category") or evidence.get("name") or "unknown"
+    if category is None:
+        category = "unknown"
+    return _validate_production_readiness_evidence(str(category), evidence, **kwargs)
+
+
+def normalize_production_readiness_evidence(*args: Any, **kwargs: Any) -> Any:
+    return load_production_readiness_evidence(*args, **kwargs)
+
+
+def read_production_readiness_evidence(*args: Any, **kwargs: Any) -> Any:
+    return load_production_readiness_evidence(*args, **kwargs)
