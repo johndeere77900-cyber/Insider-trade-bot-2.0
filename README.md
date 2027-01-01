@@ -99,6 +99,29 @@ When recovering Neon storage or preparing for production historical SEC backfill
 8. **Resume Historical SEC Backfill:** Only after verifying storage recovery, resume SEC backfill:
    `python main.py historical --start 2006-Q1 --end 2026-Q2`
 
+## SEC Research, Decision and Paper-Trading Modules
+
+- **Point-in-time market rules:** `research/point_in_time.py` separates SEC
+  acceptance time, trading sessions, first tradable session, point-in-time
+  price adjustment, ticker history and coverage reporting.
+- **Versioned features:** `features/dataset.py` defines each feature with
+  meaning, source, point-in-time availability rule, missing policy and version.
+- **Model evaluation:** `models/evaluation.py` provides chronological holdout
+  splits, walk-forward folds with embargo, baselines, calibration/ranking
+  metrics and a promotion gate.
+- **Decision engine:** `decisions/engine.py` produces BUY, SELL, HOLD or an
+  explicit NO TRADE with full audit fields and rejection reasons.
+- **Paper simulation:** `trading/paper_simulator.py` simulates broker-free
+  fills, fees, slippage, P&L, drawdown and restart recovery.
+- **Monitoring:** `monitoring/health.py` provides health checks, structured
+  alerts and recovery procedures.
+- **Guarded maintenance (dry-run default):**
+  `scripts/plan_neon_storage_recovery.py` and
+  `scripts/populate_archive_pointers.py`. Production mutations require
+  separate explicit owner approval.
+- See `docs/architecture-audit-phase0.md` and
+  `docs/sec-model-readiness-report.md` for current evidence and blockers.
+
 ## Current System Principles
 
 The system is designed around the following boundaries:

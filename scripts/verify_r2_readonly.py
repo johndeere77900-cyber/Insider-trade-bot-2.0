@@ -644,6 +644,94 @@ def verify_read_only_database_role(
     }
 
 
+def verify_write_database_identity(
+    database_url: str,
+    connection: Any = None,
+    *,
+    expected_database: str | None = None,
+    expected_role: str | None = None,
+    required_tables: Sequence[str] = (
+        "provenance",
+        "insider_transactions",
+        "ingestion_state",
+    ),
+) -> dict[str, Any]:
+    """Verify the target database identity before a potential write.
+
+    Confirms the database name, role, schema and expected tables. Rejects
+    unexpected identities. Returns non-secret metadata only.
+    """
+    from database.connection import is_postgresql_url
+
+    url = str(database_url or "").strip()
+    if not url:
+        raise ReadOnlyDatabaseRoleError("database_url is required for identity verification.")
+
+    owns_connection = connection is None
+    if owns_connection:
+        try:
+            connection = _database_connection(url)
+        except Exception as exc:
+            raise ReadOnlyDatabaseRoleError(
+                f"Could not connect to the database: {type(exc).__name__}."
+            ) from None
+
+    try:
+        is_pg = is_postgresql_url(url)
+        if is_pg:
+            db_name = str(_fetch_scalar(connection, "SELECT current_database()") or "")
+            current_user = _fetch_current_user(connection)
+            schema = "public"
+            # Expected tables check.
+            table_rows = connection.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE table_schema = %s",
+                (schema,),
+            ).fetchall()
+            present = {str(_row_value(r, "table_name", 0) or "") for r in table_rows}
+        else:
+            db_name = url
+            current_user = "sqlite"
+            schema = "main"
+            table_rows = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            present = {str(_row_value(r, "name", 0) or "") for r in table_rows}
+
+        if expected_database and is_pg and db_name != expected_database:
+            raise ReadOnlyDatabaseRoleError(
+                f"Unexpected database '{db_name}'; expected '{expected_database}'."
+            )
+        if expected_role and current_user != expected_role:
+            raise ReadOnlyDatabaseRoleError(
+                f"Unexpected database role '{current_user}'; expected '{expected_role}'."
+            )
+        # Reject the read-only role in write mode.
+        if current_user == EXPECTED_READ_ONLY_ROLE:
+            raise ReadOnlyDatabaseRoleError(
+                "The write path is using the read-only role; refusing."
+            )
+        missing = [t for t in required_tables if t not in present]
+        if missing:
+            raise ReadOnlyDatabaseRoleError(
+                "Required tables are missing: " + ", ".join(missing) + "."
+            )
+    finally:
+        if owns_connection:
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    return {
+        "database_name": db_name,
+        "database_role": current_user,
+        "database_schema": schema,
+        "required_tables_present": [t for t in required_tables if t in present],
+        "identity_verified": True,
+    }
+
+
 def _row_value(row: Any, column: str, index: int) -> Any:
     try:
         from storage.repository import _row_value as _rv
@@ -989,7 +1077,7 @@ def resolve_r2_credential_mode(env=None, source=None):
     return "unavailable"
 
 
-def preflight_check(env=None, source=None) -> dict[str, str]:
+def preflight_check(env=None, source=None, mode: str = "readonly") -> dict[str, str]:
     """Fail-closed validation of read-only R2 and database configuration.
 
     Returns only non-secret metadata. Secret values are never included in the
@@ -1032,25 +1120,51 @@ def preflight_check(env=None, source=None) -> dict[str, str]:
                 "Write-capable fallback credentials are not allowed."
             )
 
-    db_ro = _get("DATABASE_READ_ONLY_URL")
-    if not db_ro:
-        raise ReadOnlyPreflightError("DATABASE_READ_ONLY_URL is required.")
-    db_selected = _get("DATABASE_URL")
-    if db_selected and db_selected != db_ro:
-        raise ReadOnlyPreflightError(
-            "DATABASE_URL does not match DATABASE_READ_ONLY_URL. "
-            "Fallback database URLs are not allowed."
-        )
-    db_source = _get("DATABASE_URL_SOURCE")
-    if db_source and db_source != "DATABASE_READ_ONLY_URL":
-        raise ReadOnlyPreflightError(
-            "DATABASE_URL_SOURCE must be DATABASE_READ_ONLY_URL."
-        )
+    norm_mode = str(mode or "readonly").strip().lower()
+    if norm_mode not in {"readonly", "write"}:
+        raise ReadOnlyPreflightError(f"Unsupported preflight mode '{mode}'.")
 
+    db_ro = _get("DATABASE_READ_ONLY_URL")
+    db_selected = _get("DATABASE_URL")
+    db_source = _get("DATABASE_URL_SOURCE")
+
+    if norm_mode == "readonly":
+        if not db_ro:
+            raise ReadOnlyPreflightError("DATABASE_READ_ONLY_URL is required.")
+        if db_selected and db_selected != db_ro:
+            raise ReadOnlyPreflightError(
+                "DATABASE_URL does not match DATABASE_READ_ONLY_URL. "
+                "Fallback database URLs are not allowed."
+            )
+        if db_source and db_source != "DATABASE_READ_ONLY_URL":
+            raise ReadOnlyPreflightError(
+                "DATABASE_URL_SOURCE must be DATABASE_READ_ONLY_URL."
+            )
+        return {
+            "r2_credential_mode": "configured_read_only_credential_pair",
+            "database_url_mode": "read_only_url",
+            "database_url_source": "DATABASE_READ_ONLY_URL",
+            "preflight_mode": "readonly",
+        }
+
+    # Write mode: a write-capable DATABASE_URL is required and must not be
+    # silently substituted with the read-only URL.
+    if not db_selected:
+        raise ReadOnlyPreflightError("DATABASE_URL (write-capable) is required for execute mode.")
+    if db_ro and db_selected == db_ro:
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL is identical to DATABASE_READ_ONLY_URL. "
+            "A write-capable credential is required; read-only substitution is not allowed."
+        )
+    if db_source and db_source not in {"DATABASE_URL", ""}:
+        raise ReadOnlyPreflightError(
+            "DATABASE_URL_SOURCE must be DATABASE_URL in execute mode."
+        )
     return {
         "r2_credential_mode": "configured_read_only_credential_pair",
-        "database_url_mode": "read_only_url",
-        "database_url_source": "DATABASE_READ_ONLY_URL",
+        "database_url_mode": "write_url",
+        "database_url_source": "DATABASE_URL",
+        "preflight_mode": "write",
     }
 
 
@@ -1059,6 +1173,9 @@ preflight = preflight_check
 validate_preflight = preflight_check
 validate_readonly_preflight = preflight_check
 preflight_validate = preflight_check
+preflight_readonly = preflight_check
+preflight_write = lambda env=None, source=None: preflight_check(env, source, mode="write")
+verify_database_identity = verify_write_database_identity
 
 
 def resolve_database_url_mode(env=None, source=None):

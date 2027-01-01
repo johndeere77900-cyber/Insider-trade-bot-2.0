@@ -1,0 +1,118 @@
+name: Neon Retention Recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "DRY_RUN or EXECUTE"
+        required: true
+        default: "DRY_RUN"
+        type: choice
+        options:
+          - DRY_RUN
+          - EXECUTE
+      confirm_execute:
+        description: "Required for EXECUTE: RECOVER_NEON_RETENTION_2023Q4_2024Q3"
+        required: false
+        default: ""
+        type: string
+      batch_size:
+        description: "Bounded delete batch size"
+        required: false
+        default: "5000"
+        type: string
+      vacuum:
+        description: "Run VACUUM (ANALYZE) after execute"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.mode.outputs.value }}
+    steps:
+      - name: Normalize mode
+        id: mode
+        shell: bash
+        run: |
+          mode="${{ github.event.inputs.mode }}"
+          if [ "$mode" = "EXECUTE" ]; then
+            echo "value=execute" >> "$GITHUB_OUTPUT"
+            if [ "${{ github.event.inputs.confirm_execute }}" != "RECOVER_NEON_RETENTION_2023Q4_2024Q3" ]; then
+              echo "ERROR: confirm_execute is required for EXECUTE." >&2
+              exit 1
+            fi
+          else
+            echo "value=dry-run" >> "$GITHUB_OUTPUT"
+          fi
+
+  recover:
+    runs-on: ubuntu-latest
+    needs: validate
+    timeout-minutes: 60
+    env:
+      PYTHONUNBUFFERED: "1"
+      SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+      R2_BUCKET_NAME: insider-trade-sec-archive
+      R2_ENDPOINT: https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com
+      SOURCE_PREFIX: sec-archives/
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+
+      - name: Run recovery (dry-run)
+        if: ${{ needs.validate.outputs.mode == 'dry-run' }}
+        env:
+          DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+          DATABASE_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+          R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+        run: |
+          python scripts/recover_neon_retention.py \
+            --mode dry-run \
+            --periods 2023-Q4,2024-Q1,2024-Q2,2024-Q3 \
+            --batch-size "${{ github.event.inputs.batch_size }}" \
+            --json-output reports/neon-retention-recovery.json
+
+      - name: Run recovery (execute)
+        if: ${{ needs.validate.outputs.mode == 'execute' }}
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          DATABASE_READ_ONLY_URL: ${{ secrets.DATABASE_READ_ONLY_URL }}
+          R2_READ_ONLY_ACCESS_KEY_ID: ${{ secrets.R2_READ_ONLY_ACCESS_KEY_ID }}
+          R2_READ_ONLY_SECRET_ACCESS_KEY: ${{ secrets.R2_READ_ONLY_SECRET_ACCESS_KEY }}
+        run: |
+          VACUUM_FLAG=""
+          if [ "${{ github.event.inputs.vacuum }}" = "true" ]; then VACUUM_FLAG="--vacuum"; fi
+          python scripts/recover_neon_retention.py \
+            --mode execute \
+            --confirm-execute "${{ github.event.inputs.confirm_execute }}" \
+            --periods 2023-Q4,2024-Q1,2024-Q2,2024-Q3 \
+            --batch-size "${{ github.event.inputs.batch_size }}" \
+            $VACUUM_FLAG \
+            --json-output reports/neon-retention-recovery.json
+
+      - name: Upload recovery report
+        uses: actions/upload-artifact@v4
+        with:
+          name: neon-retention-recovery-report
+          path: reports/neon-retention-recovery.json
+          retention-days: 30
