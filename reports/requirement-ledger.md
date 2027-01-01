@@ -103,3 +103,11 @@ Statuses: VERIFIED, IMPLEMENTED, TESTED, NOT_VERIFIED, BLOCKED, REQUIRES OWNER A
 - no-adj-fallback: preserved as code path (removed adjusted_* from raw OHLC) + documented (done).
 - Secret masking: existing.
 - Batch: not supported (by design, NotImplementedError).
+
+## Branch reconciliation record (2027-01-01)
+- Feature branch: `freebuff/946841c9cd36bde4956f1c4b`.
+- Reconciled HEAD: merge commit `d6572d4` (non-destructive `git merge --no-ff` of `5c11bb5` into `35933f4`).
+- Preserved from main line (`35933f4`): FMP retry simplification and no-adj-fallback safety contract; requirement ledger and progress resume file.
+- Preserved from feature line (`20d9a25`, `5c11bb5`): updated commit_sha (794fac3) in corporate-actions and FMP verification reports.
+- No requirement status changed by reconciliation. Remote `main` (`8784826...`) untouched; no force-push/reset/revert.
+- Tests: 1134 passed, 14 skipped (full suite); 37 passed, 6 skipped (FMP + corporate actions).
