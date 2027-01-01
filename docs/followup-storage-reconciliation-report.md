@@ -144,7 +144,7 @@ limited by missing credentials.
 ## E. Final verification snapshot
 
 - Working branch: `freebuff/946841c9cd36bde4956f1c4b`
-- Latest commit after this update: `859cd41` on the same branch.
+- Latest commit after this update: the HEAD commit of this branch (reported in the final chat message).
 - Branch push: verified with `git ls-remote origin`; remote SHA matches local
   HEAD.
 - Comparison with `origin/main`: 10 commits and 30 changed files ahead of
