@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: readonly-verification
+  cancel-in-progress: false
+
 jobs:
   fmp-readonly:
     name: Controlled authenticated FMP historical-price request
