@@ -4,7 +4,7 @@ Authoritative resume file. Read this before resuming work.
 
 ## Branch and commit
 - Branch: `freebuff/946841c9cd36bde4956f1c4b`
-- Reconciled HEAD: `d6572d4...` (merge commit; see reconciliation record below)
+- Reconciled HEAD (final, pushed): `09ee7ae3ded03c5375069b99ab2f173350fc8857` (merge of remote report-persistence commits 27fffc0 into a56b638)
 - Pre-reconciliation local HEAD (FMP simplify): `35933f44037e45ffdb02e036b682ba3af996e7c3`
 - Pre-reconciliation feature tip (report persistence): `5c11bb550b961d5750db6d4f62cccb4dbc024dfd`
 - Merge base: `794fac321be898868916e1ac75954ae14fc7e661`
@@ -13,7 +13,7 @@ Authoritative resume file. Read this before resuming work.
 - Working tree: clean (verified 2027-01-01)
 
 ## Branch reconciliation record
-- Method: non-destructive `git merge --no-ff` of `5c11bb5` into local HEAD `35933f4`; merge commit `d6572d4`. No reset, rewrite, force-push, branch deletion, or main modification.
+- Method: non-destructive `git merge --no-ff` of `5c11bb5` into local HEAD `35933f4` (commit `d6572d4`); then merged remote report-persistence commits `ad453a6`/`27fffc0` into `a56b638` (commit `09ee7ae`). No reset, rewrite, force-push, branch deletion, or main modification. No reset, rewrite, force-push, branch deletion, or main modification.
 - Preserved commits:
   - `35933f4` FMP provider: simplify retry and preserve no-adj-fallback safety contract (data/providers/fmp_market_data.py; reports/requirement-ledger.md; reports/sec-production-completion-progress.md).
   - `20d9a25` chore: persist corporate-actions-readonly-verification.json (commit_sha updated to 794fac3).
