@@ -15,6 +15,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Ensure the repository root is importable when invoked as scripts/verify_fmp_readonly.py
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 
 def _commit_sha() -> str:
     sha = os.getenv("GITHUB_SHA", "").strip()
