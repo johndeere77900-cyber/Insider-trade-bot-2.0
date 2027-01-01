@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ca-readonly-verification
+  cancel-in-progress: false
+
 jobs:
   ca-readonly:
     name: Controlled authenticated FMP corporate-actions request
@@ -52,6 +56,13 @@ jobs:
             cat reports/corporate-actions-readonly-verification.json >> "$GITHUB_STEP_SUMMARY"
           fi
 
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corporate-actions-readonly-verification
+          path: reports/corporate-actions-readonly-verification.json
+
       - name: Persist verification report to branch
         if: always()
         env:
@@ -65,4 +76,5 @@ jobs:
             exit 0
           fi
           git commit -m "chore: persist corporate actions read-only verification report [skip ci]"
+          git pull --rebase "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:${GITHUB_REF_NAME} || true
           git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:${GITHUB_REF_NAME}
