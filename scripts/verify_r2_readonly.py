@@ -104,6 +104,13 @@ class ReadOnlyArchive:
     def exists(self, period: str) -> bool:
         return _backend_of(self).exists(period)
 
+    def is_incomplete(self, period: str) -> bool:
+        backend = _backend_of(self)
+        checker = getattr(backend, "is_incomplete", None)
+        if callable(checker):
+            return bool(checker(period))
+        return False
+
     def metadata(self, period: str) -> Any:
         return _backend_of(self).metadata(period)
 
