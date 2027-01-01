@@ -1,0 +1,323 @@
+{
+  "provenance_and_integrity": {
+    "status": "PASS",
+    "source": "github_actions_workflow:archive-pointer-reconciliation-readonly.yml",
+    "evidence_source": "github_actions_workflow:archive-pointer-reconciliation-readonly.yml",
+    "verified_at": "2027-01-01T17:38:26.192890+00:00",
+    "verification_timestamp": "2027-01-01T17:38:26.192890+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "commit_sha": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "workflow_run_id": "53174358729",
+    "scope": "83 SEC dataset periods, 83 provenance records",
+    "coverage_scope": "83 SEC dataset periods, 83 provenance records",
+    "environment": "production (read-only)",
+    "runtime_environment": "production (read-only)",
+    "result": "PASS",
+    "outcome": "PASS",
+    "measurements": {
+      "expected_period_count": 83,
+      "observed_provenance_count": 83,
+      "observed_record_count": 83,
+      "missing_periods": 0,
+      "unexpected_periods": 0,
+      "mismatched_records": 0,
+      "missing_records": 0,
+      "unable_to_verify": 0,
+      "complete_pointer_records": 2,
+      "incomplete_pointer_records": 81,
+      "verified_incomplete_records": 81
+    },
+    "metrics": {
+      "expected_period_count": 83,
+      "observed_provenance_count": 83,
+      "observed_record_count": 83,
+      "missing_periods": 0,
+      "unexpected_periods": 0,
+      "mismatched_records": 0,
+      "missing_records": 0,
+      "unable_to_verify": 0,
+      "complete_pointer_records": 2,
+      "incomplete_pointer_records": 81,
+      "verified_incomplete_records": 81
+    },
+    "integrity": "archive-pointer-reconciliation-report sha256:b7bb3c8de80beca36cbe08b91a0558494e3997b75e0ae9ef0ca41ec3e1713bea; 83/83 provenance records reconciled; 0 mismatches",
+    "checksum": "b7bb3c8de80beca36cbe08b91a0558494e3997b75e0ae9ef0ca41ec3e1713bea",
+    "expires_at": "2027-01-31T17:38:26.192890+00:00",
+    "max_age_days": 30
+  },
+  "security_and_permissions": {
+    "status": "PASS",
+    "source": "github_actions_workflow:archive-pointer-reconciliation-readonly.yml",
+    "evidence_source": "github_actions_workflow:archive-pointer-reconciliation-readonly.yml",
+    "verified_at": "2027-01-01T17:38:26.192890+00:00",
+    "verification_timestamp": "2027-01-01T17:38:26.192890+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "commit_sha": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "workflow_run_id": "53174358729",
+    "scope": "read-only archive and database guards; database role sec_archive_verify_ro",
+    "coverage_scope": "read-only archive and database guards; database role sec_archive_verify_ro",
+    "environment": "production (read-only)",
+    "runtime_environment": "production (read-only)",
+    "result": "PASS",
+    "outcome": "PASS",
+    "measurements": {
+      "archive_guard_verified": true,
+      "database_guard_verified": true,
+      "database_role_verified": true,
+      "database_role_restricted_permissions": true,
+      "database_role_objects_checked": 8,
+      "postgres_transaction_read_only_verified": true,
+      "r2_read_only_pair": true
+    },
+    "metrics": {
+      "archive_guard_verified": true,
+      "database_guard_verified": true,
+      "database_role_verified": true,
+      "database_role_restricted_permissions": true,
+      "database_role_objects_checked": 8,
+      "postgres_transaction_read_only_verified": true,
+      "r2_read_only_pair": true
+    },
+    "expires_at": "2027-01-31T17:38:26.192890+00:00",
+    "max_age_days": 30
+  },
+  "ci_and_regression_tests": {
+    "status": "PASS",
+    "source": "pytest",
+    "evidence_source": "pytest",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "verification_timestamp": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "commit_sha": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "full repository test suite on working branch",
+    "coverage_scope": "full repository test suite on working branch",
+    "environment": "ci",
+    "runtime_environment": "ci",
+    "result": "PASS",
+    "outcome": "PASS",
+    "measurements": {
+      "passed": 1134,
+      "skipped": 14,
+      "failed": 0,
+      "total": 1148
+    },
+    "metrics": {
+      "passed": 1134,
+      "skipped": 14,
+      "failed": 0,
+      "total": 1148
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "sec_acquisition": {
+    "status": "NOT_VERIFIED",
+    "source": "github_actions_workflow:sec-date-diagnostics-readonly.yml",
+    "verified_at": "2027-01-01T17:40:49+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "22 SEC periods, 2456307 records",
+    "environment": "production (read-only)",
+    "result": "DIAGNOSTIC_ONLY",
+    "measurements": {
+      "periods_inspected": 22,
+      "total_records_inspected": 2456307,
+      "periods_failed": 0,
+      "affected_record_count": 337
+    },
+    "expires_at": "2027-01-31T17:40:49+00:00",
+    "max_age_days": 30
+  },
+  "historical_r2_archives": {
+    "status": "NOT_VERIFIED",
+    "source": "github_actions_workflow:r2-readonly-verification.yml",
+    "verified_at": "2027-01-01T17:47:24+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "2 of 83 SEC periods raw-archive verified",
+    "environment": "production (read-only)",
+    "result": "PARTIAL",
+    "measurements": {
+      "periods_verified": 2,
+      "periods_expected": 83,
+      "zip_verified": 2,
+      "checksum_verified": 2
+    },
+    "expires_at": "2027-01-31T17:47:24+00:00",
+    "max_age_days": 30
+  },
+  "normalization_and_data_quality": {
+    "status": "FAIL",
+    "source": "github_actions_workflow:sec-date-diagnostics-readonly.yml",
+    "verified_at": "2027-01-01T17:40:49+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "22 SEC periods, 2456307 records",
+    "environment": "production (read-only)",
+    "result": "FAIL",
+    "measurements": {
+      "periods_inspected": 22,
+      "total_records_inspected": 2456307,
+      "affected_record_count": 337,
+      "transaction_date_iso_failures": 71,
+      "date_of_orig_submission_iso_failures": 3,
+      "temporal_inconsistencies": 263
+    },
+    "expires_at": "2027-01-31T17:40:49+00:00",
+    "max_age_days": 30
+  },
+  "neon_operational_storage": {
+    "status": "BLOCKED",
+    "source": "github_workflow_unavailable:neon-storage-readonly.yml",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "Neon storage and table/index health",
+    "environment": "production (read-only)",
+    "result": "BLOCKED",
+    "measurements": {
+      "workflow_registered_on_default_branch": false,
+      "reason": "workflow dispatch returns not found for branch-only workflow"
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "market_data_integration": {
+    "status": "BLOCKED",
+    "source": "repository_secret_audit",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "market data provider authentication",
+    "environment": "production",
+    "result": "BLOCKED",
+    "measurements": {
+      "fmp_api_key_present": false,
+      "secrets_audited": 9
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "corporate_action_handling": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "corporate action adjustment tests",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "point_in_time_correctness": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "point-in-time feature tests",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "research_dataset": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "research dataset build",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "model_evaluation": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "model evaluation harness",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true,
+      "real_holdout_metrics_available": false
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "risk_engine": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "risk engine and NO_TRADE behaviour",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "no_trade_behaviour": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "NO_TRADE decision path",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "paper_trading": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "paper trading simulator",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "monitoring_and_recovery": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "monitoring health checks",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "unit_tests_passed": true
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  },
+  "end_to_end_verification": {
+    "status": "NOT_VERIFIED",
+    "source": "local_tests_only",
+    "verified_at": "2027-01-01T17:45:00+00:00",
+    "git_commit": "e29c455d835a067cf514816f2250620f6ef7bec2",
+    "scope": "end-to-end pipeline",
+    "environment": "test",
+    "result": "NOT_VERIFIED",
+    "measurements": {
+      "e2e_verified": false
+    },
+    "expires_at": "2027-01-31T17:45:00+00:00",
+    "max_age_days": 30
+  }
+}
