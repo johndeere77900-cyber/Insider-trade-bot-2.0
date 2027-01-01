@@ -102,29 +102,63 @@ class FMPCorporateActionsProvider:
             },
         )
 
-        try:
-            with urlopen(request, timeout=self.timeout) as response:
-                status = getattr(response, "status", None)
-                if status is not None and not (200 <= status < 300):
-                    raise CorporateActionsResponseError(
-                        f"FMP provider returned HTTP status {status}."
-                    )
-                body = response.read()
+        TRANSIENT_HTTP_STATUSES = {429, 500, 502, 503, 504}
+        max_retries = 3
+        last_exc: Exception | None = None
+        body: bytes | None = None
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                import time as _time
 
-        except HTTPError as exc:
-            msg = f"FMP corporate-actions request failed with HTTP {exc.code}: {exc.reason}"
-            raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+                _time.sleep(0.05 * (2 ** (attempt - 1)))
+            try:
+                with urlopen(request, timeout=self.timeout) as response:
+                    status = getattr(response, "status", None)
+                    if status is not None and not (200 <= status < 300):
+                        raise CorporateActionsResponseError(
+                            f"FMP provider returned HTTP status {status}."
+                        )
+                    body = response.read()
+                break
+            except HTTPError as exc:
+                last_exc = exc
+                if exc.code not in TRANSIENT_HTTP_STATUSES:
+                    msg = f"FMP corporate-actions request failed with HTTP {exc.code}: {exc.reason}"
+                    raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+                if attempt == max_retries:
+                    msg = f"FMP corporate-actions request failed with HTTP {exc.code}: {exc.reason}"
+                    raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+            except URLError as exc:
+                last_exc = exc
+                if attempt == max_retries:
+                    msg = f"FMP corporate-actions request could not be completed: {exc.reason}"
+                    raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+            except TimeoutError as exc:
+                last_exc = exc
+                if attempt == max_retries:
+                    raise CorporateActionsRequestError("FMP corporate-actions request timed out.") from exc
+            except OSError as exc:
+                last_exc = exc
+                if attempt == max_retries:
+                    msg = f"FMP corporate-actions network operation failed: {exc}"
+                    raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+        else:
+            if isinstance(last_exc, HTTPError):
+                msg = f"FMP corporate-actions request failed with HTTP {last_exc.code}: {last_exc.reason}"
+                raise CorporateActionsRequestError(self._mask_key(msg)) from last_exc
+            elif isinstance(last_exc, URLError):
+                msg = f"FMP corporate-actions request could not be completed: {last_exc.reason}"
+                raise CorporateActionsRequestError(self._mask_key(msg)) from last_exc
+            elif isinstance(last_exc, TimeoutError):
+                raise CorporateActionsRequestError("FMP corporate-actions request timed out.") from last_exc
+            elif isinstance(last_exc, OSError):
+                msg = f"FMP corporate-actions network operation failed: {last_exc}"
+                raise CorporateActionsRequestError(self._mask_key(msg)) from last_exc
+            else:
+                raise CorporateActionsRequestError("FMP corporate-actions request failed.")
 
-        except URLError as exc:
-            msg = f"FMP corporate-actions request could not be completed: {exc.reason}"
-            raise CorporateActionsRequestError(self._mask_key(msg)) from exc
-
-        except TimeoutError as exc:
-            raise CorporateActionsRequestError("FMP corporate-actions request timed out.") from exc
-
-        except OSError as exc:
-            msg = f"FMP corporate-actions network operation failed: {exc}"
-            raise CorporateActionsRequestError(self._mask_key(msg)) from exc
+        if body is None:
+            raise CorporateActionsRequestError("FMP corporate-actions request failed.")
 
         try:
             decoded = body.decode("utf-8")

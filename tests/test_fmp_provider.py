@@ -1320,9 +1320,13 @@ def test_symbol_status_semantics_success_partial_failed(tmp_path) -> None:
     # 2. PARTIAL: inserted > 0, but dividends endpoint raises HTTP 500 provider error
     with patch("data.providers.fmp_corporate_actions.urlopen") as mock_urlopen:
         m1 = MagicMock(status=200, read=MagicMock(return_value=splits_ok))
+        http_500 = HTTPError(url="http://test", code=500, msg="Server Error", hdrs={}, fp=None)
         mock_urlopen.return_value.__enter__.side_effect = [
             m1,
-            HTTPError(url="http://test", code=500, msg="Server Error", hdrs={}, fp=None)
+            http_500,
+            http_500,
+            http_500,
+            http_500,
         ]
 
         report = service.acquire_corporate_actions(db_url, symbols=["AAPL"])
