@@ -4,7 +4,7 @@ Authoritative resume file. Read this before resuming work.
 
 ## Branch and commit
 - Branch: `freebuff/946841c9cd36bde4956f1c4b`
-- Reconciled HEAD (final, pushed): `09ee7ae3ded03c5375069b99ab2f173350fc8857` (merge of remote report-persistence commits 27fffc0 into a56b638)
+- Reconciled HEAD (final, pushed): `6e054a8933c7f73f92fd63b9e8e4b76e1533c067` (merge of remote report-persistence commits 11a3436 into 64d44c8)
 - Pre-reconciliation local HEAD (FMP simplify): `35933f44037e45ffdb02e036b682ba3af996e7c3`
 - Pre-reconciliation feature tip (report persistence): `5c11bb550b961d5750db6d4f62cccb4dbc024dfd`
 - Merge base: `794fac321be898868916e1ac75954ae14fc7e661`

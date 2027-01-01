@@ -106,7 +106,7 @@ Statuses: VERIFIED, IMPLEMENTED, TESTED, NOT_VERIFIED, BLOCKED, REQUIRES OWNER A
 
 ## Branch reconciliation record (2027-01-01)
 - Feature branch: `freebuff/946841c9cd36bde4956f1c4b`.
-- Reconciled HEAD (final, pushed): `09ee7ae3ded03c5375069b99ab2f173350fc8857` (merge of remote report-persistence commits 27fffc0 into a56b638).
+- Reconciled HEAD (final, pushed): `6e054a8933c7f73f92fd63b9e8e4b76e1533c067` (merge of remote report-persistence commits 11a3436 into 64d44c8).
 - Preserved from main line (`35933f4`): FMP retry simplification and no-adj-fallback safety contract; requirement ledger and progress resume file.
 - Preserved from feature line (`20d9a25`, `5c11bb5`): updated commit_sha (794fac3) in corporate-actions and FMP verification reports.
 - No requirement status changed by reconciliation. Remote `main` (`8784826...`) untouched; no force-push/reset/revert.
