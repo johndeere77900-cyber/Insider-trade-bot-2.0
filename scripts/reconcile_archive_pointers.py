@@ -61,6 +61,25 @@ _QUARTER_PERIOD_PATTERN = re.compile(r"^\d{4}-Q[1-4]$")
 _SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 _DEFAULT_ZIP_PREFIX = "sec-archives/"
 
+# Fixed production expected-period range. The expected set is generated from
+# these boundaries and is never inferred from the number of returned rows.
+DEFAULT_EXPECTED_PERIOD_START = "2006-Q1"
+DEFAULT_EXPECTED_PERIOD_END = "2026-Q3"
+DEFAULT_EXPECTED_PERIOD_COUNT = 83
+
+# Contract established by the ingestion code and verification tools:
+# provenance.validation_status must be the exact value "validated".
+ELIGIBLE_PROVENANCE_VALIDATION_STATUS = "validated"
+_ELIGIBLE_PROVENANCE_VALIDATION_STATUSES = frozenset(
+    {ELIGIBLE_PROVENANCE_VALIDATION_STATUS}
+)
+_FAILED_PROVENANCE_VALIDATION_STATUSES = frozenset(
+    {"failed", "invalid", "error", "rejected"}
+)
+_INELIGIBLE_PROVENANCE_VALIDATION_STATUSES = frozenset(
+    {"unvalidated", "pending", "not_validated", "not-validated"}
+)
+
 EXPECTED_R2_BUCKET = "insider-trade-sec-archive"
 EXPECTED_R2_ENDPOINT = (
     "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com"
@@ -199,6 +218,164 @@ def _sanitize_error(exc: BaseException) -> str:
     return message
 
 
+def _valid_quarter_id(norm_period: str) -> bool:
+    if not _QUARTER_PERIOD_PATTERN.fullmatch(norm_period):
+        return False
+    year = int(norm_period[:4])
+    return 1900 <= year <= 9999
+
+
+def generate_expected_periods(start: str, end: str) -> list[str]:
+    """Generate the exact quarter sequence from start through end inclusive."""
+    norm_start = _normalize_period(start)
+    norm_end = _normalize_period(end)
+    if not _valid_quarter_id(norm_start):
+        raise ValueError(
+            f"Invalid expected period start '{start}'. Expected format YYYY-Q1 to YYYY-Q4."
+        )
+    if not _valid_quarter_id(norm_end):
+        raise ValueError(
+            f"Invalid expected period end '{end}'. Expected format YYYY-Q1 to YYYY-Q4."
+        )
+    start_year = int(norm_start[:4])
+    start_quarter = int(norm_start[-1])
+    end_year = int(norm_end[:4])
+    end_quarter = int(norm_end[-1])
+    if (start_year, start_quarter) > (end_year, end_quarter):
+        raise ValueError(
+            f"Expected period start '{norm_start}' is after end '{norm_end}'."
+        )
+    periods: list[str] = []
+    year, quarter = start_year, start_quarter
+    while (year, quarter) <= (end_year, end_quarter):
+        periods.append(f"{year}-Q{quarter}")
+        quarter += 1
+        if quarter > 4:
+            quarter = 1
+            year += 1
+    return periods
+
+
+def validate_expected_period_range(
+    start: str,
+    end: str,
+    expected_count: int | None = None,
+) -> dict[str, Any]:
+    """Validate the configured expected-period range and count."""
+    result: dict[str, Any] = {
+        "result": "failed",
+        "start": str(start),
+        "end": str(end),
+        "expected_count": expected_count,
+        "computed_count": 0,
+        "periods": [],
+        "error": "",
+    }
+    try:
+        periods = generate_expected_periods(start, end)
+    except ValueError as exc:
+        result["error"] = str(exc)
+        return result
+    result["computed_count"] = len(periods)
+    result["periods"] = periods
+    if expected_count is not None:
+        if isinstance(expected_count, bool) or not isinstance(expected_count, int):
+            result["error"] = "Expected period count must be an integer."
+            return result
+        if expected_count != len(periods):
+            result["error"] = (
+                f"Expected period count {expected_count} does not match the "
+                f"generated range count {len(periods)}."
+            )
+            return result
+    result["result"] = "verified"
+    return result
+
+
+def classify_provenance_validation_status(value: Any) -> dict[str, Any]:
+    """Classify the Neon provenance validation_status without guessing."""
+    if value is None:
+        return {
+            "raw": None,
+            "normalized": "",
+            "category": "missing",
+            "eligible": False,
+            "problem": "provenance validation_status is missing",
+        }
+    if not isinstance(value, str):
+        return {
+            "raw": value,
+            "normalized": "",
+            "category": "malformed",
+            "eligible": False,
+            "problem": "provenance validation_status is not a string",
+        }
+    raw = value
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw):
+        return {
+            "raw": raw,
+            "normalized": "",
+            "category": "malformed",
+            "eligible": False,
+            "problem": "provenance validation_status contains control characters",
+        }
+    stripped = raw.strip()
+    if not stripped:
+        return {
+            "raw": raw,
+            "normalized": "",
+            "category": "empty",
+            "eligible": False,
+            "problem": "provenance validation_status is empty",
+        }
+    if len(stripped) > 64:
+        return {
+            "raw": raw,
+            "normalized": stripped.lower(),
+            "category": "malformed",
+            "eligible": False,
+            "problem": "provenance validation_status is malformed (too long)",
+        }
+    normalized = stripped.lower()
+    if raw != stripped:
+        return {
+            "raw": raw,
+            "normalized": normalized,
+            "category": "malformed",
+            "eligible": False,
+            "problem": (
+                "provenance validation_status has surrounding whitespace; "
+                f"expected exact '{ELIGIBLE_PROVENANCE_VALIDATION_STATUS}'"
+            ),
+        }
+    if raw in _ELIGIBLE_PROVENANCE_VALIDATION_STATUSES:
+        return {
+            "raw": raw,
+            "normalized": normalized,
+            "category": "eligible",
+            "eligible": True,
+            "problem": "",
+        }
+    if normalized in _FAILED_PROVENANCE_VALIDATION_STATUSES:
+        category = "failed"
+    elif normalized in _INELIGIBLE_PROVENANCE_VALIDATION_STATUSES:
+        category = "ineligible"
+    elif normalized in _ELIGIBLE_PROVENANCE_VALIDATION_STATUSES:
+        category = "ineligible"
+    else:
+        category = "unknown"
+    return {
+        "raw": raw,
+        "normalized": normalized,
+        "category": category,
+        "eligible": False,
+        "problem": (
+            f"provenance validation_status is {category} "
+            f"({raw!r}); expected exact '{ELIGIBLE_PROVENANCE_VALIDATION_STATUS}'"
+        ),
+    }
+
+
 def _parse_periods(raw: str | None) -> list[str] | None:
     """Return normalized periods from a comma-separated string, or None for all."""
     if raw is None:
@@ -209,7 +386,7 @@ def _parse_periods(raw: str | None) -> list[str] | None:
         if not cleaned:
             continue
         norm = AcquisitionStateManager.normalize_period(cleaned)
-        if not _QUARTER_PERIOD_PATTERN.fullmatch(norm):
+        if not _valid_quarter_id(norm):
             raise ValueError(
                 f"Invalid period '{cleaned}'. Expected format YYYY-Q1 to YYYY-Q4."
             )
@@ -508,11 +685,24 @@ def _base_period_result(
     zip_key: str,
     manifest_key: str,
 ) -> dict[str, Any]:
+    raw_record_id = record.get("record_id")
+    neon_status = classify_provenance_validation_status(
+        record.get("validation_status")
+    )
     return {
         "record_type": str(record.get("record_type") or "dataset_period"),
-        "record_id": str(record.get("record_id") or norm_period),
+        "record_id": (
+            str(raw_record_id) if raw_record_id is not None else norm_period
+        ),
         "source": str(record.get("source") or "SEC"),
         "period": norm_period,
+        "period_valid": bool(_valid_quarter_id(norm_period)),
+        "provenance_validation_status": neon_status["raw"],
+        "neon_validation_status": neon_status["raw"],
+        "neon_validation_status_normalized": neon_status["normalized"],
+        "neon_validation_status_category": neon_status["category"],
+        "neon_validation_status_eligible": bool(neon_status["eligible"]),
+        "neon_validation_status_problem": neon_status["problem"],
         "provenance_checksum": record.get("checksum"),
         "archive_object_key": zip_key,
         "manifest_object_key": manifest_key,
@@ -547,9 +737,35 @@ def _base_period_result(
 def _mark_archive_unavailable(
     result: dict[str, Any], exc: BaseException
 ) -> dict[str, Any]:
-    result["status"] = _STATUS_UNABLE
+    neon_problem = result.get("neon_validation_status_problem") or ""
+    result["status"] = _STATUS_MISMATCHED if neon_problem else _STATUS_UNABLE
     result["can_populate"] = False
-    result["detail"] = f"Archive read failed: {_sanitize_error(exc)}"
+    detail = f"Archive read failed: {_sanitize_error(exc)}"
+    if neon_problem:
+        detail = f"{neon_problem}; {detail}"
+    result["detail"] = detail
+    return result
+
+
+def _invalid_period_result(
+    record: dict[str, Any], raw_period: str
+) -> dict[str, Any]:
+    zip_key, manifest_key = _object_keys(None, raw_period)
+    result = _base_period_result(record, raw_period, zip_key, manifest_key)
+    result["period_valid"] = False
+    result["archive_object_key"] = ""
+    result["manifest_object_key"] = ""
+    result["zip_object_key"] = ""
+    result["status"] = _STATUS_MISMATCHED
+    result["can_populate"] = False
+    detail = (
+        f"Invalid period identifier {record.get('record_id')!r}; "
+        "expected format YYYY-Q1 to YYYY-Q4."
+    )
+    neon_problem = result.get("neon_validation_status_problem") or ""
+    if neon_problem:
+        detail = f"{neon_problem}; {detail}"
+    result["detail"] = detail
     return result
 
 
@@ -571,12 +787,21 @@ def reconcile_period(
     zip_key, manifest_key = _object_keys(archive_backend, norm_period)
     result = _base_period_result(record, norm_period, zip_key, manifest_key)
 
+    neon_problem = result.get("neon_validation_status_problem") or ""
+
+    def _early(status: str, detail: str) -> dict[str, Any]:
+        result["status"] = _STATUS_MISMATCHED if neon_problem else status
+        result["can_populate"] = False
+        result["detail"] = f"{neon_problem}; {detail}" if neon_problem else detail
+        return result
+
     try:
         archive_exists = archive_backend.exists(norm_period)
     except ArchiveNotFoundError as exc:
-        result["status"] = _STATUS_MISSING
-        result["detail"] = f"Archive object not found: {_sanitize_error(exc)}"
-        return result
+        return _early(
+            _STATUS_MISSING,
+            f"Archive object not found: {_sanitize_error(exc)}",
+        )
     except Exception as exc:
         return _mark_archive_unavailable(result, exc)
 
@@ -598,30 +823,31 @@ def reconcile_period(
         except Exception as exc:
             return _mark_archive_unavailable(result, exc)
 
-        result["status"] = _STATUS_MISSING
         if not manifest_present and not zip_present:
-            result["detail"] = "ZIP object and manifest object are missing."
+            detail = "ZIP object and manifest object are missing."
         elif not zip_present:
-            result["detail"] = "ZIP object is missing."
+            detail = "ZIP object is missing."
         else:
-            result["detail"] = "Archive manifest object is missing."
-        return result
+            detail = "Archive manifest object is missing."
+        return _early(_STATUS_MISSING, detail)
 
     try:
         meta = archive_backend.metadata(norm_period)
     except ArchiveNotFoundError as exc:
-        result["status"] = _STATUS_MISSING
-        result["detail"] = f"Archive manifest object is missing: {_sanitize_error(exc)}"
-        return result
+        return _early(
+            _STATUS_MISSING,
+            f"Archive manifest object is missing: {_sanitize_error(exc)}",
+        )
     except Exception as exc:
         return _mark_archive_unavailable(result, exc)
 
     try:
         zip_bytes = archive_backend.get(norm_period)
     except ArchiveNotFoundError as exc:
-        result["status"] = _STATUS_MISSING
-        result["detail"] = f"ZIP object is missing: {_sanitize_error(exc)}"
-        return result
+        return _early(
+            _STATUS_MISSING,
+            f"ZIP object is missing: {_sanitize_error(exc)}",
+        )
     except Exception as exc:
         return _mark_archive_unavailable(result, exc)
 
@@ -649,6 +875,8 @@ def reconcile_period(
         problems.append(
             f"manifest validation_status is '{result['validation_status']}'"
         )
+    if neon_problem:
+        problems.append(neon_problem)
 
     manifest_sha_matches = bool(
         _SHA256_PATTERN.fullmatch(result["manifest_sha256"])
@@ -793,6 +1021,15 @@ def _normalize_period(value: Any) -> str:
 def _empty_totals() -> dict[str, int]:
     return {
         "total_sec_dataset_period_records": 0,
+        "observed_record_count": 0,
+        "unique_normalized_period_count": 0,
+        "expected_period_count": 0,
+        "missing_period_count": 0,
+        "unexpected_period_count": 0,
+        "invalid_period_id_count": 0,
+        "duplicate_normalized_period_id_count": 0,
+        "ineligible_neon_validation_status_count": 0,
+        "eligible_neon_validation_status_count": 0,
         "complete_pointer_records": 0,
         "incomplete_pointer_records": 0,
         "verified_incomplete_records": 0,
@@ -843,7 +1080,17 @@ def _report_common(
     self_check_result: dict[str, Any] | None,
     commit_sha: str,
     run_id: str,
+    expected_period_start: str = DEFAULT_EXPECTED_PERIOD_START,
+    expected_period_end: str = DEFAULT_EXPECTED_PERIOD_END,
 ) -> dict[str, Any]:
+    range_result = validate_expected_period_range(
+        expected_period_start, expected_period_end, expected_count
+    )
+    expected_total = (
+        range_result["computed_count"]
+        if range_result["result"] == "verified"
+        else expected_count
+    )
     return {
         "mode": "dry-run",
         "read_only": True,
@@ -856,17 +1103,46 @@ def _report_common(
         "overall_read_only_self_check": self_check_result or {"result": "not_run"},
         "database_role_verification": role_result or {"result": "not_run"},
         "r2_target_verification": r2_target_result or {"result": "not_run"},
-        "expected_provenance_count": expected_count,
+        "expected_period_start": range_result["start"],
+        "expected_period_end": range_result["end"],
+        "expected_period_count": expected_total,
+        "expected_period_range": range_result,
+        "expected_provenance_count": expected_total,
         "observed_provenance_count": 0,
-        "total_expected": expected_count,
+        "observed_record_count": 0,
+        "unique_normalized_period_count": 0,
+        "total_expected": expected_total,
         "total_observed": 0,
+        "missing_periods": [],
+        "unexpected_periods": [],
+        "invalid_period_ids": [],
+        "duplicate_normalized_period_ids": [],
+        "unexpected_period_records": [],
+        "invalid_period_records": [],
+        "duplicate_normalized_period_records": [],
+        "period_coverage": {
+            "observed_record_count": 0,
+            "unique_normalized_period_count": 0,
+            "expected_period_count": expected_total,
+            "missing_periods": [],
+            "unexpected_periods": [],
+            "invalid_period_ids": [],
+            "duplicate_normalized_period_ids": [],
+            "unexpected_period_records": [],
+            "invalid_period_records": [],
+            "duplicate_normalized_period_records": [],
+        },
         "accounting": {
             "all_accounted_for": False,
-            "missing_expected_count": expected_count,
+            "missing_expected_count": expected_total,
             "unexpected_excess_count": 0,
             "duplicate_record_ids": [],
             "unexpected_record_ids": [],
             "missing_checksum_record_ids": [],
+            "missing_periods": [],
+            "unexpected_periods": [],
+            "invalid_period_ids": [],
+            "duplicate_normalized_period_ids": [],
         },
         "unexpected_provenance_rows": [],
         "totals": _empty_totals(),
@@ -879,13 +1155,15 @@ def _report_common(
 def build_blocked_report(
     reason: str,
     *,
-    expected_count: int = 83,
+    expected_count: int = DEFAULT_EXPECTED_PERIOD_COUNT,
     backend_label: str = "",
     role_result: dict[str, Any] | None = None,
     r2_target_result: dict[str, Any] | None = None,
     self_check_result: dict[str, Any] | None = None,
     commit_sha: str = "",
     run_id: str = "",
+    expected_period_start: str = DEFAULT_EXPECTED_PERIOD_START,
+    expected_period_end: str = DEFAULT_EXPECTED_PERIOD_END,
 ) -> dict[str, Any]:
     report = _report_common(
         expected_count=expected_count,
@@ -895,10 +1173,20 @@ def build_blocked_report(
         self_check_result=self_check_result,
         commit_sha=commit_sha,
         run_id=run_id,
+        expected_period_start=expected_period_start,
+        expected_period_end=expected_period_end,
     )
     report["overall_status"] = OVERALL_BLOCKED
     report["blocking_reason"] = reason
     return report
+
+
+def _record_identity(row: dict[str, Any]) -> dict[str, str]:
+    return {
+        "record_type": str(row.get("record_type") or ""),
+        "record_id": str(row.get("record_id") or ""),
+        "source": str(row.get("source") or ""),
+    }
 
 
 def build_report_from_rows(
@@ -906,7 +1194,9 @@ def build_report_from_rows(
     archive_backend: Any,
     *,
     backend_label: str = "",
-    expected_count: int = 83,
+    expected_count: int = DEFAULT_EXPECTED_PERIOD_COUNT,
+    expected_period_start: str = DEFAULT_EXPECTED_PERIOD_START,
+    expected_period_end: str = DEFAULT_EXPECTED_PERIOD_END,
     role_result: dict[str, Any] | None = None,
     r2_target_result: dict[str, Any] | None = None,
     self_check_result: dict[str, Any] | None = None,
@@ -919,12 +1209,37 @@ def build_report_from_rows(
         if isinstance(archive_backend, ReadOnlyArchive)
         else ReadOnlyArchive(archive_backend)
     )
+    range_result = validate_expected_period_range(
+        expected_period_start, expected_period_end, expected_count
+    )
+    range_valid = range_result["result"] == "verified"
+    expected_periods: list[str] = (
+        list(range_result["periods"]) if range_valid else []
+    )
+    expected_set = set(expected_periods)
+    expected_total = (
+        len(expected_periods) if range_valid else expected_count
+    )
+
     target_rows = [row for row in rows if _is_target_row(row)]
     unexpected_rows = [row for row in rows if not _is_target_row(row)]
 
     results: list[dict[str, Any]] = []
+    normalized_groups: dict[str, list[dict[str, str]]] = {}
+    invalid_records: list[dict[str, Any]] = []
     for row in target_rows:
         period = _normalize_period(row.get("record_id"))
+        identity = _record_identity(row)
+        if not _valid_quarter_id(period):
+            results.append(_invalid_period_result(row, period))
+            invalid_records.append(
+                {
+                    **identity,
+                    "normalized_period": period,
+                }
+            )
+            continue
+        normalized_groups.setdefault(period, []).append(identity)
         results.append(
             reconcile_period(
                 guard,
@@ -939,18 +1254,40 @@ def build_report_from_rows(
         record_id for record_id, count in Counter(record_ids).items() if count > 1
     )
     unexpected_record_ids = [
-        {
-            "record_type": str(row.get("record_type") or ""),
-            "record_id": str(row.get("record_id") or ""),
-            "source": str(row.get("source") or ""),
-        }
-        for row in unexpected_rows
+        _record_identity(row) for row in unexpected_rows
     ]
     missing_checksum_record_ids = sorted(
         str(row.get("record_id") or "")
         for row in target_rows
         if row.get("checksum") is None or not str(row.get("checksum")).strip()
     )
+
+    observed_set = set(normalized_groups)
+    missing_periods = [
+        period for period in expected_periods if period not in observed_set
+    ]
+    unexpected_periods = sorted(observed_set - expected_set)
+    unexpected_period_records = [
+        {"period": period, **identity}
+        for period in unexpected_periods
+        for identity in normalized_groups[period]
+    ]
+    duplicate_normalized_period_ids = sorted(
+        period
+        for period, identities in normalized_groups.items()
+        if len(identities) > 1
+    )
+    duplicate_normalized_period_records = [
+        {
+            "period": period,
+            "records": normalized_groups[period],
+        }
+        for period in duplicate_normalized_period_ids
+    ]
+    invalid_period_ids = sorted(
+        str(record.get("record_id") or "") for record in invalid_records
+    )
+    unique_normalized_period_count = len(observed_set)
 
     complete_results = [r for r in results if r.get("pointer_complete")]
     incomplete_results = [r for r in results if not r.get("pointer_complete")]
@@ -961,11 +1298,26 @@ def build_report_from_rows(
         1 for r in results if r.get("status") == _STATUS_ALREADY_COMPLETE
     )
     existing_complete_failed = len(complete_results) - already_complete_verified
+    ineligible_neon_count = sum(
+        1 for r in results if not r.get("neon_validation_status_eligible")
+    )
+    eligible_neon_count = len(results) - ineligible_neon_count
 
     totals = _empty_totals()
     totals.update(
         {
             "total_sec_dataset_period_records": len(results),
+            "observed_record_count": len(results),
+            "unique_normalized_period_count": unique_normalized_period_count,
+            "expected_period_count": expected_total,
+            "missing_period_count": len(missing_periods),
+            "unexpected_period_count": len(unexpected_periods),
+            "invalid_period_id_count": len(invalid_records),
+            "duplicate_normalized_period_id_count": len(
+                duplicate_normalized_period_ids
+            ),
+            "ineligible_neon_validation_status_count": ineligible_neon_count,
+            "eligible_neon_validation_status_count": eligible_neon_count,
             "complete_pointer_records": len(complete_results),
             "incomplete_pointer_records": len(incomplete_results),
             "verified_incomplete_records": verified_incomplete,
@@ -1011,21 +1363,21 @@ def build_report_from_rows(
     )
 
     observed = len(results)
-    missing_expected_count = max(expected_count - observed, 0)
-    unexpected_excess_count = max(observed - expected_count, 0)
-    all_accounted_for = bool(
-        observed == expected_count
-        and not duplicate_record_ids
-        and not unexpected_rows
-        and not missing_checksum_record_ids
-    )
-
+    missing_expected_count = max(expected_total - observed, 0)
+    unexpected_excess_count = max(observed - expected_total, 0)
     structural_fail = bool(
-        observed != expected_count
+        not range_valid
+        or observed != expected_total
+        or unique_normalized_period_count != expected_total
+        or missing_periods
+        or unexpected_periods
+        or invalid_records
+        or duplicate_normalized_period_ids
         or duplicate_record_ids
         or unexpected_rows
         or missing_checksum_record_ids
     )
+    all_accounted_for = not structural_fail
 
     safety_ok = (
         _self_check_verified(self_check_result)
@@ -1036,6 +1388,12 @@ def build_report_from_rows(
     if not safety_ok:
         overall_status = OVERALL_BLOCKED
         blocking_reason = "Read-only safety verification did not pass."
+    elif not range_valid:
+        overall_status = OVERALL_BLOCKED
+        blocking_reason = (
+            "Expected period range configuration is invalid: "
+            f"{range_result['error']}"
+        )
     elif structural_fail or existing_complete_failed:
         overall_status = OVERALL_FAIL
         blocking_reason = ""
@@ -1049,6 +1407,20 @@ def build_report_from_rows(
         overall_status = OVERALL_PASS
         blocking_reason = ""
 
+    period_coverage = {
+        "result": "pass" if not structural_fail else "fail",
+        "observed_record_count": observed,
+        "unique_normalized_period_count": unique_normalized_period_count,
+        "expected_period_count": expected_total,
+        "missing_periods": missing_periods,
+        "unexpected_periods": unexpected_periods,
+        "invalid_period_ids": invalid_period_ids,
+        "duplicate_normalized_period_ids": duplicate_normalized_period_ids,
+        "unexpected_period_records": unexpected_period_records,
+        "invalid_period_records": invalid_records,
+        "duplicate_normalized_period_records": duplicate_normalized_period_records,
+    }
+
     report = _report_common(
         expected_count=expected_count,
         backend_label=backend_label,
@@ -1057,11 +1429,26 @@ def build_report_from_rows(
         self_check_result=self_check_result,
         commit_sha=commit_sha,
         run_id=run_id,
+        expected_period_start=expected_period_start,
+        expected_period_end=expected_period_end,
     )
     report.update(
         {
+            "expected_period_count": expected_total,
+            "expected_provenance_count": expected_total,
+            "total_expected": expected_total,
             "observed_provenance_count": observed,
+            "observed_record_count": observed,
             "total_observed": observed,
+            "unique_normalized_period_count": unique_normalized_period_count,
+            "missing_periods": missing_periods,
+            "unexpected_periods": unexpected_periods,
+            "invalid_period_ids": invalid_period_ids,
+            "duplicate_normalized_period_ids": duplicate_normalized_period_ids,
+            "unexpected_period_records": unexpected_period_records,
+            "invalid_period_records": invalid_records,
+            "duplicate_normalized_period_records": duplicate_normalized_period_records,
+            "period_coverage": period_coverage,
             "accounting": {
                 "all_accounted_for": all_accounted_for,
                 "missing_expected_count": missing_expected_count,
@@ -1069,6 +1456,10 @@ def build_report_from_rows(
                 "duplicate_record_ids": duplicate_record_ids,
                 "unexpected_record_ids": unexpected_record_ids,
                 "missing_checksum_record_ids": missing_checksum_record_ids,
+                "missing_periods": missing_periods,
+                "unexpected_periods": unexpected_periods,
+                "invalid_period_ids": invalid_period_ids,
+                "duplicate_normalized_period_ids": duplicate_normalized_period_ids,
             },
             "unexpected_provenance_rows": unexpected_record_ids,
             "totals": totals,
@@ -1085,7 +1476,9 @@ def build_report(
     archive_backend: Any,
     periods: list[str] | None = None,
     backend_label: str = "",
-    expected_count: int = 83,
+    expected_count: int = DEFAULT_EXPECTED_PERIOD_COUNT,
+    expected_period_start: str = DEFAULT_EXPECTED_PERIOD_START,
+    expected_period_end: str = DEFAULT_EXPECTED_PERIOD_END,
     role_result: dict[str, Any] | None = None,
     r2_target_result: dict[str, Any] | None = None,
     self_check_result: dict[str, Any] | None = None,
@@ -1103,6 +1496,8 @@ def build_report(
         archive_backend,
         backend_label=backend_label,
         expected_count=expected_count,
+        expected_period_start=expected_period_start,
+        expected_period_end=expected_period_end,
         role_result=prepared_role,
         r2_target_result=r2_target_result,
         self_check_result=self_check_result,
@@ -1137,8 +1532,24 @@ def main(args: list[str] | None = None) -> int:
     parser.add_argument(
         "--expected-count",
         type=int,
-        default=83,
+        default=DEFAULT_EXPECTED_PERIOD_COUNT,
         help="Expected number of SEC dataset-period provenance records.",
+    )
+    parser.add_argument(
+        "--expected-start",
+        default=DEFAULT_EXPECTED_PERIOD_START,
+        help=(
+            "First expected SEC dataset period (production default: 2006-Q1). "
+            "Must form a valid quarter range with --expected-end."
+        ),
+    )
+    parser.add_argument(
+        "--expected-end",
+        default=DEFAULT_EXPECTED_PERIOD_END,
+        help=(
+            "Last expected SEC dataset period (production default: 2026-Q3). "
+            "Must form a valid quarter range with --expected-start."
+        ),
     )
     parser.add_argument(
         "--commit-sha",
@@ -1194,6 +1605,31 @@ def main(args: list[str] | None = None) -> int:
         or "local"
     )
     output_path = Path(parsed.json_output)
+    expected_start = parsed.expected_start
+    expected_end = parsed.expected_end
+    expected_count = parsed.expected_count
+
+    range_result = validate_expected_period_range(
+        expected_start, expected_end, expected_count
+    )
+    if range_result["result"] != "verified":
+        report = build_blocked_report(
+            "Expected period range configuration is invalid: "
+            f"{range_result['error']}",
+            expected_count=expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
+            self_check_result=self_check_result,
+            commit_sha=commit_sha,
+            run_id=run_id,
+        )
+        _write_report(output_path, report)
+        print(
+            "ERROR: Expected period range configuration is invalid: "
+            f"{range_result['error']}",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         periods = _parse_periods(parsed.periods)
@@ -1207,6 +1643,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             _sanitize_error(exc),
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             r2_target_result=validate_r2_target(),
             self_check_result=self_check_result,
             commit_sha=commit_sha,
@@ -1221,6 +1659,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             "R2 bucket or endpoint does not match the approved production target.",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
             commit_sha=commit_sha,
@@ -1236,6 +1676,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             "Database URL override does not match DATABASE_READ_ONLY_URL.",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
             commit_sha=commit_sha,
@@ -1251,6 +1693,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             "DATABASE_READ_ONLY_URL is required.",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
             commit_sha=commit_sha,
@@ -1267,6 +1711,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             f"Read-only database role verification failed: {safe_error}",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             role_result={"result": "failed", "error": safe_error},
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
@@ -1289,6 +1735,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             "Read-only R2 credential pair is missing.",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             role_result=role_result,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
@@ -1330,6 +1778,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             f"Archive backend configuration failed: {safe_error}",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             role_result=role_result,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
@@ -1348,6 +1798,8 @@ def main(args: list[str] | None = None) -> int:
             periods,
             backend_label=backend_label,
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             role_result=role_result,
             r2_target_result=r2_target_result,
             self_check_result=self_check_result,
@@ -1361,6 +1813,8 @@ def main(args: list[str] | None = None) -> int:
         report = build_blocked_report(
             f"Reconciliation could not read provenance: {safe_error}",
             expected_count=parsed.expected_count,
+            expected_period_start=expected_start,
+            expected_period_end=expected_end,
             backend_label=backend_label,
             role_result=failed_role,
             r2_target_result=r2_target_result,

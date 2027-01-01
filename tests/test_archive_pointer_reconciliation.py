@@ -41,6 +41,11 @@ _REQUIRED_RESULT_FIELDS = (
     "manifest_period",
     "manifest_source",
     "validation_status",
+    "neon_validation_status",
+    "neon_validation_status_normalized",
+    "neon_validation_status_category",
+    "neon_validation_status_eligible",
+    "neon_validation_status_problem",
     "manifest_sha256",
     "declared_file_size_bytes",
     "actual_zip_bytes",
@@ -125,6 +130,7 @@ def _store_row(
     period: str = _PERIOD,
     *,
     checksum: str | None = "a" * 64,
+    validation_status: str = "validated",
     archive_object_key: str | None = None,
     manifest_object_key: str | None = None,
     file_size_bytes: int | None = None,
@@ -137,7 +143,7 @@ def _store_row(
         source="SEC",
         source_reference="https://www.sec.gov/files/test_form345.zip",
         checksum=checksum,
-        validation_status="validated",
+        validation_status=validation_status,
         archive_object_key=archive_object_key,
         manifest_object_key=manifest_object_key,
         file_size_bytes=file_size_bytes,
@@ -207,7 +213,12 @@ def test_dry_run_reports_verified_period_and_keeps_pointers_null(tmp_path) -> No
     _store_row(db_url, _PERIOD, checksum=digest)
 
     report = build_report(
-        db_url, archive, backend_label="FilesystemSECArchive", expected_count=1
+        db_url,
+        archive,
+        backend_label="FilesystemSECArchive",
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
     )
 
     assert report["mode"] == "dry-run"
@@ -342,7 +353,12 @@ def test_complete_record_pointer_mismatch_is_reported_and_preserved(tmp_path) ->
     before = _read_pointer_row(db_url)
 
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -360,7 +376,12 @@ def test_missing_pointer_fields_are_classified_incomplete(tmp_path) -> None:
         tmp_path, archive_object_key="partial.zip"
     )
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["pointer_complete"] is False
@@ -385,7 +406,12 @@ def test_missing_zip_reports_missing(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     (archive_dir / f"{_PERIOD}.zip").unlink()
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "missing"
@@ -399,7 +425,12 @@ def test_missing_manifest_reports_missing(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     (archive_dir / f"{_PERIOD}.json").unlink()
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "missing"
@@ -414,7 +445,12 @@ def test_missing_zip_and_manifest_reports_missing(tmp_path) -> None:
     archive = FilesystemSECArchive(base_path=str(tmp_path / "empty_archive"))
     _store_row(db_url, checksum="a" * 64)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     assert _entry(report)["status"] == "missing"
     assert _entry(report)["can_populate"] is False
@@ -425,7 +461,12 @@ def test_wrong_manifest_period_is_mismatched(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     _rewrite_manifest(archive_dir, _PERIOD, period="2024-Q2")
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -437,7 +478,12 @@ def test_wrong_manifest_source_is_mismatched(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     _rewrite_manifest(archive_dir, _PERIOD, source="FINRA")
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -448,7 +494,12 @@ def test_wrong_manifest_validation_status_is_mismatched(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     _rewrite_manifest(archive_dir, _PERIOD, validation_status="failed")
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -458,7 +509,12 @@ def test_wrong_manifest_validation_status_is_mismatched(tmp_path) -> None:
 def test_missing_provenance_checksum_is_mismatched(tmp_path) -> None:
     db_url, archive, _, _, _ = _make_case(tmp_path, checksum="")
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -473,7 +529,12 @@ def test_missing_provenance_checksum_is_mismatched(tmp_path) -> None:
 def test_malformed_provenance_checksum_is_mismatched(tmp_path) -> None:
     db_url, archive, _, _, _ = _make_case(tmp_path, checksum="not-a-checksum")
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -484,7 +545,12 @@ def test_malformed_provenance_checksum_is_mismatched(tmp_path) -> None:
 def test_neon_checksum_mismatch_is_mismatched(tmp_path) -> None:
     db_url, archive, _, _, _ = _make_case(tmp_path, checksum="f" * 64)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -500,7 +566,12 @@ def test_manifest_checksum_mismatch_is_mismatched(tmp_path) -> None:
     db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
     _rewrite_manifest(archive_dir, _PERIOD, sha256="0" * 64)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -519,7 +590,12 @@ def test_file_size_mismatch_is_mismatched(tmp_path) -> None:
     _rewrite_manifest(archive_dir, _PERIOD, file_size_bytes=len(payload) + 1)
     _store_row(db_url, checksum=digest)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -532,7 +608,12 @@ def test_invalid_zip_is_mismatched(tmp_path) -> None:
     payload = b"this is not a zip file"
     db_url, archive, _, _, _ = _make_case(tmp_path, payload=payload)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -545,7 +626,12 @@ def test_crc_failure_is_mismatched(tmp_path) -> None:
     payload = _build_bad_crc_zip()
     db_url, archive, _, _, _ = _make_case(tmp_path, payload=payload)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -558,7 +644,12 @@ def test_empty_zip_is_mismatched(tmp_path) -> None:
     payload = _build_empty_zip()
     db_url, archive, _, _, _ = _make_case(tmp_path, payload=payload)
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     entry = _entry(report)
     assert entry["status"] == "mismatched"
@@ -589,6 +680,8 @@ def test_r2_read_failure_is_unable_to_verify(tmp_path, monkeypatch) -> None:
         db_url,
         _FailingBackend(),
         expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
         backend_label="FailingBackend",
     )
     entry = _entry(report)
@@ -618,7 +711,12 @@ def test_duplicate_record_ids_fail_accounting(tmp_path, monkeypatch) -> None:
     }
     monkeypatch.setattr(mod, "load_provenance_rows", lambda *a, **k: [row, dict(row)])
     report = build_report(
-        db_url, archive, expected_count=2, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=2,
+        expected_period_start=_PERIOD,
+        expected_period_end="2024-Q2",
+        backend_label="FilesystemSECArchive"
     )
     assert report["accounting"]["duplicate_record_ids"] == [_PERIOD]
     assert report["accounting"]["all_accounted_for"] is False
@@ -646,7 +744,12 @@ def test_unexpected_provenance_rows_fail_accounting(tmp_path) -> None:
         connection.commit()
 
     report = build_report(
-        db_url, archive, expected_count=1, backend_label="FilesystemSECArchive"
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive"
     )
     assert report["totals"]["total_sec_dataset_period_records"] == 1
     assert report["totals"]["unexpected_provenance_row_count"] == 2
@@ -663,6 +766,8 @@ def test_json_serialization_and_report_identities(tmp_path) -> None:
         db_url,
         archive,
         expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
         backend_label="FilesystemSECArchive",
         commit_sha="a" * 40,
         run_id="123456",
@@ -731,6 +836,10 @@ def test_main_writes_report_and_does_not_leak_secrets(
             str(report_path),
             "--expected-count",
             "1",
+            "--expected-start",
+            _PERIOD,
+            "--expected-end",
+            _PERIOD,
             "--commit-sha",
             "b" * 40,
             "--run-id",
@@ -924,3 +1033,463 @@ def test_workflow_is_manual_read_only_and_pinned() -> None:
     assert "set -x" not in workflow
     assert "set +x" in workflow
     assert "env |" not in workflow
+
+
+# ---------------------------------------------------------------------------
+# Exact expected-period coverage (Finding A)
+# ---------------------------------------------------------------------------
+
+
+def _row(
+    period: str,
+    checksum: str = "a" * 64,
+    *,
+    validation_status: object = "validated",
+    record_type: str = "dataset_period",
+    source: str = "SEC",
+    **overrides,
+) -> dict:
+    row = {
+        "record_type": record_type,
+        "record_id": period,
+        "source": source,
+        "source_reference": "https://www.sec.gov/files/test_form345.zip",
+        "retrieved_at": "2026-01-01T00:00:00+00:00",
+        "checksum": checksum,
+        "validation_status": validation_status,
+        "archive_object_key": None,
+        "manifest_object_key": None,
+        "file_size_bytes": None,
+        "archive_format": None,
+    }
+    row.update(overrides)
+    return row
+
+
+def _validated_single_archive(tmp_path: Path, periods: list[str]):
+    payload = _build_zip()
+    digest = hashlib.sha256(payload).hexdigest()
+    archive_dir = tmp_path / "archive"
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    for period in periods:
+        _put_archive(archive_dir, payload, period)
+    return archive, digest
+
+
+def _single_report(rows, archive, *, expected_start="2024-Q1", expected_end="2024-Q1"):
+    expected_count = 1 if expected_start == expected_end else None
+    expected_periods = mod.generate_expected_periods(expected_start, expected_end)
+    return mod.build_report_from_rows(
+        rows,
+        archive,
+        backend_label="FilesystemSECArchive",
+        expected_count=(
+            len(expected_periods) if expected_count is None else expected_count
+        ),
+        expected_period_start=expected_start,
+        expected_period_end=expected_end,
+    )
+
+
+def test_expected_coverage_all_83_periods_pass(tmp_path) -> None:
+    periods = mod.generate_expected_periods("2006-Q1", "2026-Q3")
+    assert periods == _all_periods()
+    assert len(periods) == 83
+    db_url = f"sqlite:///{tmp_path / 'coverage83.db'}"
+    initialize_database(db_url)
+    payload = _build_zip()
+    digest = hashlib.sha256(payload).hexdigest()
+    archive_dir = tmp_path / "archive"
+    archive = FilesystemSECArchive(base_path=str(archive_dir))
+    for period in periods:
+        _put_archive(archive_dir, payload, period)
+        _store_row(db_url, period, checksum=digest)
+
+    report = build_report(
+        db_url, archive, backend_label="FilesystemSECArchive", expected_count=83
+    )
+    assert report["overall_status"] == "PASS"
+    assert report["expected_period_count"] == 83
+    assert report["observed_record_count"] == 83
+    assert report["unique_normalized_period_count"] == 83
+    assert report["missing_periods"] == []
+    assert report["unexpected_periods"] == []
+    assert report["invalid_period_ids"] == []
+    assert report["duplicate_normalized_period_ids"] == []
+    assert report["period_coverage"]["result"] == "pass"
+    totals = report["totals"]
+    assert totals["observed_record_count"] == 83
+    assert totals["unique_normalized_period_count"] == 83
+    assert totals["expected_period_count"] == 83
+    assert totals["missing_period_count"] == 0
+    assert totals["unexpected_period_count"] == 0
+    assert totals["invalid_period_id_count"] == 0
+    assert totals["duplicate_normalized_period_id_count"] == 0
+
+
+def test_expected_coverage_missing_quarter_fails_and_names_it(tmp_path) -> None:
+    archive, digest = _validated_single_archive(tmp_path, ["2024-Q1", "2024-Q2", "2024-Q4"])
+    rows = [_row(period, checksum=digest) for period in ("2024-Q1", "2024-Q2", "2024-Q4")]
+    report = _single_report(rows, archive, expected_start="2024-Q1", expected_end="2024-Q4")
+    assert report["missing_periods"] == ["2024-Q3"]
+    assert report["unexpected_periods"] == []
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["totals"]["missing_period_count"] == 1
+    assert report["overall_status"] == "FAIL"
+
+
+def test_expected_coverage_unexpected_quarter_fails(tmp_path) -> None:
+    archive, digest = _validated_single_archive(tmp_path, ["2024-Q1", "2024-Q2"])
+    rows = [_row(period, checksum=digest) for period in ("2024-Q1", "2024-Q2")]
+    report = _single_report(rows, archive)
+    assert report["unexpected_periods"] == ["2024-Q2"]
+    assert report["unexpected_period_records"][0]["period"] == "2024-Q2"
+    assert report["unexpected_period_records"][0]["record_id"] == "2024-Q2"
+    assert report["unexpected_period_records"][0]["source"] == "SEC"
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["overall_status"] == "FAIL"
+
+
+def test_expected_coverage_duplicate_exact_period_id_fails(tmp_path) -> None:
+    archive, digest = _validated_single_archive(tmp_path, ["2024-Q1"])
+    rows = [
+        _row("2024-Q1", checksum=digest),
+        _row("2024-Q1", checksum=digest),
+    ]
+    report = _single_report(rows, archive)
+    assert "2024-Q1" in report["accounting"]["duplicate_record_ids"]
+    assert report["duplicate_normalized_period_ids"] == ["2024-Q1"]
+    assert report["observed_record_count"] == 2
+    assert report["unique_normalized_period_count"] == 1
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["overall_status"] == "FAIL"
+
+
+def test_expected_coverage_normalized_duplicate_different_raw_ids_fails(tmp_path) -> None:
+    archive, digest = _validated_single_archive(tmp_path, ["2024-Q1"])
+    rows = [
+        _row("2024-Q1", checksum=digest),
+        _row("2024q1", checksum=digest),
+    ]
+    report = _single_report(rows, archive)
+    assert report["duplicate_normalized_period_ids"] == ["2024-Q1"]
+    details = report["duplicate_normalized_period_records"]
+    assert details[0]["period"] == "2024-Q1"
+    assert {item["record_id"] for item in details[0]["records"]} == {
+        "2024-Q1",
+        "2024q1",
+    }
+    assert report["accounting"]["duplicate_record_ids"] == []
+    assert report["overall_status"] == "FAIL"
+    # Raw record identity is preserved in every per-record result.
+    assert {entry["record_id"] for entry in report["periods"]} == {
+        "2024-Q1",
+        "2024q1",
+    }
+
+
+def test_expected_coverage_invalid_quarter_identifier_fails(tmp_path) -> None:
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "empty"))
+    rows = [_row("2024-Q5")]
+    report = _single_report(rows, archive)
+    assert report["invalid_period_ids"] == ["2024-Q5"]
+    assert report["invalid_period_records"][0]["record_id"] == "2024-Q5"
+    assert report["invalid_period_records"][0]["record_type"] == "dataset_period"
+    assert report["invalid_period_records"][0]["source"] == "SEC"
+    assert report["missing_periods"] == ["2024-Q1"]
+    entry = report["periods"][0]
+    assert entry["period_valid"] is False
+    assert entry["status"] == "mismatched"
+    assert entry["can_populate"] is False
+    assert "Invalid period identifier" in entry["detail"]
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["overall_status"] == "FAIL"
+
+
+def test_83_rows_with_one_missing_and_one_unexpected_period_fails(tmp_path) -> None:
+    expected = mod.generate_expected_periods("2006-Q1", "2026-Q3")
+    rows = [_row(period) for period in expected if period != "2024-Q2"]
+    rows.append(_row("2027-Q1"))
+    assert len(rows) == 83
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "empty"))
+    report = _single_report(rows, archive, expected_start="2006-Q1", expected_end="2026-Q3")
+    assert report["observed_record_count"] == 83
+    assert report["missing_periods"] == ["2024-Q2"]
+    assert report["unexpected_periods"] == ["2027-Q1"]
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["accounting"]["all_accounted_for"] is False
+    assert report["overall_status"] == "FAIL"
+
+
+def test_unexpected_provenance_row_type_or_source_cannot_pass(tmp_path) -> None:
+    archive, digest = _validated_single_archive(tmp_path, ["2024-Q1"])
+    rows = [
+        _row("2024-Q1", checksum=digest),
+        _row("unexpected-1", checksum=digest, record_type="other_type", source="SEC"),
+        _row("2024-Q2", checksum=digest, source="OTHER"),
+    ]
+    report = _single_report(rows, archive)
+    assert report["totals"]["unexpected_provenance_row_count"] == 2
+    identities = {
+        (item["record_type"], item["record_id"], item["source"])
+        for item in report["unexpected_provenance_rows"]
+    }
+    assert identities == {
+        ("other_type", "unexpected-1", "SEC"),
+        ("dataset_period", "2024-Q2", "OTHER"),
+    }
+    assert report["accounting"]["all_accounted_for"] is False
+    assert report["overall_status"] == "FAIL"
+
+
+def test_expected_coverage_empty_result_set_fails_closed(tmp_path) -> None:
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "empty"))
+    report = _single_report([], archive)
+    assert report["observed_record_count"] == 0
+    assert report["missing_periods"] == ["2024-Q1"]
+    assert report["periods"] == []
+    assert report["period_coverage"]["result"] == "fail"
+    assert report["accounting"]["all_accounted_for"] is False
+    assert report["overall_status"] == "FAIL"
+
+
+def test_json_report_preserves_coverage_failure_details(tmp_path) -> None:
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "empty"))
+    rows = [
+        _row("2024-Q1"),
+        _row("2024q1"),
+        _row("2024-Q3"),
+        _row("2027-Q1"),
+        _row("bad-quarter"),
+    ]
+    report = _single_report(rows, archive, expected_start="2024-Q1", expected_end="2024-Q4")
+    decoded = json.loads(json.dumps(report))
+    assert decoded["missing_periods"] == ["2024-Q2", "2024-Q4"]
+    assert decoded["unexpected_periods"] == ["2027-Q1"]
+    assert decoded["invalid_period_ids"] == ["bad-quarter"]
+    assert decoded["duplicate_normalized_period_ids"] == ["2024-Q1"]
+    assert decoded["invalid_period_records"][0]["record_id"] == "bad-quarter"
+    assert decoded["invalid_period_records"][0]["record_type"] == "dataset_period"
+    assert decoded["invalid_period_records"][0]["source"] == "SEC"
+    assert decoded["duplicate_normalized_period_records"][0]["records"][0][
+        "record_type"
+    ] == "dataset_period"
+    assert decoded["period_coverage"]["missing_periods"] == [
+        "2024-Q2",
+        "2024-Q4",
+    ]
+    assert decoded["overall_status"] == "FAIL"
+
+
+def test_expected_period_range_configuration_is_validated(tmp_path) -> None:
+    assert mod.generate_expected_periods("2006-Q1", "2026-Q3") == _all_periods()
+    for start, end in (
+        ("2024-Q4", "2024-Q1"),
+        ("2024-Q0", "2024-Q4"),
+        ("bad", "2024-Q4"),
+        ("2024-Q1", "2024-Q5"),
+    ):
+        result = mod.validate_expected_period_range(start, end)
+        assert result["result"] == "failed"
+        assert result["error"]
+    mismatch = mod.validate_expected_period_range("2024-Q1", "2024-Q4", 3)
+    assert mismatch["result"] == "failed"
+    assert "does not match" in mismatch["error"]
+
+    archive = FilesystemSECArchive(base_path=str(tmp_path / "empty"))
+    report = _single_report([_row("2024-Q1")], archive)
+    assert report["expected_period_start"] == "2024-Q1"
+
+
+def test_invalid_expected_range_blocks_report(tmp_path, monkeypatch) -> None:
+    report_path = tmp_path / "bad-range.json"
+    monkeypatch.setenv("DATABASE_READ_ONLY_URL", "postgresql://ro.example/db")
+    monkeypatch.setenv("R2_READ_ONLY_ACCESS_KEY_ID", "ro-key")
+    monkeypatch.setenv("R2_READ_ONLY_SECRET_ACCESS_KEY", "ro-secret")
+    monkeypatch.setenv("R2_BUCKET_NAME", "insider-trade-sec-archive")
+    monkeypatch.setenv(
+        "R2_ENDPOINT",
+        "https://bbabea79bc1f5e9865bfc12028351374.r2.cloudflarestorage.com",
+    )
+    monkeypatch.setattr(
+        mod, "preflight_check", lambda: (_ for _ in ()).throw(AssertionError("no access"))
+    )
+    rc = mod.main(
+        [
+            "--json-output",
+            str(report_path),
+            "--expected-start",
+            "2024-Q4",
+            "--expected-end",
+            "2024-Q1",
+            "--expected-count",
+            "1",
+        ]
+    )
+    assert rc == 1
+    report = json.loads(report_path.read_text())
+    assert report["overall_status"] == "BLOCKED"
+    assert report["expected_period_range"]["result"] == "failed"
+    assert "Expected period range configuration is invalid" in report["blocking_reason"]
+
+
+# ---------------------------------------------------------------------------
+# Neon provenance validation_status contract (Finding B)
+# ---------------------------------------------------------------------------
+
+
+def test_eligible_neon_validation_status_is_accepted(tmp_path) -> None:
+    db_url, archive, _, payload, digest = _make_case(tmp_path)
+    report = build_report(
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["neon_validation_status"] == "validated"
+    assert entry["neon_validation_status_normalized"] == "validated"
+    assert entry["neon_validation_status_category"] == "eligible"
+    assert entry["neon_validation_status_eligible"] is True
+    assert entry["neon_validation_status_problem"] == ""
+    assert entry["status"] == "verified"
+    assert entry["can_populate"] is True
+
+
+@pytest.mark.parametrize(
+    "raw_status, expected_category",
+    [
+        (None, "missing"),
+        ("", "empty"),
+        ("   ", "empty"),
+        ("unknown-status", "unknown"),
+        ("failed", "failed"),
+        ("invalid", "failed"),
+        ("unvalidated", "ineligible"),
+        (" Validated ", "malformed"),
+        ("VALIDATED", "ineligible"),
+    ],
+)
+def test_ineligible_neon_validation_statuses_never_populate(
+    tmp_path, raw_status, expected_category
+) -> None:
+    payload = _build_zip()
+    digest = hashlib.sha256(payload).hexdigest()
+    archive = _put_archive(tmp_path / "archive", payload)
+    rows = [_row(_PERIOD, checksum=digest, validation_status=raw_status)]
+    report = mod.build_report_from_rows(
+        rows,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["neon_validation_status_category"] == expected_category
+    assert entry["neon_validation_status_eligible"] is False
+    assert entry["neon_validation_status_problem"]
+    assert entry["status"] == "mismatched"
+    assert entry["can_populate"] is False
+    assert "provenance validation_status" in entry["detail"]
+    assert report["totals"]["eligible_neon_validation_status_count"] == 0
+    assert report["totals"]["ineligible_neon_validation_status_count"] == 1
+
+
+def test_r2_manifest_validated_but_neon_status_invalid_cannot_populate(tmp_path) -> None:
+    db_url, archive, _, payload, digest = _make_case(
+        tmp_path, validation_status="failed"
+    )
+    report = build_report(
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["validation_status"] == "validated"
+    assert entry["checksum_matches"] is True
+    assert entry["crc_valid"] is True
+    assert entry["neon_validation_status_eligible"] is False
+    assert entry["can_populate"] is False
+    assert entry["status"] == "mismatched"
+    assert _read_pointer_row(db_url)["archive_object_key"] is None
+
+
+def test_neon_status_eligible_but_r2_manifest_invalid_cannot_populate(tmp_path) -> None:
+    db_url, archive, archive_dir, _, _ = _make_case(tmp_path)
+    _rewrite_manifest(archive_dir, _PERIOD, validation_status="failed")
+    report = build_report(
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["neon_validation_status_eligible"] is True
+    assert entry["validation_status"] == "failed"
+    assert entry["can_populate"] is False
+    assert entry["status"] == "mismatched"
+
+
+def test_both_statuses_eligible_but_checksum_mismatch_cannot_populate(tmp_path) -> None:
+    db_url, archive, _, _, _ = _make_case(tmp_path, checksum="f" * 64)
+    report = build_report(
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["neon_validation_status_eligible"] is True
+    assert entry["validation_status"] == "validated"
+    assert entry["checksum_matches"] is False
+    assert entry["can_populate"] is False
+    assert entry["status"] == "mismatched"
+
+
+def test_complete_pointer_with_invalid_neon_status_reports_and_preserves(tmp_path) -> None:
+    payload = _build_zip()
+    digest = hashlib.sha256(payload).hexdigest()
+    db_url = f"sqlite:///{tmp_path / 'complete_bad_status.db'}"
+    initialize_database(db_url)
+    archive = _put_archive(tmp_path / "archive", payload)
+    _store_row(
+        db_url,
+        _PERIOD,
+        checksum=digest,
+        validation_status="failed",
+        archive_object_key=f"{_PERIOD}.zip",
+        manifest_object_key=f"{_PERIOD}.json",
+        file_size_bytes=len(payload),
+        archive_format="zip",
+    )
+    before = _read_pointer_row(db_url)
+    report = build_report(
+        db_url,
+        archive,
+        expected_count=1,
+        expected_period_start=_PERIOD,
+        expected_period_end=_PERIOD,
+        backend_label="FilesystemSECArchive",
+    )
+    entry = _entry(report)
+    assert entry["pointer_complete"] is True
+    assert entry["pointer_matches"] is True
+    assert entry["neon_validation_status_category"] == "failed"
+    assert entry["neon_validation_status_eligible"] is False
+    assert entry["can_populate"] is False
+    assert entry["status"] == "mismatched"
+    assert "provenance validation_status" in entry["detail"]
+    assert report["totals"]["existing_complete_failed"] == 1
+    assert report["totals"]["existing_complete_preserved"] == 1
+    assert report["overall_status"] == "FAIL"
+    assert _read_pointer_row(db_url) == before
