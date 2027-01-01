@@ -29,8 +29,9 @@ Authoritative resume file. Read this before resuming work.
 - Full test suite baseline: 1134 passed, 14 skipped.
 
 ## Current phase and task
-- Phase: external-blocker resolution + evidence verification.
-- Task: no further code changes available without external inputs. Remaining items require owner actions (see blockers).
+- Phase: external-blocker resolution + evidence verification + remediation tooling.
+- Task: normalized export dry-run in progress (run 53197756407); neon read-only audit failed at step 9 (run 53197748762); date-remediation ledger tooling added.
+- New artifact: scripts/build_date_remediation_ledger.py (no invented dates; source-linked).
 
 ## Files modified in this batch
 - `data/providers/fmp_market_data.py` (retry simplification, no-adj-fallback safety contract documented/preserved)
