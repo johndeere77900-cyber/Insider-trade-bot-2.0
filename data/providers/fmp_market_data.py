@@ -161,42 +161,23 @@ class FMPMarketDataProvider:
                         )
                     body = response.read()
                 break
-            except HTTPError as exc:
+            except (HTTPError, URLError, TimeoutError, OSError) as exc:
                 last_exc = exc
-                if exc.code not in TRANSIENT_HTTP_STATUSES:
+                if isinstance(exc, HTTPError) and exc.code not in TRANSIENT_HTTP_STATUSES:
                     msg = f"FMP market-data request failed with HTTP {exc.code}: {exc.reason}"
                     raise MarketDataRequestError(self._mask_key(msg)) from exc
                 if attempt == max_retries:
-                    msg = f"FMP market-data request failed with HTTP {exc.code}: {exc.reason}"
+                    if isinstance(exc, HTTPError):
+                        msg = f"FMP market-data request failed with HTTP {exc.code}: {exc.reason}"
+                    elif isinstance(exc, URLError):
+                        msg = f"FMP market-data request could not be completed: {exc.reason}"
+                    elif isinstance(exc, TimeoutError):
+                        msg = "FMP market-data request timed out."
+                    else:
+                        msg = f"FMP market-data network operation failed: {exc}"
                     raise MarketDataRequestError(self._mask_key(msg)) from exc
-            except URLError as exc:
-                last_exc = exc
-                if attempt == max_retries:
-                    msg = f"FMP market-data request could not be completed: {exc.reason}"
-                    raise MarketDataRequestError(self._mask_key(msg)) from exc
-            except TimeoutError as exc:
-                last_exc = exc
-                if attempt == max_retries:
-                    raise MarketDataRequestError("FMP market-data request timed out.") from exc
-            except OSError as exc:
-                last_exc = exc
-                if attempt == max_retries:
-                    msg = f"FMP market-data network operation failed: {exc}"
-                    raise MarketDataRequestError(self._mask_key(msg)) from exc
-        else:
-            if isinstance(last_exc, HTTPError):
-                msg = f"FMP market-data request failed with HTTP {last_exc.code}: {last_exc.reason}"
-                raise MarketDataRequestError(self._mask_key(msg)) from last_exc
-            elif isinstance(last_exc, URLError):
-                msg = f"FMP market-data request could not be completed: {last_exc.reason}"
-                raise MarketDataRequestError(self._mask_key(msg)) from last_exc
-            elif isinstance(last_exc, TimeoutError):
-                raise MarketDataRequestError("FMP market-data request timed out.") from last_exc
-            elif isinstance(last_exc, OSError):
-                msg = f"FMP market-data network operation failed: {last_exc}"
-                raise MarketDataRequestError(self._mask_key(msg)) from last_exc
-            else:
-                raise MarketDataRequestError("FMP market-data request failed.")
+        else:  # pragma: no cover - defensive; loop always breaks or raises
+            raise MarketDataRequestError("FMP market-data request failed.")
 
         try:
             decoded_body = body.decode("utf-8")
@@ -270,29 +251,27 @@ class FMPMarketDataProvider:
             item_symbol = str(item.get("symbol") or requested_symbol).strip().upper()
             price_date = item.get("date") or item.get("price_date") or item.get("priceDate")
 
+            # Raw as-traded OHLC: the non-split-adjusted endpoint exposes raw
+            # prices under adj-prefixed names, so adj-prefixed fallback is
+            # required. True adjusted_* values are NOT substituted here (that
+            # would violate the no-adj-fallback safety contract).
             open_price = item.get("open")
             if open_price is None:
                 open_price = item.get("adjOpen")
-            if open_price is None:
-                open_price = item.get("adjusted_open") or item.get("adjustedOpen")
 
             high_price = item.get("high")
             if high_price is None:
                 high_price = item.get("adjHigh")
-            if high_price is None:
-                high_price = item.get("adjusted_high") or item.get("adjustedHigh")
 
             low_price = item.get("low")
             if low_price is None:
                 low_price = item.get("adjLow")
-            if low_price is None:
-                low_price = item.get("adjusted_low") or item.get("adjustedLow")
 
             close_price = item.get("close")
             if close_price is None:
                 close_price = item.get("adjClose")
             if close_price is None:
-                close_price = item.get("adjusted_close") or item.get("adjustedClose") or item.get("adj_close")
+                close_price = item.get("adj_close")
 
             adj_open = item.get("adjusted_open")
             if adj_open is None:
