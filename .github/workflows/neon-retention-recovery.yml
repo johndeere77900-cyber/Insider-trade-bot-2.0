@@ -29,10 +29,6 @@ on:
         options:
           - "false"
           - "true"
-  push:
-    branches:
-      - freebuff/946841c9cd36bde4956f1c4b
-
 permissions:
   contents: read
 
@@ -40,7 +36,7 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     env:
-      RECOVERY_MODE: EXECUTE
+      RECOVERY_MODE: DRY_RUN
       RECOVERY_CONFIRM: RECOVER_NEON_RETENTION_2023Q4_2024Q3
     outputs:
       mode: ${{ steps.mode.outputs.value }}
@@ -69,7 +65,7 @@ jobs:
     timeout-minutes: 60
     env:
       PYTHONUNBUFFERED: "1"
-      RECOVERY_MODE: EXECUTE
+      RECOVERY_MODE: DRY_RUN
       RECOVERY_CONFIRM: RECOVER_NEON_RETENTION_2023Q4_2024Q3
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       R2_BUCKET_NAME: insider-trade-sec-archive
