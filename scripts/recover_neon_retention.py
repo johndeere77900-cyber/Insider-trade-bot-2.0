@@ -400,13 +400,19 @@ def _execute(
 
         if vacuum:
             try:
+                conn.commit()
                 conn.autocommit = True
                 conn.execute("VACUUM (ANALYZE)")
+                conn.commit()
             except Exception as exc:
                 execution_details["vacuum_error"] = str(exc)
             finally:
                 try:
                     conn.autocommit = False
+                except Exception:
+                    pass
+                try:
+                    conn.commit()
                 except Exception:
                     pass
 
