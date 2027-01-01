@@ -1,9 +1,9 @@
 {
   "base_url": "https://financialmodelingprep.com/stable",
-  "commit_sha": "794fac321be898868916e1ac75954ae14fc7e661",
+  "commit_sha": "d6572d41ed06f35a9274bdd6a2d3871f55124b3c",
   "end_date": "2024-01-05",
   "error": null,
-  "finished_at": "2027-01-01T19:11:49.003503+00:00",
+  "finished_at": "2027-01-01T19:47:37.872388+00:00",
   "http_status": 200,
   "record_count": 4,
   "request_success": true,
@@ -29,7 +29,7 @@
   ],
   "secret_present": true,
   "start_date": "2024-01-02",
-  "started_at": "2027-01-01T19:11:48.836128+00:00",
+  "started_at": "2027-01-01T19:47:37.829164+00:00",
   "symbol": "AAPL",
   "validation_passed": true
 }
