@@ -298,3 +298,400 @@ RECOVERY_PROCEDURES: dict[str, tuple[str, ...]] = {
         "Duplicate signal protection prevents re-filling prior signals.",
     ),
 }
+
+
+# ---------------------------------------------------------------------------
+# Authoritative production-readiness gate
+# ---------------------------------------------------------------------------
+
+PRODUCTION_READINESS_CATEGORIES: tuple[str, ...] = (
+    "sec_acquisition",
+    "historical_r2_archives",
+    "provenance_and_integrity",
+    "normalization_and_data_quality",
+    "neon_operational_storage",
+    "market_data_integration",
+    "corporate_action_handling",
+    "point_in_time_correctness",
+    "research_dataset",
+    "model_evaluation",
+    "risk_engine",
+    "no_trade_behaviour",
+    "paper_trading",
+    "monitoring_and_recovery",
+    "security_and_permissions",
+    "ci_and_regression_tests",
+    "end_to_end_verification",
+)
+
+_PRODUCTION_READINESS_STATES: frozenset[str] = frozenset(
+    {"PASS", "FAIL", "BLOCKED", "NOT_VERIFIED"}
+)
+
+_PRODUCTION_READINESS_ALIASES: dict[str, str] = {
+    "sec": "sec_acquisition",
+    "sec_acquisition": "sec_acquisition",
+    "sec_source_discovery": "sec_acquisition",
+    "historical_r2": "historical_r2_archives",
+    "historical_r2_archives": "historical_r2_archives",
+    "r2_archives": "historical_r2_archives",
+    "r2": "historical_r2_archives",
+    "provenance": "provenance_and_integrity",
+    "provenance_and_integrity": "provenance_and_integrity",
+    "integrity": "provenance_and_integrity",
+    "normalization": "normalization_and_data_quality",
+    "normalization_and_data_quality": "normalization_and_data_quality",
+    "data_quality": "normalization_and_data_quality",
+    "neon": "neon_operational_storage",
+    "neon_operational_storage": "neon_operational_storage",
+    "operational_storage": "neon_operational_storage",
+    "market_data": "market_data_integration",
+    "market_data_integration": "market_data_integration",
+    "corporate_actions": "corporate_action_handling",
+    "corporate_action_handling": "corporate_action_handling",
+    "point_in_time": "point_in_time_correctness",
+    "point_in_time_correctness": "point_in_time_correctness",
+    "pit": "point_in_time_correctness",
+    "research": "research_dataset",
+    "research_dataset": "research_dataset",
+    "model": "model_evaluation",
+    "model_evaluation": "model_evaluation",
+    "evaluation": "model_evaluation",
+    "risk": "risk_engine",
+    "risk_engine": "risk_engine",
+    "no_trade": "no_trade_behaviour",
+    "no_trade_behaviour": "no_trade_behaviour",
+    "notrade": "no_trade_behaviour",
+    "paper": "paper_trading",
+    "paper_trading": "paper_trading",
+    "monitoring": "monitoring_and_recovery",
+    "monitoring_and_recovery": "monitoring_and_recovery",
+    "recovery": "monitoring_and_recovery",
+    "security": "security_and_permissions",
+    "security_and_permissions": "security_and_permissions",
+    "permissions": "security_and_permissions",
+    "ci": "ci_and_regression_tests",
+    "ci_and_regression_tests": "ci_and_regression_tests",
+    "regression_tests": "ci_and_regression_tests",
+    "tests": "ci_and_regression_tests",
+    "e2e": "end_to_end_verification",
+    "end_to_end": "end_to_end_verification",
+    "end_to_end_verification": "end_to_end_verification",
+}
+
+
+def _slug_readiness_key(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    chars: list[str] = []
+    for char in text:
+        if char.isalnum():
+            chars.append(char)
+        else:
+            chars.append("_")
+    slug = "".join(chars).strip("_")
+    while "__" in slug:
+        slug = slug.replace("__", "_")
+    return slug
+
+
+def _canonical_readiness_category(value: Any) -> str | None:
+    slug = _slug_readiness_key(value)
+    if not slug:
+        return None
+    if slug in _PRODUCTION_READINESS_ALIASES:
+        return _PRODUCTION_READINESS_ALIASES[slug]
+    if slug in PRODUCTION_READINESS_CATEGORIES:
+        return slug
+    return None
+
+
+def _readiness_status_from_value(value: Any) -> str:
+    if value is None:
+        return "NOT_VERIFIED"
+    if isinstance(value, bool):
+        return "PASS" if value else "FAIL"
+    if isinstance(value, str):
+        normalized = value.strip().upper().replace("-", "_").replace(" ", "_")
+        if normalized in _PRODUCTION_READINESS_STATES:
+            return normalized
+        if normalized in {"READY", "OK", "TRUE", "YES", "PASSED"}:
+            return "PASS"
+        if normalized in {"NOT_READY", "FAILED"}:
+            return "FAIL"
+        if normalized in {"BLOCKED_DEPENDENCY", "DEPENDENCY_BLOCKED"}:
+            return "BLOCKED"
+        return "NOT_VERIFIED"
+    if isinstance(value, Mapping):
+        for key in ("status", "state", "result", "verdict", "outcome", "readiness"):
+            if key in value:
+                return _readiness_status_from_value(value.get(key))
+        return "NOT_VERIFIED"
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        # A non-empty evidence collection is not by itself a pass.
+        return "NOT_VERIFIED"
+    return "NOT_VERIFIED"
+
+
+def _ingest_readiness_mapping(
+    target: dict[str, dict[str, Any]], source: Mapping[str, Any]
+) -> None:
+    for key, value in source.items():
+        canonical = _canonical_readiness_category(key)
+        slug = canonical or _slug_readiness_key(key)
+        if not slug:
+            continue
+        if canonical is None and slug not in target:
+            # Preserve unknown evidence under a stable slug so callers can see it,
+            # but never let unknown keys satisfy a mandatory category.
+            pass
+        entry = {
+            "category": key,
+            "status": _readiness_status_from_value(value),
+            "evidence": value if not isinstance(value, Mapping) else dict(value),
+            "details": dict(value) if isinstance(value, Mapping) else {},
+        }
+        existing = target.get(slug)
+        if existing is None or existing.get("status") != "PASS":
+            target[slug] = entry
+
+
+def _ingest_readiness_item(target: dict[str, dict[str, Any]], item: Any) -> None:
+    if isinstance(item, Mapping):
+        category = (
+            item.get("category")
+            or item.get("name")
+            or item.get("id")
+            or item.get("check")
+        )
+        if category is None:
+            return
+        canonical = _canonical_readiness_category(category)
+        slug = canonical or _slug_readiness_key(category)
+        if not slug:
+            return
+        status = None
+        for key in ("status", "state", "result", "verdict", "outcome", "readiness"):
+            if key in item:
+                status = item.get(key)
+                break
+        if status is None:
+            status = item
+        target[slug] = {
+            "category": category,
+            "status": _readiness_status_from_value(status),
+            "evidence": item,
+            "details": dict(item),
+        }
+        return
+    if isinstance(item, (tuple, list)) and len(item) >= 2:
+        _ingest_readiness_item(
+            target,
+            {"category": item[0], "status": item[1]},
+        )
+
+
+def _collect_readiness_input(evidence: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    collected: dict[str, Any] = {}
+    if isinstance(evidence, Mapping):
+        collected.update(dict(evidence))
+    elif isinstance(evidence, (list, tuple)):
+        collected["_items"] = list(evidence)
+    elif evidence is not None:
+        collected["_value"] = evidence
+
+    if isinstance(kwargs, Mapping):
+        collected.update(dict(kwargs))
+
+    for key in ("evidence", "readiness", "gate", "report"):
+        if key in collected and isinstance(collected[key], Mapping):
+            nested = collected.pop(key)
+            collected.update(nested)
+
+    items = collected.pop("_items", None)
+    if isinstance(items, (list, tuple)):
+        collected["_items"] = items
+
+    for key in ("categories", "checks", "results", "category_results", "readiness_categories"):
+        if key in collected:
+            value = collected.pop(key)
+            if isinstance(value, Mapping):
+                collected.update(dict(value))
+            elif isinstance(value, (list, tuple)):
+                collected.setdefault("_items", []).extend(list(value))
+
+    items = collected.pop("_items", None)
+    if isinstance(items, (list, tuple)):
+        for item in items:
+            # Items are handled later; stash them in a reserved key.
+            collected.setdefault("_pending_items", []).append(item)
+
+    return collected
+
+
+def evaluate_production_readiness(
+    evidence: Any = None,
+    *,
+    categories: Any = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Evaluate the mandatory production-readiness categories.
+
+    The gate is fail-closed: every mandatory category must be explicitly PASS.
+    Missing categories are NOT_VERIFIED, and any FAIL, BLOCKED or NOT_VERIFIED
+    category makes the system not production-ready.
+    """
+    merged_kwargs = dict(kwargs)
+    if categories is not None:
+        if isinstance(categories, Mapping):
+            merged_kwargs.update(dict(categories))
+        elif isinstance(categories, (list, tuple)):
+            merged_kwargs["_items"] = list(categories)
+
+    raw = _collect_readiness_input(evidence, merged_kwargs)
+
+    pending_items = raw.pop("_pending_items", [])
+    pending_items.extend(raw.pop("_items", []) or [])
+
+    category_entries: dict[str, dict[str, Any]] = {}
+    # Ingest direct key/value evidence.
+    direct_mapping = {
+        key: value for key, value in raw.items()
+        if not str(key).startswith("_")
+    }
+    _ingest_readiness_mapping(category_entries, direct_mapping)
+
+    for item in pending_items:
+        _ingest_readiness_item(category_entries, item)
+
+    # Ensure all mandatory categories exist, defaulting to NOT_VERIFIED.
+    for category in PRODUCTION_READINESS_CATEGORIES:
+        if category not in category_entries:
+            category_entries[category] = {
+                "category": category,
+                "status": "NOT_VERIFIED",
+                "evidence": None,
+                "details": {},
+            }
+
+    category_statuses = {
+        category: str(category_entries[category].get("status", "NOT_VERIFIED"))
+        for category in category_entries
+    }
+
+    required_statuses = {
+        category: category_statuses.get(category, "NOT_VERIFIED")
+        for category in PRODUCTION_READINESS_CATEGORIES
+    }
+
+    missing_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if category not in category_entries or category_entries[category].get("evidence") is None
+    ]
+    # Missing is determined by verification status, not only evidence presence.
+    missing_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if required_statuses.get(category) == "NOT_VERIFIED"
+    ]
+    failed_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if required_statuses.get(category) == "FAIL"
+    ]
+    blocked_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if required_statuses.get(category) == "BLOCKED"
+    ]
+    not_verified_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if required_statuses.get(category) == "NOT_VERIFIED"
+    ]
+    non_pass_categories = [
+        category for category in PRODUCTION_READINESS_CATEGORIES
+        if required_statuses.get(category) != "PASS"
+    ]
+
+    pass_count = sum(1 for status in required_statuses.values() if status == "PASS")
+    if failed_categories:
+        overall_status = "FAIL"
+    elif blocked_categories:
+        overall_status = "BLOCKED"
+    elif not_verified_categories:
+        overall_status = "NOT_VERIFIED"
+    else:
+        overall_status = "PASS"
+
+    ready = overall_status == "PASS" and pass_count == len(PRODUCTION_READINESS_CATEGORIES)
+
+    return {
+        "overall_status": overall_status,
+        "status": overall_status,
+        "ready": ready,
+        "production_ready": ready,
+        "is_production_ready": ready,
+        "pass_count": pass_count,
+        "required_category_count": len(PRODUCTION_READINESS_CATEGORIES),
+        "categories": category_entries,
+        "category_statuses": category_statuses,
+        "required_categories": list(PRODUCTION_READINESS_CATEGORIES),
+        "missing_categories": missing_categories,
+        "failed_categories": failed_categories,
+        "blocked_categories": blocked_categories,
+        "not_verified_categories": not_verified_categories,
+        "non_pass_categories": non_pass_categories,
+    }
+
+
+def build_production_readiness_gate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Compatibility alias for evaluate_production_readiness."""
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+def build_readiness_gate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+def production_readiness_gate(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+def check_production_readiness(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+def get_production_readiness(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+def assess_production_readiness(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    return evaluate_production_readiness(*args, **kwargs)
+
+
+class ProductionReadinessGate:
+    """Small stateful wrapper around the fail-closed readiness evaluation."""
+
+    def __init__(self, evidence: Any = None, **kwargs: Any) -> None:
+        self.evidence = evidence
+        self.kwargs = kwargs
+        self.result: dict[str, Any] | None = None
+
+    def evaluate(self) -> dict[str, Any]:
+        self.result = evaluate_production_readiness(self.evidence, **self.kwargs)
+        return self.result
+
+    def is_ready(self) -> bool:
+        if self.result is None:
+            self.evaluate()
+        return bool(self.result and self.result.get("ready"))
+
+    @property
+    def overall_status(self) -> str:
+        if self.result is None:
+            self.evaluate()
+        return str(self.result.get("overall_status", "NOT_VERIFIED"))
+
+
+class ProductionReadinessReport(ProductionReadinessGate):
+    pass
+
+
+class ReadinessGate(ProductionReadinessGate):
+    pass
